@@ -40,30 +40,40 @@ say(char *why, size_t room, const char *format, ...)
    va_end(args);
 }
 
-/* The colour formats a surface may have: 4 bytes an element, one plane. */
-static bool
-known_format(uint32_t format)
+/* Bytes an element for a surface or surface texture format; 0 if unknown. */
+static uint32_t
+format_bpp(uint32_t format)
 {
    switch (format) {
+   case MTLPixelFormatA8Unorm:
+   case MTLPixelFormatR8Unorm:
+      return 1u;
    case MTLPixelFormatBGRA8Unorm:
    case MTLPixelFormatBGRA8Unorm_sRGB:
    case MTLPixelFormatRGBA8Unorm:
    case MTLPixelFormatRGBA8Unorm_sRGB:
    case MTLPixelFormatBGR10A2Unorm:
    case MTLPixelFormatRGB10A2Unorm:
-      return true;
+      return 4u;
+   case MTLPixelFormatRGBA16Float:
+      return 8u;
    default:
-      return false;
+      return 0u;
    }
 }
 
+static bool
+is_one_byte(uint32_t format)
+{
+   return format == MTLPixelFormatA8Unorm || format == MTLPixelFormatR8Unorm;
+}
+
 /* The format a texture over a surface of format `surface` may take: the
- * surface's own, its sRGB or unorm twin, and RGBA8 over BGRA8 and the other
- * way round (KOSM_FEATURE_SURFACE_RGBA8). Metal lays a texture of any format
- * of four bytes an element over an IOSurface and writes its bytes in the
- * texture's order (probed on the M5, also under MTL_DEBUG_LAYER), so an RGBA8
- * texture's pixels lie in the guest's pages as R, G, B, A: what a dma-buf of
- * DRM_FORMAT_ABGR8888 is to whoever maps or imports it. */
+ * surface's own, its sRGB or unorm twin, RGBA8 over BGRA8 and the other
+ * way round (KOSM_FEATURE_SURFACE_RGBA8), and 1-byte alpha/red formats (A8,
+ * R8) over a 4-byte BGRA/RGBA surface of a quarter width (DirectComposition
+ * glyph masks). Metal lays a linear texture over an IOSurface at
+ * y * pitch + x * bpp matching the guest's layout. */
 static bool
 is_rgba8_or_bgra8(uint32_t format)
 {
@@ -76,7 +86,9 @@ texture_format_fits(uint32_t surface, uint32_t texture)
 {
    if (surface == texture)
       return true;
-   return is_rgba8_or_bgra8(surface) && is_rgba8_or_bgra8(texture);
+   if (is_rgba8_or_bgra8(surface) && is_rgba8_or_bgra8(texture))
+      return true;
+   return is_one_byte(texture) && (is_one_byte(surface) || is_rgba8_or_bgra8(surface));
 }
 
 struct kosm_host_surface *
@@ -102,11 +114,12 @@ kosm_host_surface_open(const struct kosm_k_region_new *rec,
       say(why, why_room, "surface %u: size %ux%u out of range", mapping_id, width, height);
       return NULL;
    }
-   if (!known_format(format)) {
+   const uint32_t bpp = format_bpp(format);
+   if (!bpp) {
       say(why, why_room, "surface %u: format %u not known", mapping_id, format);
       return NULL;
    }
-   if (pitch < width * 4u || (uint64_t)pitch * height > size) {
+   if (pitch < (uint64_t)width * bpp || (uint64_t)pitch * height > size) {
       say(why, why_room, "surface %u: pitch %u for %ux%u does not fit %llu bytes", mapping_id, pitch,
           width, height, (unsigned long long)size);
       return NULL;
@@ -122,7 +135,7 @@ kosm_host_surface_open(const struct kosm_k_region_new *rec,
    const size_t s_element = IOSurfaceGetBytesPerElement(iosurface);
    const size_t s_alloc = IOSurfaceGetAllocSize(iosurface);
    const size_t s_planes = IOSurfaceGetPlaneCount(iosurface);
-   if (s_width != width || s_height != height || s_pitch != pitch || s_element != 4 || s_planes > 1 ||
+   if (s_width != width || s_height != height || s_pitch != pitch || s_element != bpp || s_planes > 1 ||
        (uint64_t)pitch * height > s_alloc) {
       say(why, why_room,
           "surface %u: the record says %ux%u pitch %u, the IOSurface %zux%zu pitch %zu, %zu bytes an "
@@ -158,11 +171,12 @@ record_fits(uint32_t mapping_id, uint32_t width, uint32_t height, uint32_t pitch
       say(why, why_room, "surface %u: size %ux%u out of range", mapping_id, width, height);
       return false;
    }
-   if (!known_format(format)) {
+   const uint32_t bpp = format_bpp(format);
+   if (!bpp) {
       say(why, why_room, "surface %u: format %u not known", mapping_id, format);
       return false;
    }
-   if (pitch < width * 4u || (uint64_t)pitch * height > size) {
+   if (pitch < (uint64_t)width * bpp || (uint64_t)pitch * height > size) {
       say(why, why_room, "surface %u: pitch %u for %ux%u does not fit %llu bytes", mapping_id, pitch,
           width, height, (unsigned long long)size);
       return false;
@@ -210,8 +224,9 @@ void *
 kosm_host_surface_read_texture(void *buffer, uint32_t format, uint32_t width,
                               uint32_t height, uint32_t pitch)
 {
+   const uint32_t bpp = format_bpp(format);
    id<MTLTexture> texture = nil;
-   if (!buffer || !known_format(format) || !width || !height || pitch < width * 4u ||
+   if (!buffer || !bpp || !width || !height || pitch < (uint64_t)width * bpp ||
        (uint64_t)pitch * height > [(id<MTLBuffer>)buffer length])
       return NULL;
    @autoreleasepool {
@@ -261,8 +276,9 @@ kosm_host_surface_texture(struct kosm_host_surface *surface, mtl_device *device,
     * bit makes the texture as wide as its image: a sample counts in the
     * texture's width, so over the whole of a wider surface it reads the
     * image up to three pixels right of its place. */
-   if (offset || !width || !height || width > surface->width || height > surface->height ||
-       depth > 1 || layers > 1 ||
+   const uint32_t tbpp = format_bpp(pixel_format);
+   if (offset || !width || !height || !tbpp || (uint64_t)width * tbpp > surface->pitch ||
+       height > surface->height || depth > 1 || layers > 1 ||
        samples > 1 || levels > 1 || type != MTLTextureType2D || (flags & KOSM_TEXTURE_LINEAR) ||
        !texture_format_fits(surface->format, pixel_format)) {
       say(why, why_room,

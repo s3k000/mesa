@@ -50,8 +50,8 @@ struct kosm_host_surface;
 /* At K_REGION_NEW kind KOSM_REGION_SURFACE (flags may carry
  * KOSM_REGION_IMPORTED: same way). Retains the IOSurface by rec->mapping_id and
  * checks it against the record: width and height equal, pitch equal to the
- * IOSurface's bytes per row, 4 bytes an element, a format this module knows
- * (BGRA8, RGBA8, their sRGB forms, BGR10A2, RGB10A2), pitch * height within
+ * IOSurface's bytes per row, bytes per element matching the pixel format,
+ * pitch * height within
  * rec->size and within the IOSurface. NULL (the region is refused, the
  * decoder writes no base) with a reason in why (may be NULL) otherwise. */
 struct kosm_host_surface *
@@ -79,9 +79,9 @@ void *kosm_host_surface_read_texture(void *buffer, uint32_t format,
 
 /* At CREATE_TEXTURE whose memory names a SURFACE region (offset must be 0).
  * Makes a texture over the surface's IOSurface, plane 0: type 2D, one level,
- * one sample, one layer, width and height the surface's; rec->pixel_format
- * may be the surface's format or its sRGB/non-sRGB twin (same bytes), or
- * RGBA8 over BGRA8 (the texture's bytes lie in its own order);
+ * one sample, one layer. Each texture row must fit the surface's pitch and
+ * the height must fit the surface. An A8/R8 texture can use one byte per
+ * texel over a four-byte RGBA8/BGRA8 surface, as Windows glyph masks do.
  * rec->usage is kept as far as Metal knows it (render target is added).
  * Several textures over one surface are allowed (a view's twin). Returns a
  * retained mtl_texture (mtl_release() it; its resource id comes from
