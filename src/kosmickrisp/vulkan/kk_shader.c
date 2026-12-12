@@ -11,6 +11,7 @@
 #include "kk_debug.h"
 #if KK_AIR
 #include "kk_air.h"
+#include "nir_to_air.h"
 #endif
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
@@ -847,18 +848,243 @@ kk_fs_needs_forced_depth_write(const nir_shader *nir,
                                           indices_known);
 }
 
-static void
+#if KK_REMOTE && !defined(_WIN32)
+static bool
+kk_keep_atomic(const nir_instr *instr, const void *data)
+{
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_global_atomic ||
+       intr->def.bit_size != 32)
+      return true;
+
+   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   return op != nir_atomic_op_fmin && op != nir_atomic_op_fmax;
+}
+#endif
+
+#if KK_REMOTE && KK_AIR
+/* The object stage consumes the last 16 bytes of threadgroup memory for
+ * its dispatch grid. Move a single aligned block to unused object data.
+ * Atomic accesses stay in threadgroup memory, which may require swapping
+ * the last block into an earlier slot.
+ */
+#define KK_TASK_SHARED_NATIVE (32768u - 16u)
+
+struct task_spill {
+   unsigned slot;
+   unsigned payload_base;
+};
+
+static bool
+task_shared_atomic(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+      return true;
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_store_shared:
+      return nir_intrinsic_access(intr) & ACCESS_ATOMIC;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+remap_native_shared(nir_builder *b, nir_def *addr, unsigned slot)
+{
+   if (slot == KK_TASK_SHARED_NATIVE)
+      return addr;
+
+   nir_def *moved = nir_iadd_imm(b, addr, (int)slot - (int)KK_TASK_SHARED_NATIVE);
+   return nir_bcsel(b, nir_uge_imm(b, addr, KK_TASK_SHARED_NATIVE), moved, addr);
+}
+
+static bool
+spill_task_shared(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct task_spill *spill = data;
+   if (intr->intrinsic == nir_intrinsic_barrier) {
+      nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+      if (modes & nir_var_mem_shared)
+         nir_intrinsic_set_memory_modes(intr, modes | nir_var_mem_task_payload);
+      return modes & nir_var_mem_shared;
+   }
+   const bool store = intr->intrinsic == nir_intrinsic_store_shared;
+   if (task_shared_atomic(intr)) {
+      if (spill->slot == KK_TASK_SHARED_NATIVE)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src *src = &intr->src[store ? 1 : 0];
+      nir_def *addr = nir_iadd_imm(b, src->ssa, nir_intrinsic_base(intr));
+      nir_intrinsic_set_base(intr, 0);
+      nir_src_rewrite(src, remap_native_shared(b, addr, spill->slot));
+      if (store || intr->intrinsic == nir_intrinsic_load_shared) {
+         const unsigned bits = store ? nir_src_bit_size(intr->src[0]) : intr->def.bit_size;
+         nir_intrinsic_set_align(intr, bits / 8, 0);
+      }
+      return true;
+   }
+
+   if (!store && intr->intrinsic != nir_intrinsic_load_shared)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   const unsigned bits = store ? nir_src_bit_size(intr->src[0]) : intr->def.bit_size;
+   const unsigned bytes = bits / 8;
+   nir_def *offset = intr->src[store ? 1 : 0].ssa;
+   nir_def *values[NIR_MAX_VEC_COMPONENTS];
+   /* A vector can straddle the split. Naturally aligned scalars cannot. */
+   for (unsigned i = 0; i < intr->num_components; i++) {
+      if (store && !(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(i)))
+         continue;
+      nir_def *addr = nir_iadd_imm(b, offset, nir_intrinsic_base(intr) + i * bytes);
+      nir_def *v = store ? nir_channel(b, intr->src[0].ssa, i) : NULL;
+      nir_def *a = NULL, *p = NULL;
+      nir_def *relative = nir_iadd_imm(b, addr, -(int)spill->slot);
+      nir_push_if(b, nir_uge_imm(b, relative, 16));
+      addr = remap_native_shared(b, addr, spill->slot);
+      if (store)
+         nir_store_shared(b, v, addr, .write_mask = 1, .align_mul = bytes,
+                          .access = nir_intrinsic_access(intr));
+      else
+         a = nir_load_shared(b, 1, bits, addr, .align_mul = bytes,
+                             .access = nir_intrinsic_access(intr));
+      nir_push_else(b, NULL);
+      nir_def *tail = nir_iadd_imm(b, relative, spill->payload_base);
+      if (store)
+         nir_store_task_payload(b, v, tail, .write_mask = 1, .align_mul = bytes,
+                                .access = nir_intrinsic_access(intr));
+      else
+         p = nir_load_task_payload(b, 1, bits, tail, .align_mul = bytes,
+                                   .access = nir_intrinsic_access(intr));
+      nir_pop_if(b, NULL);
+      if (!store)
+         values[i] = nir_if_phi(b, a, p);
+   }
+   if (store)
+      nir_instr_remove(&intr->instr);
+   else
+      nir_def_replace(&intr->def, nir_vec(b, values, intr->num_components));
+   return true;
+}
+
+/* Metal has no object_data atomics. Exclude every 16-byte slot an atomic
+ * operation might touch, including loads and stores marked ACCESS_ATOMIC.
+ * The exclusive end is evaluated at 64 bits so an unknown bound rejects
+ * the transformation instead of wrapping to a small address.
+ */
+static bool
+find_task_shared_slot(nir_shader *nir, struct hash_table *bounds,
+                      struct task_spill *spill)
+{
+   BITSET_DECLARE(atomic_slots, 32768 / 16) = {0};
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool store = intr->intrinsic == nir_intrinsic_store_shared;
+            bool memory = store || intr->intrinsic == nir_intrinsic_load_shared;
+            bool atomic = task_shared_atomic(intr);
+            if (!memory && !atomic)
+               continue;
+            unsigned bits = store ? nir_src_bit_size(intr->src[0]) : intr->def.bit_size;
+            if (bits < 8 || (memory && nir_intrinsic_align(intr) < bits / 8))
+               return false;
+            if (atomic) {
+               nir_src src = intr->src[store ? 1 : 0];
+               if (nir_src_bit_size(src) != 32 ||
+                   (memory && intr->num_components != 1))
+                  return false;
+               uint64_t base = nir_intrinsic_base(intr);
+               uint64_t start = base + (nir_src_is_const(src) ? nir_src_as_uint(src) : 0);
+               uint64_t end = base + nir_unsigned_upper_bound(
+                  nir, bounds, nir_get_scalar(src.ssa, 0)) + bits / 8;
+               if (end > 32768 || start >= end)
+                  return false;
+               BITSET_SET_RANGE(atomic_slots, start / 16, (end - 1) / 16);
+            }
+         }
+      }
+   }
+   while (BITSET_TEST(atomic_slots, spill->slot / 16)) {
+      if (!spill->slot)
+         return false;
+      spill->slot -= 16;
+   }
+   return true;
+}
+
+static bool
+lower_task_shared_tail(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_TASK ||
+       nir->info.shared_size <= KK_TASK_SHARED_NATIVE ||
+       nir->info.shared_size > 32768 || nir->info.task_payload_size > 16)
+      return false;
+
+   struct task_spill spill = {
+      .slot = KK_TASK_SHARED_NATIVE,
+      .payload_base = align(nir->info.task_payload_size, 16),
+   };
+   struct hash_table *bounds = _mesa_pointer_hash_table_create(NULL);
+   bool found = find_task_shared_slot(nir, bounds, &spill);
+   _mesa_hash_table_destroy(bounds, NULL);
+   if (!found)
+      return false;
+   nir_shader_intrinsics_pass(nir, spill_task_shared, nir_metadata_none, &spill);
+   nir->info.task_payload_size = spill.payload_base + 16;
+   nir->info.shared_size = KK_TASK_SHARED_NATIVE;
+   return true;
+}
+#endif
+
+enum kk_rate_probe {
+   KK_RATE_OFF,
+   KK_RATE_FIELD,
+   KK_RATE_BUILTIN,
+};
+
+#if KK_REMOTE && KK_AIR
+/* A mesh shader can request coarse shading even if its fragment shader
+ * never reads ShadingRateKHR. Check actual stores, not unused members of
+ * the primitive output block. At this point IO is still deref-based. */
+static bool
+kk_mesh_writes_primitive_rate(nir_shader *mesh)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(mesh)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_variable *var = nir_intrinsic_get_var(intr, 0);
+         if (var && var->data.mode == nir_var_shader_out &&
+             var->data.per_primitive &&
+             var->data.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE)
+            return true;
+      }
+   }
+   return false;
+}
+#endif
+
+static bool
 kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
              const struct vk_pipeline_robustness_state *rs,
              uint32_t set_layout_count,
              struct vk_descriptor_set_layout *const *set_layouts,
              const struct vk_graphics_pipeline_state *state,
-             enum kk_feature_key features, uint32_t *used_tex_sets_mask_out)
+             enum kk_feature_key features, uint32_t *used_tex_sets_mask_out,
+             enum kk_rate_probe rate)
 {
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
    if (nir->info.io_lowered)
-      return;
+      return rate == KK_RATE_OFF;
 
    if (KK_DEBUG(FORCE_ROBUSTNESS))
       rs = &rs_all_supported;
@@ -910,6 +1136,14 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
             nir_address_format_64bit_global);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
             kk_buffer_addr_format(rs->storage_buffers));
+#if KK_REMOTE && !defined(_WIN32)
+   /* SSBOs and physical storage buffers now use global addresses, inside
+    * any required bounds check. AIR lacks floating-point atomic min/max.
+    * NIR retries a 32-bit compare-exchange and returns the previous value.
+    */
+   if (dev->vk.enabled_features.shaderBufferFloat32AtomicMinMax)
+      NIR_PASS(_, nir, nir_lower_atomics, kk_keep_atomic);
+#endif
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
             kk_buffer_addr_format(rs->uniform_buffers));
 
@@ -923,6 +1157,17 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
                shared_var_info);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_task_payload,
                nir_address_format_32bit_offset);
+#if KK_REMOTE && KK_AIR
+      if (nir->info.stage == MESA_SHADER_TASK) {
+         /* EmitMeshTasksEXT terminates even inside a loop or conditional.
+          * Convert its halts to structured exits before AIR emission. Paths
+          * without an emit launch an empty grid.
+          */
+         const nir_lower_task_shader_options options = {0};
+         NIR_PASS(_, nir, nir_lower_task_shader, options);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      }
+#endif
    }
 
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
@@ -946,6 +1191,14 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
       NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
    }
 
+#if KK_REMOTE && KK_AIR
+   if (nir->info.stage == MESA_SHADER_TASK &&
+       nir->info.shared_size > KK_TASK_SHARED_NATIVE) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, lower_task_shared_tail);
+   }
+#endif
+
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_lower_variable_initializers, ~nir_var_function_temp);
    NIR_PASS(_, nir, nir_remove_dead_variables,
@@ -958,6 +1211,26 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    NIR_PASS(_, nir, nir_opt_constant_folding);
 
    /* These passes operate on lowered IO. */
+#if KK_REMOTE && KK_AIR
+   if (rate != KK_RATE_OFF) {
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_block *fragment_body = NULL;
+      if (!air_nir_lower_primitive_rate(nir, true, rate == KK_RATE_FIELD, &fragment_body)) {
+         fprintf(stderr, "kk: unsupported primitive rate probe in %s\n",
+                 _mesa_shader_stage_to_string(nir->info.stage));
+         if (KK_DEBUG(NIR))
+            nir_print_shader(nir, stderr);
+         return false;
+      }
+      if (fragment_body && pdev->vk.supported_features.pipelineStatisticsQuery)
+         kk_nir_count_coarse_fragments(fragment_body);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, msl_disable_triangle_merge);
+   }
+#endif
    if ((nir->info.stage == MESA_SHADER_VERTEX ||
         nir->info.stage == MESA_SHADER_TESS_EVAL) &&
        !emulated_stage) {
@@ -1001,6 +1274,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
       NIR_PASS(_, nir, kk_nir_lower_null_images);
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   return true;
 }
 
 static const struct vk_shader_ops kk_shader_ops;
@@ -1100,6 +1374,15 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
       for (unsigned i = 0; i < 3; i++)
          shader->info.mesh_local_size[i] = nir->info.workgroup_size[i];
       shader->info.payload_bytes = nir->info.task_payload_size;
+      if (nir->info.stage == MESA_SHADER_MESH) {
+         enum mesa_prim prim = nir->info.mesh.primitive_type;
+         if (prim == MESA_PRIM_POINTS)
+            shader->info.vs.topology = MTL_PRIMITIVE_TOPOLOGY_CLASS_POINT;
+         else if (prim == MESA_PRIM_LINES)
+            shader->info.vs.topology = MTL_PRIMITIVE_TOPOLOGY_CLASS_LINE;
+         else
+            shader->info.vs.topology = MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE;
+      }
    }
    shader->info.uses_per_draw_data = msl_gather_uses_per_draw_data(nir);
    shader->info.num_cull_distances = nir->info.cull_distance_array_size;
@@ -1197,7 +1480,9 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
 
 #if KK_AIR
    /* A guest has no Metal compiler: src/air writes the library. */
-   if (!kk_compile_air(nir, data, UINT16_MAX)) {
+   const uint32_t mesh_groups =
+      MIN2(pdev->vk.properties.maxMeshWorkGroupTotalCount, (1u << 22) - 1);
+   if (!kk_compile_air(nir, data, mesh_groups)) {
       data->code = NULL;
       data->code_size = 0;
       data->entrypoint_name = ralloc_strdup(NULL, "main_entrypoint");
@@ -1343,7 +1628,11 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
     * through that GS as they are. */
    bool feeds_passthrough_gs =
       next_stage == MESA_SHADER_GEOMETRY && nir->xfb_info != NULL;
-   if (stage != MESA_SHADER_GEOMETRY && !feeds_passthrough_gs)
+   /* Mesh pipelines link the distance arrays before compiling either stage. */
+   if (stage != MESA_SHADER_GEOMETRY && !feeds_passthrough_gs &&
+       stage != MESA_SHADER_MESH &&
+       !(stage == MESA_SHADER_FRAGMENT && prev_stage &&
+         prev_stage->info.stage == MESA_SHADER_MESH))
       msl_nir_lower_clip_cull_distance(nir, num_cull_distances);
 
    /* When using poly to emulate tessellation or GS, the VS and TCS are turned
@@ -1458,6 +1747,10 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
          nir->info.has_transform_feedback_varyings = false;
       }
 
+      /* Only the application GS contributes. The capture clone can
+       * execute a separate count pass with the same EmitVertex sites. */
+      if (pdev->vk.supported_features.pipelineStatisticsQuery && !nir->info.internal)
+         kk_nir_statistics(nir);
       NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre_gs,
                xfb ? &plain : &shader->info.gs);
       if (xfb) {
@@ -1473,8 +1766,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
             kk_nir_trim_outputs_to_inputs(rast, fs_reads);
       }
 
-      /* Without transform feedback only pipeline statistics need these, and
-       * KK exposes none */
+      /* The application GS counts its own complete output primitives. */
       ralloc_free(count);
       ralloc_free(pre_gs);
 
@@ -1599,7 +1891,7 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
       .null_storage_buffer_descriptor = false,
    };
    kk_lower_nir(dev, nir, false, &no_robustness, 0u, NULL, state, features,
-                NULL);
+                NULL, KK_RATE_OFF);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    return nir;
@@ -1847,9 +2139,10 @@ gather_graphics_pipeline_create_info(
       }
    }
 
-   uint8_t topology = info->stage == MESA_SHADER_MESH
-                         ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
-                         : state->ia->primitive_topology;
+   /* Mesh pipelines take the topology from the shader, without input assembly. */
+   if (info->stage == MESA_SHADER_MESH)
+      return;
+   uint8_t topology = state->ia->primitive_topology;
    if (info->vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_TESS_CTRL)) {
       /* TODO_KOSMICKRISP Hackity hack */
       struct kk_shader *tesc = shaders[1];
@@ -1908,6 +2201,18 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       if (result != VK_SUCCESS)
          return VK_ERROR_INVALID_SHADER_NV;
       vs_stage = u_bit_scan(&stages_bits);
+   }
+
+   if (vs_stage == MESA_SHADER_MESH && vs->info.mesh_record_bytes) {
+      const uint32_t *local = vs->info.task_local_size;
+      const struct msl_compile_data *pre = &vs->msl_data[MESA_SHADER_COMPUTE];
+      if (!pre->code)
+         return VK_ERROR_INVALID_SHADER_NV;
+      result = kk_compile_compute_pipeline(device, pre, local[0] * local[1] * local[2],
+                                            &pipe->gfx.pre_render[0]);
+      if (result != VK_SUCCESS)
+         return result;
+      pipe->gfx.pre_render_count = 1;
    }
 
    /* The GS compute pass is the last pre-render pipeline, its rasterization VS
@@ -1996,7 +2301,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
    }
 
-   if (vs->info.vs.view_mask) {
+   if (vs->info.vs.view_mask && vs_stage != MESA_SHADER_MESH) {
       uint32_t max_amplification = util_bitcount(vs->info.vs.view_mask);
       mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
          pipeline_descriptor, max_amplification);
@@ -2098,6 +2403,13 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
    gs->info.outputs_written |= BITFIELD64_BIT(slot);
 }
 
+static bool
+mesh_user_field(nir_variable *var)
+{
+   return var->data.location >= VARYING_SLOT_VAR0 &&
+          var->data.location <= VARYING_SLOT_VAR31;
+}
+
 static VkResult
 kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -2124,6 +2436,38 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
    memset(used_tex_sets, 0, sizeof(used_tex_sets));
    /* The stage that captures transform feedback where no GS does */
    uint32_t xfb_stage = UINT32_MAX;
+   enum kk_rate_probe rate = KK_RATE_OFF;
+#if KK_REMOTE && KK_AIR
+   /* The built-in path remains experimental. Without the Vulkan feature
+    * the explicitly named diagnostic pair uses ordinary IO at location 31. */
+   if (shader_count == 2 && state && infos[0].stage == MESA_SHADER_MESH &&
+       infos[1].stage == MESA_SHADER_FRAGMENT && kk_air_rate_probe()) {
+      const char *mesh = nir_shader_get_entrypoint(infos[0].nir)->function->name;
+      const char *frag = nir_shader_get_entrypoint(infos[1].nir)->function->name;
+      if (kk_mesh_writes_primitive_rate(infos[0].nir))
+         rate = KK_RATE_BUILTIN;
+      else if (mesh && frag && !strcmp(mesh, "kosm_rate_probe") && !strcmp(mesh, frag))
+         rate = KK_RATE_FIELD;
+      if (rate != KK_RATE_OFF &&
+          (pdev->info.gpu_apple_family < 10 || !state->ms ||
+           BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+           BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+           BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+           BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
+           state->ms->rasterization_samples != VK_SAMPLE_COUNT_1_BIT ||
+           state->ms->sample_shading_enable || state->ms->alpha_to_coverage_enable ||
+           state->ms->alpha_to_one_enable || state->ms->sample_mask != UINT16_MAX ||
+           (state->mv && state->mv->view_mask) || !state->rp ||
+           state->rp->color_attachment_count != 1 ||
+           state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
+           state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED)) {
+         for (unsigned i = 0; i < shader_count; i++)
+            ralloc_free(infos[i].nir);
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+   }
+#endif
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
       nir_shader *nir = info->nir;
@@ -2153,9 +2497,30 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       }
 
       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
-      kk_lower_nir(dev, nir, emulated_stage, info->robustness,
-                   info->set_layout_count, info->set_layouts, state, features,
-                   &used_tex_sets[i]);
+      /* Lower component dereferences while the vector type is known.
+       * The later vec4 slot layout would count v[i].z as v[i + 2]. */
+      bool mesh = nir->info.stage == MESA_SHADER_MESH;
+      if (mesh || (nir->info.stage == MESA_SHADER_FRAGMENT && i &&
+                   nir_shaders[i - 1]->info.stage == MESA_SHADER_MESH)) {
+         NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
+                  mesh ? nir_var_shader_out : nir_var_shader_in, mesh_user_field,
+                  nir_lower_direct_array_deref_of_vec_load |
+                  nir_lower_indirect_array_deref_of_vec_load |
+                  nir_lower_direct_array_deref_of_vec_store |
+                  nir_lower_indirect_array_deref_of_vec_store);
+      }
+      if (!kk_lower_nir(dev, nir, emulated_stage, info->robustness,
+                        info->set_layout_count, info->set_layouts, state, features,
+                        &used_tex_sets[i], rate)) {
+         for (unsigned j = 0; j < shader_count; j++)
+            ralloc_free(infos[j].nir);
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+      if (pdev->vk.supported_features.pipelineStatisticsQuery && !nir->info.internal &&
+          !(rate != KK_RATE_OFF && nir->info.stage == MESA_SHADER_FRAGMENT) &&
+          nir->info.stage != MESA_SHADER_GEOMETRY)
+         kk_nir_statistics(nir);
 
       /* The outputs say themselves where they are captured, so that linking
        * keeps them. */
@@ -2190,6 +2555,62 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       kk_forward_gs_primitive_id(nir_shaders[total_shaders - 2u],
                                  nir_shaders[total_shaders - 1u]);
       apply_wa19 = !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
+   }
+
+   uint32_t mesh_spill_bytes = 0;
+   uint32_t mesh_groups_per_task = 1;
+   if (total_shaders >= 2 &&
+       nir_shaders[total_shaders - 2]->info.stage == MESA_SHADER_MESH &&
+       nir_shaders[total_shaders - 1]->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_shader *mesh = nir_shaders[total_shaders - 2];
+      nir_shader *fs = nir_shaders[total_shaders - 1];
+      if (!kk_nir_link_mesh_distances(mesh, fs)) {
+         for (unsigned i = 0; i < total_shaders; ++i)
+            ralloc_free(nir_shaders[i]);
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+      }
+      nir_shader *task = total_shaders == 3 ? nir_shaders[0] : NULL;
+      uint32_t views = state->mv ? state->mv->view_mask : 0;
+      if (task)
+         kk_nir_mesh_multiview(task, views);
+      kk_nir_mesh_multiview(mesh, views);
+      mesh_spill_bytes = kk_nir_pack_mesh_outputs(task, mesh, fs, &mesh_groups_per_task);
+      if (mesh_spill_bytes == UINT32_MAX) {
+         for (unsigned i = 0; i < total_shaders; ++i)
+            ralloc_free(nir_shaders[i]);
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+   }
+
+   bool pair_mesh_grid = false;
+   nir_shader *task_prepass = NULL;
+   unsigned record_bytes = 0;
+#if KK_REMOTE && KK_AIR
+   if (total_shaders >= 2 && nir_shaders[0]->info.stage == MESA_SHADER_TASK &&
+       nir_shaders[1]->info.stage == MESA_SHADER_MESH &&
+       pdev->vk.properties.maxMeshWorkGroupTotalCount >= (1u << 22) - 1) {
+      nir_shader *task = nir_shaders[0], *mesh = nir_shaders[1];
+      bool full_shared = task->info.shared_size > KK_TASK_SHARED_NATIVE;
+      if (full_shared || mesh_spill_bytes || kk_nir_needs_mesh_grid(task)) {
+         pair_mesh_grid = !full_shared && !mesh_spill_bytes &&
+                          kk_nir_pair_mesh_grid(task, mesh);
+         if (!pair_mesh_grid) {
+            task_prepass = task;
+            unsigned tile = kk_mesh_tile_groups(mesh_groups_per_task, mesh_spill_bytes);
+            nir_shaders[0] = kk_nir_mesh_prepass(task, mesh, &record_bytes, tile);
+         }
+      }
+   }
+#endif
+
+   if (total_shaders >= 2 &&
+       nir_shaders[total_shaders - 2]->info.stage == MESA_SHADER_MESH &&
+       pdev->vk.supported_features.meshShaderQueries) {
+      kk_nir_mesh_queries(nir_shaders[total_shaders - 2], false);
+      if (nir_shaders[0]->info.stage == MESA_SHADER_TASK)
+         kk_nir_mesh_queries(task_prepass ? task_prepass : nir_shaders[0], pair_mesh_grid);
    }
 
    /* Mesh position and primitive indices are indexed outputs. Keep their
@@ -2241,6 +2662,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
+      gs->info.internal = true;
       nir_shaders[total_shaders] = gs;
       order[ordered++] = total_shaders++;
       apply_wa19 = !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
@@ -2268,6 +2690,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                            has_fs ? fs_reads : NULL);
 
       if (result != VK_SUCCESS) {
+         ralloc_free(task_prepass);
          /* Clean up all the shaders before this point */
          for (uint32_t j = 0; j < o; j++)
             kk_shader_destroy(&dev->vk, shaders[order[j]], pAllocator);
@@ -2283,6 +2706,11 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       }
 
       shaders[i]->info.used_tex_sets_mask = used_tex_sets[i];
+      if (shaders[i]->info.stage == MESA_SHADER_MESH) {
+         shaders[i]->info.pair_mesh_grid = pair_mesh_grid;
+         shaders[i]->info.mesh_spill_bytes = mesh_spill_bytes;
+         shaders[i]->info.mesh_groups_per_task = mesh_groups_per_task;
+      }
    }
 
    /* Compile pipeline:
@@ -2302,6 +2730,15 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       struct kk_shader *owner = shaders[0];
       if (owner->info.stage == MESA_SHADER_TASK)
          owner = shaders[1];
+      if (task_prepass) {
+         /* The mesh pipeline owns the extra library, including cache
+          * serialization and destruction like its task and fragment stages. */
+         owner->info.mesh_record_bytes = record_bytes;
+         for (unsigned j = 0; j < 3; j++)
+            owner->info.task_local_size[j] = task_prepass->info.workgroup_size[j];
+         owner->info.vs.additional_stages_bits |= BITFIELD_BIT(MESA_SHADER_COMPUTE);
+         kk_compile_msl(pdev, task_prepass, NULL, &owner->msl_data[MESA_SHADER_COMPUTE], false);
+      }
       gather_graphics_pipeline_create_info(state, shaders, total_shaders, owner);
       owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX;
       result = kk_compile_graphics_pipeline(dev, owner);

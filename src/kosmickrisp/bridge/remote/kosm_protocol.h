@@ -287,6 +287,8 @@ enum kosm_op {
    KOSM_OP_S_DRAW_MESH = 0x89,
    KOSM_OP_S_DRAW_MESH_INDIRECT = 0x8a,
    KOSM_OP_S_CB_TIMESTAMP = 0x8b,
+   KOSM_OP_S_MESH_RANGE = 0x8c,
+   KOSM_OP_S_MESH_NEXT = 0x8d,
 
    /* Variable-geometry ray queries (KOSM_FEATURE_RAY_QUERY). */
    KOSM_OP_QUERY_AS_SIZES = 0x0c,
@@ -352,6 +354,7 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_SHOW_PQ                   1u
 /* Variable-geometry acceleration structure builds and inline ray queries. */
 #define KOSM_FEATURE_RAY_QUERY         (1u << 18)
+#define KOSM_FEATURE_MESH_RANGE        (1u << 19)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */

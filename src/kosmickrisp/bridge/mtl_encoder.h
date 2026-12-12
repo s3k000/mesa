@@ -131,6 +131,8 @@ void mtl_render_set_argument_table(mtl_render_encoder *encoder,
                                    mtl_argument_table *table,
                                    enum mtl_render_stages stages);
 
+void kosm_mesh_range(mtl_command_buffer *cmd, uint64_t count);
+void kosm_mesh_next(mtl_command_buffer *cmd);
 void kosm_draw_mesh(mtl_render_encoder *encoder, const uint32_t grid[3],
                     const uint32_t object_tg[3], const uint32_t mesh_tg[3]);
 void kosm_draw_mesh_indirect(mtl_render_encoder *encoder, uint64_t address,

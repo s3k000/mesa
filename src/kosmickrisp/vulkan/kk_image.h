@@ -72,6 +72,12 @@ struct kk_image {
    /* An image of Mesa's window system (wsi_image_create_info): its memory
     * has pages, whatever else it is. */
    bool wsi;
+#if KK_SPARSE_R64
+   /* Opaque sparse bindings have a stable VA but no Metal texture. */
+   mtl_buffer *sparse_buffer;
+   uint64_t sparse_size;
+   bool sparse_tiled;
+#endif
 
    uint8_t plane_count;
    struct kk_image_plane planes[3];

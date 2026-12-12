@@ -50,6 +50,11 @@ kk_tess_info_merge(struct kk_tess_info a, struct kk_tess_info b)
 struct kk_shader_info {
    mesa_shader_stage stage;
    bool uses_per_draw_data;
+   bool pair_mesh_grid;
+   uint32_t mesh_spill_bytes; /* One mesh workgroup, independent of task fan-out. */
+   uint32_t mesh_groups_per_task;
+   uint32_t mesh_record_bytes;
+   uint32_t task_local_size[3];
    uint32_t mesh_local_size[3]; /* Mesh or task workgroup. */
    uint32_t payload_bytes;
 
@@ -217,12 +222,45 @@ kk_nir_lower_descriptors(nir_shader *nir,
 /* KK_WORKAROUND_18 */
 bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
 
+bool kk_nir_needs_mesh_grid(nir_shader *task);
+#define KK_MESH_BATCH_BYTES (64u << 20)
+/* A flattened object launch still has a 16-bit X dimension. Leave
+ * smaller, unsliced grids in their original three dimensions. */
+static inline uint32_t
+kk_mesh_tile_groups(uint32_t bound, uint32_t group_bytes)
+{
+   if (!group_bytes || bound <= KK_MESH_BATCH_BYTES / group_bytes)
+      return 0;
+   return MIN2(65535u, KK_MESH_BATCH_BYTES / group_bytes);
+}
+
+nir_shader *kk_nir_mesh_prepass(nir_shader *task, nir_shader *mesh,
+                                unsigned *record_bytes, unsigned tile_groups);
+bool kk_nir_pair_mesh_grid(nir_shader *task, nir_shader *mesh);
+void kk_nir_mesh_batches(nir_shader *shader, unsigned stride);
+void kk_nir_mesh_queries(nir_shader *shader, bool paired);
+struct nir_builder;
+void kk_nir_statistics(nir_shader *s);
+void kk_nir_count_coarse_fragments(nir_block *body);
+void kk_nir_add_stat(struct nir_builder *b, nir_def *addr, nir_def *lo, nir_def *hi);
+bool kk_nir_link_mesh_distances(nir_shader *mesh, nir_shader *fs);
+uint32_t kk_nir_pack_mesh_outputs(nir_shader *task, nir_shader *mesh, nir_shader *fs,
+                                  unsigned *groups_per_task);
+struct kk_mesh_assembly;
+void kk_nir_assemble_mesh_outputs(nir_shader *mesh, nir_shader *fs,
+                                  struct kk_mesh_assembly *a, nir_def *base);
+uint32_t kk_nir_spill_mesh_outputs(nir_shader *task, nir_shader *mesh, nir_shader *fs,
+                                   bool primitive, bool interpolated, bool basis,
+                                   const uint8_t widths[32],
+                                   struct kk_mesh_assembly *assembly, unsigned assembly_bytes,
+                                   unsigned *groups_per_task);
 bool kk_nir_lower_poly(struct nir_shader *nir);
 bool kk_nir_lower_null_images(nir_shader *nir);
 
 bool kk_nir_lower_textures(nir_shader *nir);
 
 bool kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask);
+void kk_nir_mesh_multiview(nir_shader *nir, uint32_t view_mask);
 bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
 
 /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */

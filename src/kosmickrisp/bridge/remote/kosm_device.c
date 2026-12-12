@@ -1134,6 +1134,12 @@ kosm_device_supports_mesh(mtl_device *dev)
    return (CAPS(dev)->features & KOSM_FEATURE_MESH) != 0;
 }
 
+bool
+kosm_device_supports_mesh_range(mtl_device *dev)
+{
+   return (CAPS(dev)->features & KOSM_FEATURE_MESH_RANGE) != 0;
+}
+
 uint64_t
 mtl_device_timestamp_frequency(mtl_device *dev)
 {

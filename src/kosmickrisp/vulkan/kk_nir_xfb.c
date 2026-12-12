@@ -373,6 +373,143 @@ load_param(nir_builder *b, nir_def *params, unsigned offset, unsigned bit_size)
    load_param(b, params, offsetof(struct poly_geometry_params, field),         \
               sizeof(((struct poly_geometry_params *)0)->field) * 8)
 
+static nir_def *
+segment_prims(nir_builder *b, nir_def *vertices, nir_def *prefix, nir_def *step)
+{
+   return nir_udiv(b, nir_usub_sat(b, vertices, prefix), step);
+}
+
+/* Count before topology conversion, after predication. Strip starts and
+ * incomplete lists must be accounted for separately at every restart. */
+static void
+build_statistics(nir_builder *b)
+{
+#define ARG(field, bits) load_arg(b, offsetof(struct kk_stat_args, field), bits, NULL)
+   nir_def *id = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   nir_def *offset = nir_imul(b, nir_u2u64(b, id), nir_u2u64(b, ARG(stride, 32)));
+   nir_def *src = nir_iadd(b, ARG(draws, 64), offset);
+   nir_def *draw = nir_load_global(b, 3, 32, src, .align_mul = 4);
+   nir_def *n = nir_channel(b, draw, 0), *instances = nir_channel(b, draw, 1);
+   nir_def *prefix = ARG(prefix, 32), *step = ARG(step, 32);
+   nir_def *bytes = ARG(index_bytes, 32);
+   nir_def *z = nir_imm_int(b, 0);
+   nir_push_if(b, nir_iand(b, nir_ine_imm(b, bytes, 0), nir_ine_imm(b, instances, 0)));
+   nir_def *base = ARG(indices, 64), *limit = ARG(index_count, 64);
+   nir_def *first = nir_u2u64(b, nir_channel(b, draw, 2));
+   nir_def *restart = ARG(restart, 32);
+   nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "index");
+   nir_variable *run = nir_local_variable_create(b->impl, glsl_uint_type(), "run");
+   nir_variable *complete = nir_local_variable_create(b->impl, glsl_uint_type(), "complete");
+   nir_variable *skipped = nir_local_variable_create(b->impl, glsl_uint_type(), "skipped");
+   nir_store_var(b, i, z, 1);
+   nir_store_var(b, run, z, 1);
+   nir_store_var(b, complete, z, 1);
+   nir_store_var(b, skipped, z, 1);
+   nir_loop *loop = nir_push_loop(b);
+   nir_def *j = nir_load_var(b, i);
+   nir_break_if(b, nir_uge(b, j, n));
+   nir_def *index = nir_iadd(b, first, nir_u2u64(b, j));
+   nir_push_if(b, nir_ult(b, index, limit));
+   nir_def *addr = nir_iadd(b, base, nir_imul(b, index, nir_u2u64(b, bytes)));
+   nir_push_if(b, nir_ieq_imm(b, bytes, 1));
+   nir_def *u8 = nir_u2u32(b, nir_load_global(b, 1, 8, addr, .align_mul = 1));
+   nir_push_else(b, NULL);
+   nir_push_if(b, nir_ieq_imm(b, bytes, 2));
+   nir_def *u16 = nir_u2u32(b, nir_load_global(b, 1, 16, addr, .align_mul = 2));
+   nir_push_else(b, NULL);
+   nir_def *u32 = nir_load_global(b, 1, 32, addr, .align_mul = 4);
+   nir_pop_if(b, NULL);
+   nir_def *wide = nir_if_phi(b, u16, u32);
+   nir_pop_if(b, NULL);
+   nir_def *value = nir_if_phi(b, u8, wide);
+   nir_pop_if(b, NULL);
+   value = nir_if_phi(b, value, z);
+   nir_def *length = nir_load_var(b, run);
+   nir_push_if(b, nir_ieq(b, value, restart));
+   nir_store_var(b, complete, nir_iadd(b, nir_load_var(b, complete),
+                                      segment_prims(b, length, prefix, step)), 1);
+   nir_store_var(b, skipped, nir_iadd_imm(b, nir_load_var(b, skipped), 1), 1);
+   nir_store_var(b, run, z, 1);
+   nir_push_else(b, NULL);
+   nir_store_var(b, run, nir_iadd_imm(b, length, 1), 1);
+   nir_pop_if(b, NULL);
+   nir_store_var(b, i, nir_iadd_imm(b, j, 1), 1);
+   nir_pop_loop(b, loop);
+   nir_def *v = nir_isub(b, n, nir_load_var(b, skipped));
+   nir_def *p = nir_iadd(b, nir_load_var(b, complete),
+                         segment_prims(b, nir_load_var(b, run), prefix, step));
+   nir_push_else(b, NULL);
+   nir_def *plain = segment_prims(b, n, prefix, step);
+   nir_pop_if(b, NULL);
+   v = nir_if_phi(b, v, n);
+   p = nir_if_phi(b, p, plain);
+   nir_def *lo = nir_imul(b, p, instances);
+   nir_def *hi = nir_umul_high(b, p, instances);
+   kk_nir_add_stat(b, ARG(vertices, 64), nir_imul(b, v, instances),
+                   nir_umul_high(b, v, instances));
+   kk_nir_add_stat(b, ARG(primitives, 64), lo, hi);
+   kk_nir_add_stat(b, ARG(patches, 64), lo, hi);
+   kk_nir_add_stat(b, ARG(clip_in, 64), lo, hi);
+   kk_nir_add_stat(b, ARG(clip_out, 64), lo, hi);
+#undef ARG
+}
+
+/* Leave the application's indirect command buffer untouched. One thread
+ * per command, including entries zeroed by the count predicate. */
+static void
+build_pair_mesh_grid(nir_builder *b)
+{
+   nir_def *id = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   nir_def *src = load_arg(b, offsetof(struct kk_pair_mesh_args, src), 64, NULL);
+   nir_def *dst = load_arg(b, offsetof(struct kk_pair_mesh_args, dst), 64, NULL);
+   nir_def *stride = load_arg(b, offsetof(struct kk_pair_mesh_args, stride), 64, NULL);
+   src = nir_iadd(b, src, nir_imul(b, nir_u2u64(b, id), stride));
+   dst = nir_iadd(b, dst, nir_u2u64(b, nir_imul_imm(b, id, 12)));
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *v = nir_load_global(b, 1, 32, nir_iadd_imm(b, src, 4 * i));
+      nir_store_global(b, i ? v : nir_ishl_imm(b, v, 1), nir_iadd_imm(b, dst, 4 * i));
+   }
+}
+
+/* Produce consecutive compute and object indirect commands for each
+ * batch, including zero-sized batches and predicated draws. */
+static void
+build_mesh_batches(nir_builder *b)
+{
+   nir_def *id = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   nir_def *src = load_arg(b, offsetof(struct kk_mesh_batches_args, src), 64, NULL);
+   nir_def *dst = load_arg(b, offsetof(struct kk_mesh_batches_args, dst), 64, NULL);
+   nir_def *cap = load_arg(b, offsetof(struct kk_mesh_batches_args, capacity), 32, NULL);
+   nir_def *grid = nir_load_global(b, 3, 32, src, .align_mul = 4);
+   nir_def *n = nir_imul(b, nir_channel(b, grid, 0), nir_channel(b, grid, 1));
+   n = nir_imul(b, n, nir_channel(b, grid, 2));
+   nir_def *streamed = load_arg(b, offsetof(struct kk_mesh_batches_args, streamed), 32, NULL);
+   nir_def *start = nir_imul(b, id, cap);
+   nir_push_if(b, nir_ine_imm(b, streamed, 0));
+   /* Reuse one indirect command pair. The first dispatch publishes the
+    * count and resets the cursor even on a replay of this command buffer. */
+   nir_def *out = load_arg(b, offsetof(struct kk_mesh_batches_args, batch_start), 64, NULL);
+   nir_def *cursor = nir_iadd_imm(b, dst, 36);
+   nir_push_if(b, nir_ieq_imm(b, out, 0));
+   nir_def *count = nir_udiv(b, nir_iadd(b, n, nir_iadd_imm(b, cap, -1)), cap);
+   nir_store_global(b, count, nir_iadd_imm(b, dst, 32), .align_mul = 4);
+   nir_store_global(b, nir_imm_int(b, 0), cursor, .align_mul = 4);
+   nir_push_else(b, NULL);
+   nir_def *index = nir_load_global(b, 1, 32, cursor, .align_mul = 4);
+   nir_store_global(b, index, out, .align_mul = 4);
+   nir_store_global(b, nir_iadd(b, index, cap), cursor, .align_mul = 4);
+   nir_pop_if(b, NULL);
+   nir_def *next = nir_if_phi(b, start, index);
+   nir_pop_if(b, NULL);
+   start = nir_if_phi(b, next, start);
+   n = nir_umin(b, cap, nir_usub_sat(b, n, start));
+   dst = nir_iadd(b, dst, nir_u2u64(b, nir_imul_imm(b, id, 32)));
+   nir_def *one = nir_imm_int(b, 1);
+   nir_store_global(b, nir_vec3(b, n, one, one), dst, .align_mul = 16);
+   nir_store_global(b, nir_vec3(b, nir_ishl_imm(b, n, 1), one, one),
+                    nir_iadd_imm(b, dst, 16), .align_mul = 16);
+}
+
 /* One thread for each entry: *dst = max(*src - sub, 0) / div. */
 static void
 build_copy(nir_builder *b)
@@ -478,6 +615,9 @@ kk_nir_xfb_kernel(enum kk_xfb_kernel kernel,
 {
    static const char *names[KK_XFB_KERNEL_NUM] = {
       [KK_XFB_KERNEL_COPY] = "xfb copy",
+      [KK_KERNEL_PAIR_MESH_GRID] = "pair mesh grid",
+      [KK_KERNEL_MESH_BATCHES] = "mesh batches",
+      [KK_KERNEL_STATISTICS] = "input assembly statistics",
       [KK_XFB_KERNEL_PREFIX_SUM] = "xfb prefix sum",
       [KK_XFB_KERNEL_SETUP] = "xfb setup",
    };
@@ -488,6 +628,15 @@ kk_nir_xfb_kernel(enum kk_xfb_kernel kernel,
    b.shader->info.workgroup_size[2] = 1;
 
    switch (kernel) {
+   case KK_KERNEL_STATISTICS:
+      build_statistics(&b);
+      break;
+   case KK_KERNEL_MESH_BATCHES:
+      build_mesh_batches(&b);
+      break;
+   case KK_KERNEL_PAIR_MESH_GRID:
+      build_pair_mesh_grid(&b);
+      break;
    case KK_XFB_KERNEL_COPY:
       build_copy(&b);
       break;

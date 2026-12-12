@@ -2145,6 +2145,9 @@ struct kh_stream {
    struct kh_region *r;               /* current chunk's region */
    uint64_t pos;                      /* in it */
    uint32_t chunks;
+   struct kh_region *mesh_region;
+   uint64_t mesh_pos, mesh_bytes;
+   uint32_t mesh_left;
    uint32_t rec[256];                 /* the copy of the current record */
    uint32_t words;
    char why[96];                      /* the check that failed, if it says */
@@ -2388,6 +2391,11 @@ stream_next(struct kh_stream *s)
    if (s->rec[0] != h0)
       return KOSM_ERR_STREAM; /* changed while we read it */
    s->words = words;
+   if (s->mesh_left) {
+      s->mesh_bytes += words * 4u;
+      if (s->mesh_bytes > KOSM_MAX_STREAM_CHUNKS * 65536ull)
+         return KOSM_ERR_LIMIT;
+   }
    s->pos += words * 4u;
    s->records++;
    return KOSM_ERR_NONE;
@@ -2821,9 +2829,43 @@ stream_record(struct kh_stream *s, bool *end)
       return arg ? KOSM_ERR_OP : (zero(rec + 1, (words - 1) * 4) ? 0 : KOSM_ERR_OP);
    case KOSM_OP_S_END:
       WANT(1);
-      if (arg || s->enc)
+      if (arg || s->enc || s->mesh_left)
          return KOSM_ERR_STREAM;
       *end = true;
+      return KOSM_ERR_NONE;
+   case KOSM_OP_S_MESH_RANGE: {
+      WANT(KOSM_WORDS(struct kosm_s_mesh_range));
+      if (arg || s->enc || s->mesh_left || !s->batch ||
+          !(c->host->dp->caps.features & KOSM_FEATURE_MESH_RANGE))
+         return KOSM_ERR_STREAM;
+      const struct kosm_s_mesh_range *m = (const void *)rec;
+      uint64_t addr = kosm_u64_get(m->count);
+      s->addr_hit = NULL;
+      uint32_t err = addr_check(s, addr, sizeof(uint32_t));
+      struct kh_region *r = s->addr_hit;
+      if (err || !r || !r->ptr || (r->flags & KOSM_REGION_STREAMS))
+         return KOSM_ERR_REGION;
+      /* Finish the GPU count producer before reading its single word.
+       * No guest-provided jump target and no wait per repeated batch. */
+      if (!kh_x_submit_prefix(s->q, s->batch))
+         return KOSM_ERR_STREAM;
+      uint32_t n;
+      memcpy(&n, r->ptr + (addr - r->gpu), sizeof(n));
+      if (n > (1u << 22))
+         return KOSM_ERR_RANGE;
+      s->mesh_left = n ? n : 1;
+      s->mesh_region = s->r;
+      s->mesh_pos = s->pos;
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_MESH_NEXT:
+      WANT(1);
+      if (arg || s->enc || !s->mesh_left)
+         return KOSM_ERR_STREAM;
+      if (--s->mesh_left) {
+         s->r = s->mesh_region;
+         s->pos = s->mesh_pos;
+      }
       return KOSM_ERR_NONE;
    case KOSM_OP_S_JUMP: {
       WANT(KOSM_WORDS(struct kosm_s_jump));

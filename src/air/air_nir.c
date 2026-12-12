@@ -18,6 +18,7 @@
 #include "air_private.h"
 
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 #include "util/memstream.h"
 #include "util/u_string.h"
 
@@ -717,6 +718,753 @@ lower_norm_packing(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/* Only one invocation may access the word during this step. In particular,
+ * a failed compare-exchange reads the value without writing it back. */
+static nir_def *
+atomic64_step(nir_builder *b, nir_intrinsic_instr *intr, bool device)
+{
+   const bool store = intr->intrinsic == nir_intrinsic_store_shared ||
+                      intr->intrinsic == nir_intrinsic_store_global;
+   nir_def *offset = intr->src[store ? 1 : 0].ssa;
+   const unsigned base = device ? 0 : nir_intrinsic_base(intr);
+   const unsigned access = nir_intrinsic_access(intr) &
+                           ~(ACCESS_ATOMIC | ACCESS_CAN_SPECULATE | ACCESS_CAN_REORDER);
+
+   nir_def *old = NULL;
+   if (!store) {
+      old = device ? nir_load_global(b, 1, 64, offset,
+                                     .align_mul = 8, .access = access)
+                   : nir_load_shared(b, 1, 64, offset, .base = base,
+                                     .align_mul = 8, .access = access);
+   }
+   if (intr->intrinsic == nir_intrinsic_load_shared ||
+       intr->intrinsic == nir_intrinsic_load_global)
+      return old;
+
+   nir_if *match = NULL;
+   nir_def *next;
+   if (store) {
+      next = intr->src[0].ssa;
+   } else if (intr->intrinsic == nir_intrinsic_shared_atomic_swap ||
+              intr->intrinsic == nir_intrinsic_global_atomic_swap) {
+      match = nir_push_if(b, nir_ieq(b, old, intr->src[1].ssa));
+      next = intr->src[2].ssa;
+   } else {
+      nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+      nir_def *arg = intr->src[1].ssa;
+      next = op == nir_atomic_op_xchg
+                ? arg
+                : nir_build_alu2(b, nir_atomic_op_to_alu(op), old, arg);
+   }
+   if (device)
+      nir_store_global(b, next, offset, .align_mul = 8, .access = access,
+                       .write_mask = 1);
+   else
+      nir_store_shared(b, next, offset, .base = base, .align_mul = 8,
+                       .access = access, .write_mask = 1);
+   if (match)
+      nir_pop_if(b, match);
+   return old;
+}
+
+static void
+shared64_barrier(nir_builder *b)
+{
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+}
+
+static bool
+is_atomic64(nir_intrinsic_instr *intr, bool device)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_store_shared:
+      if (device != (intr->intrinsic == nir_intrinsic_load_global ||
+                     intr->intrinsic == nir_intrinsic_store_global))
+         return false;
+      if (!(nir_intrinsic_access(intr) & ACCESS_ATOMIC))
+         return false;
+      break;
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_shared_atomic: {
+      if (device != (intr->intrinsic == nir_intrinsic_global_atomic))
+         return false;
+      nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+      if (nir_atomic_op_type(op) == nir_type_float ||
+          (op != nir_atomic_op_xchg && nir_atomic_op_to_alu(op) == nir_num_opcodes))
+         return false;
+      break;
+   }
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_shared_atomic_swap:
+      if (device != (intr->intrinsic == nir_intrinsic_global_atomic_swap))
+         return false;
+      if (nir_intrinsic_atomic_op(intr) != nir_atomic_op_cmpxchg)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   const bool store = intr->intrinsic == nir_intrinsic_store_shared ||
+                      intr->intrinsic == nir_intrinsic_store_global;
+   nir_def *word = store ? intr->src[0].ssa : &intr->def;
+   return word->bit_size == 64 && word->num_components == 1 &&
+          !(nir_intrinsic_access(intr) & ACCESS_VOLATILE);
+}
+
+struct shared64_state {
+   unsigned count;
+   unsigned lock;
+   uint32_t device_lock_offset;
+   bool allow_combine;
+};
+
+struct global64_state {
+   uint32_t lock_offset;
+   bool allow_combine;
+};
+
+/* Signed and unsigned integer texels have the same physical bits.
+ * The NIR atomic opcode selects signed or unsigned comparison after
+ * both halves have been combined into the full 64-bit value. */
+static bool
+image64_integer_format(const nir_intrinsic_instr *intr)
+{
+   enum pipe_format format = nir_intrinsic_format(intr);
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   return (format == PIPE_FORMAT_R64_UINT || format == PIPE_FORMAT_R64_SINT) &&
+          (dim == GLSL_SAMPLER_DIM_2D ||
+           (dim == GLSL_SAMPLER_DIM_3D && !nir_intrinsic_image_array(intr)));
+}
+
+/* Plain R64 storage accesses use the same physical layout as the
+ * locked operations. A one-channel load has a default alpha, which the
+ * physical texture supplies even when robustness changes the result. */
+static bool
+lower_storage_image64(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const bool store = intr->intrinsic == nir_intrinsic_bindless_image_store;
+   if (!store && intr->intrinsic != nir_intrinsic_bindless_image_load)
+      return false;
+   const unsigned access = nir_intrinsic_access(intr);
+   const nir_def *word = store ? intr->src[3].ssa : &intr->def;
+   nir_src lod = intr->src[store ? 4 : 3];
+   if (word->bit_size != 64 || word->num_components > 4 ||
+       !image64_integer_format(intr) ||
+       !nir_src_is_const(lod) ||
+       nir_src_as_uint(lod) != 0 || (access & (ACCESS_ATOMIC | ACCESS_VOLATILE)))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *texture = intr->src[0].ssa;
+   nir_def *coord = intr->src[1].ssa;
+   nir_def *zero = nir_imm_int(b, 0);
+   if (store) {
+      nir_def *x = nir_channel(b, intr->src[3].ssa, 0);
+      nir_def *pixel = nir_vec4(b, nir_u2u32(b, x),
+                                 nir_u2u32(b, nir_ushr_imm(b, x, 32)), zero, zero);
+      nir_bindless_image_store(
+         b, texture, coord, zero, pixel, zero, .access = access,
+         .image_dim = nir_intrinsic_image_dim(intr),
+         .image_array = nir_intrinsic_image_array(intr),
+         .format = PIPE_FORMAT_R32G32_UINT,
+         .src_type = nir_type_uint32);
+      nir_instr_remove(&intr->instr);
+   } else {
+      nir_def *pixel = nir_bindless_image_load(
+         b, 4, 32, texture, coord, zero, zero, .access = access,
+         .image_dim = nir_intrinsic_image_dim(intr),
+         .image_array = nir_intrinsic_image_array(intr),
+         .format = PIPE_FORMAT_R32G32_UINT,
+         .dest_type = nir_type_uint32);
+      nir_def *lo = nir_u2u64(b, nir_channel(b, pixel, 0));
+      nir_def *hi = nir_u2u64(b, nir_channel(b, pixel, 1));
+      nir_def *x = nir_ior(b, lo, nir_ishl_imm(b, hi, 32));
+      nir_def *z = nir_imm_int64(b, 0);
+      nir_def *rgba = nir_vec4(b, x, z, z, nir_u2u64(b, nir_channel(b, pixel, 3)));
+      nir_def_replace(&intr->def, nir_trim_vector(b, rgba, intr->def.num_components));
+   }
+   return true;
+}
+
+/* R64 integer texels use the low and high words of a Metal RG32Uint
+ * read/write texture. Require a coherent handle, not a sampled view. */
+static bool
+image64_atomic(nir_intrinsic_instr *intr)
+{
+   const bool load = intr->intrinsic == nir_intrinsic_bindless_image_load;
+   const bool store = intr->intrinsic == nir_intrinsic_bindless_image_store;
+   if (!load && !store && intr->intrinsic != nir_intrinsic_bindless_image_atomic &&
+       intr->intrinsic != nir_intrinsic_bindless_image_atomic_swap)
+      return false;
+   const nir_def *word = store ? intr->src[3].ssa : &intr->def;
+   if (word->bit_size != 64 || (!store && word->num_components != 1) ||
+       !image64_integer_format(intr) ||
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_NON_READABLE | ACCESS_NON_WRITEABLE)))
+      return false;
+   nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
+   if (!handle || handle->intrinsic != nir_intrinsic_load_texture_handle_kk ||
+       nir_intrinsic_flags(handle) != 3)
+      return false;
+   if (load || store) {
+      nir_src lod = intr->src[store ? 4 : 3];
+      return (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+             nir_src_is_const(lod) && nir_src_as_uint(lod) == 0;
+   }
+   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   if (intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap)
+      return op == nir_atomic_op_cmpxchg;
+   return op == nir_atomic_op_xchg ||
+          (nir_atomic_op_type(op) != nir_type_float &&
+           nir_atomic_op_to_alu(op) != nir_num_opcodes);
+}
+
+static nir_def *
+image64_step(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   nir_def *texture = intr->src[0].ssa;
+   nir_def *coord = intr->src[1].ssa;
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *old = NULL, *next;
+   nir_if *match = NULL;
+   if (intr->intrinsic == nir_intrinsic_bindless_image_store) {
+      next = nir_channel(b, intr->src[3].ssa, 0);
+   } else {
+      nir_def *pixel = nir_bindless_image_load(
+         b, 4, 32, texture, coord, zero, zero, .access = ACCESS_COHERENT,
+         .image_dim = nir_intrinsic_image_dim(intr),
+         .image_array = nir_intrinsic_image_array(intr),
+         .format = PIPE_FORMAT_R32G32_UINT,
+         .dest_type = nir_type_uint32);
+      nir_def *lo = nir_u2u64(b, nir_channel(b, pixel, 0));
+      nir_def *hi = nir_u2u64(b, nir_channel(b, pixel, 1));
+      old = nir_ior(b, lo, nir_ishl_imm(b, hi, 32));
+      if (intr->intrinsic == nir_intrinsic_bindless_image_load)
+         return old;
+
+      nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+      nir_def *arg = intr->src[3].ssa;
+      if (op == nir_atomic_op_cmpxchg) {
+         match = nir_push_if(b, nir_ieq(b, old, arg));
+         next = intr->src[4].ssa;
+      } else {
+         next = op == nir_atomic_op_xchg
+                   ? arg
+                   : nir_build_alu2(b, nir_atomic_op_to_alu(op), old, arg);
+      }
+   }
+   nir_def *value = nir_vec4(b, nir_u2u32(b, next),
+                              nir_u2u32(b, nir_ushr_imm(b, next, 32)), zero, zero);
+   nir_bindless_image_store(
+      b, texture, coord, zero, value, zero, .access = ACCESS_COHERENT,
+      .image_dim = nir_intrinsic_image_dim(intr),
+      .image_array = nir_intrinsic_image_array(intr),
+      .format = PIPE_FORMAT_R32G32_UINT,
+      .src_type = nir_type_uint32);
+   nir_bindless_image_fence_kk(b, texture);
+   if (match)
+      nir_pop_if(b, match);
+   return old;
+}
+
+static void
+atomic64_fence(nir_builder *b, bool device, bool device_lock, bool image)
+{
+   nir_variable_mode modes = device ? nir_var_mem_global : nir_var_mem_shared;
+   if (device_lock)
+      modes |= nir_var_mem_global;
+   if (image)
+      modes |= nir_var_image;
+   nir_barrier(b, .execution_scope = SCOPE_NONE,
+               .memory_scope = device_lock ? SCOPE_DEVICE : SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = modes);
+}
+
+/* Split the operand into 24 + 24 + 16 bits. Even 32 maximal values fit
+ * in each 32-bit Metal sum. Recompose with addition so carries propagate
+ * between chunks, discarding only overflow above bit 63. */
+static nir_def *
+atomic64_sum(nir_builder *b, nir_def *arg, bool scan)
+{
+   nir_def *sum = nir_imm_int64(b, 0);
+   for (unsigned shift = 0; shift < 64; shift += 24) {
+      nir_def *part = nir_u2u32(b, nir_ushr_imm(b, arg, shift));
+      part = nir_iand_imm(b, part, 0xffffff);
+      nir_def *s = scan ? nir_exclusive_scan(b, part, .reduction_op = nir_op_iadd)
+                        : nir_reduce(b, part, .reduction_op = nir_op_iadd);
+      sum = nir_iadd(b, sum, nir_ishl_imm(b, nir_u2u64(b, s), shift));
+   }
+   return sum;
+}
+
+/* A sequence of integer additions can be linearized in increasing
+ * active-lane order. Combine only equal addresses, not colliding lock slots.
+ * The exclusive prefix recovers every old value modulo 2^64. No subgroup
+ * operation runs while holding a lock. */
+static nir_def *
+atomic64_combine_add(nir_builder *b, nir_intrinsic_instr *intr, nir_def *lane,
+                     nir_def **prefix)
+{
+   if (intr->intrinsic != nir_intrinsic_shared_atomic &&
+       intr->intrinsic != nir_intrinsic_global_atomic)
+      return NULL;
+   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   if (op != nir_atomic_op_iadd && op != nir_atomic_op_isub)
+      return NULL;
+
+   nir_def *addr = intr->src[0].ssa;
+   nir_def *arg = intr->src[1].ssa;
+   nir_def *equal = nir_ieq(b, addr, nir_read_first_invocation(b, addr));
+   nir_def *combine = nir_vote_all(b, 1, equal);
+   const bool used = !nir_def_is_unused(&intr->def);
+   nir_def *total;
+   if (nir_src_is_const(intr->src[1])) {
+      nir_def *mask = nir_ballot(b, 1, 32, nir_imm_true(b));
+      nir_def *count = nir_u2u64(b, nir_bit_count(b, mask));
+      total = nir_imul(b, arg, count);
+      if (used) {
+         nir_def *lower = nir_iand(b, mask, nir_iadd_imm(b, lane, -1));
+         *prefix = nir_imul(b, nir_u2u64(b, nir_bit_count(b, lower)), arg);
+      }
+   } else if (used) {
+      nir_def *mask = nir_ballot(b, 1, 32, nir_imm_true(b));
+      nir_def *last = nir_isub(b, nir_imm_int(b, 31), nir_uclz(b, mask));
+      *prefix = atomic64_sum(b, arg, true);
+      total = nir_read_invocation(b, nir_iadd(b, *prefix, arg), last);
+   } else {
+      total = atomic64_sum(b, arg, false);
+   }
+   if (used && op == nir_atomic_op_isub)
+      *prefix = nir_ineg(b, *prefix);
+   nir_src_rewrite(&intr->src[1], nir_bcsel(b, combine, total, arg));
+   return combine;
+}
+
+/* Only unfinished lanes attempt the exchange. A winner completes the entire
+ * operation and releases the lock before leaving the iteration. No rendezvous,
+ * retry or call to application code while held. */
+static nir_def *
+atomic64_locked(nir_builder *b, nir_intrinsic_instr *intr, nir_def *slot,
+                bool device, bool allow_combine)
+{
+   /* A shared word may use either a local 32-bit offset or a 64-bit
+    * device lock address. Global words always use a device lock. */
+   const bool device_lock = slot->bit_size == 64;
+   const bool image = image64_atomic(intr);
+   assert(!device || device_lock);
+   nir_variable *done = nir_local_variable_create(b->impl, glsl_bool_type(), "done");
+   nir_variable *result = NULL;
+   if (nir_intrinsic_infos[intr->intrinsic].has_dest &&
+       !nir_def_is_unused(&intr->def)) {
+      result = nir_local_variable_create(b->impl, glsl_uint64_t_type(), "result");
+      nir_store_var(b, result, nir_imm_int64(b, 0), 1);
+   }
+   nir_store_var(b, done, nir_imm_false(b), 1);
+   /* In compute, lanes sharing a lock can make at most one successful
+    * exchange per SIMD iteration. Elect one pending lane in that case.
+    * Keep parallel attempts for unrelated slots. Device locks all lie
+    * within a single table smaller than 2^32 bytes. */
+   nir_def *same = NULL, *lane = NULL, *combine = NULL, *prefix = NULL;
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
+      lane = nir_ishl(b, nir_imm_int(b, 1), nir_load_subgroup_invocation(b));
+      if (allow_combine)
+         combine = atomic64_combine_add(b, intr, lane, &prefix);
+      if (device) {
+         nir_def *key = nir_u2u32(b, slot);
+         same = nir_vote_all(b, 1, nir_ieq(b, key, nir_read_first_invocation(b, key)));
+      }
+   }
+   nir_loop *loop = nir_push_loop(b);
+   nir_def *attempt = nir_inot(b, nir_load_var(b, done));
+   if (lane) {
+      nir_def *mask = nir_ballot(b, 1, 32, attempt);
+      nir_def *first = nir_ieq(b, lane, nir_iand(b, mask, nir_ineg(b, mask)));
+      attempt = same ? nir_bcsel(b, same, first, attempt) : first;
+   }
+   nir_if *pending = nir_push_if(b, attempt);
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *busy = device_lock
+      ? nir_global_atomic(b, 32, slot, one, .atomic_op = nir_atomic_op_xchg)
+      : nir_shared_atomic(b, 32, slot, one, .atomic_op = nir_atomic_op_xchg);
+   nir_if *owner = nir_push_if(b, nir_ieq_imm(b, busy, 0));
+   atomic64_fence(b, device, device_lock, image);
+   nir_def *old = image ? image64_step(b, intr) : atomic64_step(b, intr, device);
+   if (result)
+      nir_store_var(b, result, old, 1);
+   atomic64_fence(b, device, device_lock, image);
+   if (device_lock)
+      nir_store_global(b, nir_imm_int(b, 0), slot, .access = ACCESS_ATOMIC,
+                       .align_mul = 4, .write_mask = 1);
+   else
+      nir_store_shared(b, nir_imm_int(b, 0), slot, .access = ACCESS_ATOMIC,
+                       .align_mul = 4, .write_mask = 1);
+   nir_store_var(b, done, nir_imm_true(b), 1);
+   nir_pop_if(b, owner);
+   nir_pop_if(b, pending);
+   /* Rejoin after release. With a lane-local break the compiler can sink
+    * the critical section past the retry loop and stall the whole SIMD. */
+   nir_def *finished = nir_load_var(b, done);
+   nir_def *complete = nir_vote_all(b, 1, finished);
+   if (combine)
+      complete = nir_bcsel(b, combine, nir_vote_any(b, 1, finished), complete);
+   nir_if *exit = nir_push_if(b, complete);
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, exit);
+   nir_pop_loop(b, loop);
+   nir_def *value = result ? nir_load_var(b, result) : NULL;
+   if (prefix) {
+      nir_def *first = nir_read_first_invocation(b, value);
+      value = nir_bcsel(b, combine, nir_iadd(b, first, prefix), value);
+   }
+   return value;
+}
+
+static nir_def *
+device_lock_address(nir_builder *b, uint32_t lock_offset, nir_def *hash)
+{
+   nir_def *root = nir_load_buffer_ptr_kk(b, 1, 64, .binding = 0);
+   nir_def *locks = nir_load_global_constant(
+      b, 1, 64, nir_iadd_imm(b, root, lock_offset), .align_mul = 8);
+   nir_def *index = nir_iand_imm(b, hash, AIR_ATOMIC64_LOCK_COUNT - 1);
+   return nir_iadd(b, locks, nir_u2u64(b, nir_ishl_imm(b, index, 2)));
+}
+
+static bool
+lower_global64(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct global64_state *state = data;
+   const bool image = image64_atomic(intr);
+   if (!image && !is_atomic64(intr, true))
+      return false;
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+       (nir_intrinsic_access(intr) & ACCESS_INCLUDE_HELPERS))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   const bool store = intr->intrinsic == nir_intrinsic_store_global;
+   nir_def *addr = intr->src[store ? 1 : 0].ssa;
+   /* Test at the operation, after any application demote. A helper's
+    * exchange need not perform a write or return a defined value. Keep
+    * helpers out of the entire loop, including the completion vote, and
+    * give any result they consume a defined placeholder. There is no
+    * application code between acquiring and releasing the lock.
+    */
+   nir_if *live = NULL;
+   nir_def *zero = NULL;
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      zero = nir_imm_int64(b, 0);
+      live = nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
+   }
+   /* Use the actual target address, independent of the descriptor, byte
+    * offset and instruction kind. Hash collisions only serialize access. */
+   /* Two image views can name the same texel through different handles.
+    * There is no physical texel address, so serialize all such views. */
+   nir_def *hash = image ? nir_imm_int(b, 0) :
+      nir_ushr_imm(b, nir_u2u32(b, addr), 3);
+   nir_def *slot = device_lock_address(b, state->lock_offset, hash);
+   nir_def *old = atomic64_locked(b, intr, slot, true, state->allow_combine);
+   if (live) {
+      nir_pop_if(b, live);
+      if (old)
+         old = nir_if_phi(b, old, zero);
+   }
+   if (old)
+      nir_def_rewrite_uses(&intr->def, old);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_shared64(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct shared64_state *state = data;
+   const unsigned count = state->count;
+   if (!is_atomic64(intr, false))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *old;
+   if (count == 1) {
+      old = atomic64_step(b, intr, false);
+   } else if (state->device_lock_offset) {
+      /* No extra shared memory. Every access from this workgroup must
+       * choose the same slot, including aliases in different branches. */
+      nir_def *id = nir_load_workgroup_id(b);
+      nir_def *hash = nir_ixor(b, nir_channel(b, id, 0),
+                              nir_imul_imm(b, nir_channel(b, id, 1), 31));
+      hash = nir_ixor(b, hash, nir_imul_imm(b, nir_channel(b, id, 2), 127));
+      nir_def *slot = device_lock_address(b, state->device_lock_offset, hash);
+      old = atomic64_locked(b, intr, slot, false, state->allow_combine);
+   } else if (state->lock) {
+      old = atomic64_locked(b, intr, nir_imm_int(b, state->lock), false,
+                            state->allow_combine);
+   } else {
+      /* Uniform workgroups can use bounded turns without a lock. */
+      const bool store = intr->intrinsic == nir_intrinsic_store_shared;
+      nir_variable *turn =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "turn");
+      nir_variable *result = NULL;
+      if (!store && !nir_def_is_unused(&intr->def)) {
+         result = nir_local_variable_create(b->impl, glsl_uint64_t_type(), "old");
+         nir_store_var(b, result, nir_imm_int64(b, 0), 1);
+      }
+      nir_def *id = nir_load_local_invocation_index(b);
+      nir_store_var(b, turn, nir_imm_int(b, 0), 1);
+      shared64_barrier(b);
+      nir_loop *loop = nir_push_loop(b);
+      nir_def *index = nir_load_var(b, turn);
+      nir_if *owner = nir_push_if(b, nir_ieq(b, id, index));
+      nir_def *value = atomic64_step(b, intr, false);
+      if (result)
+         nir_store_var(b, result, value, 1);
+      nir_pop_if(b, owner);
+      shared64_barrier(b);
+      nir_def *next = nir_iadd_imm(b, index, 1);
+      nir_store_var(b, turn, next, 1);
+      nir_if *done = nir_push_if(b, nir_ieq_imm(b, next, count));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, done);
+      nir_pop_loop(b, loop);
+      old = result ? nir_load_var(b, result) : NULL;
+   }
+   if (old)
+      nir_def_rewrite_uses(&intr->def, old);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+shared64_boundary(nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_barrier &&
+          nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP)
+         return true;
+   }
+   return false;
+}
+
+/* A whole branch can execute one invocation at a time between two existing
+ * workgroup rendezvous. No value can escape through a merge phi. Nothing in
+ * the branch may wait on another invocation, including a loop controlled by
+ * an atomic result. Limit such results to direct output stores. */
+static bool
+shared64_serializable(nir_cf_node *node)
+{
+   if (node->type != nir_cf_node_if)
+      return false;
+   nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(node));
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(node));
+   if (!shared64_boundary(before) || !shared64_boundary(after) ||
+       nir_block_first_instr(after)->type == nir_instr_type_phi)
+      return false;
+
+   nir_foreach_block_in_cf_node(block, node) {
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_alu:
+         case nir_instr_type_load_const:
+         case nir_instr_type_phi:
+         case nir_instr_type_undef:
+            continue;
+         case nir_instr_type_jump:
+            if (nir_instr_as_jump(instr)->type == nir_jump_break ||
+                nir_instr_as_jump(instr)->type == nir_jump_continue)
+               continue;
+            return false;
+         case nir_instr_type_intrinsic:
+            break;
+         default:
+            return false;
+         }
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_push_constant:
+         case nir_intrinsic_load_buffer_ptr_kk:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_local_invocation_index:
+         case nir_intrinsic_load_local_invocation_id:
+         case nir_intrinsic_load_workgroup_id:
+         case nir_intrinsic_load_global_invocation_id:
+            continue;
+         case nir_intrinsic_store_ssbo:
+         case nir_intrinsic_store_global:
+            if (nir_intrinsic_access(intr) & (ACCESS_ATOMIC | ACCESS_VOLATILE))
+               return false;
+            continue;
+         default:
+            break;
+         }
+         if (!is_atomic64(intr, false))
+            return false;
+         if (intr->intrinsic == nir_intrinsic_store_shared)
+            continue;
+         nir_foreach_use_including_if(use, &intr->def) {
+            if (nir_src_is_if(use) ||
+                nir_src_use_instr(use)->type != nir_instr_type_intrinsic)
+               return false;
+            nir_intrinsic_instr *dst = nir_instr_as_intrinsic(nir_src_use_instr(use));
+            if ((dst->intrinsic != nir_intrinsic_store_ssbo &&
+                 dst->intrinsic != nir_intrinsic_store_global) ||
+                use != &dst->src[0])
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static void
+shared64_serialize(nir_function_impl *impl, nir_cf_node *node, unsigned count)
+{
+   nir_cf_list body;
+   nir_cursor cursor = nir_cf_extract(&body, nir_before_cf_node(node),
+                                      nir_after_cf_node(node));
+   nir_builder b = nir_builder_at(cursor);
+   nir_variable *turn = nir_local_variable_create(impl, glsl_uint_type(), "turn");
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_store_var(&b, turn, nir_imm_int(&b, 0), 1);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *index = nir_load_var(&b, turn);
+   nir_if *owner = nir_push_if(&b, nir_ieq(&b, index, id));
+   b.cursor = nir_cf_reinsert(&body, b.cursor);
+   nir_pop_if(&b, owner);
+   shared64_barrier(&b);
+   nir_def *next = nir_iadd_imm(&b, index, 1);
+   nir_store_var(&b, turn, next, 1);
+   nir_if *done = nir_push_if(&b, nir_ieq_imm(&b, next, count));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, done);
+   nir_pop_loop(&b, loop);
+   nir_progress(true, impl, nir_metadata_none);
+}
+
+/* SPIR-V ordering is split into fences around the atomic. A subgroup
+ * shuffle alone cannot transfer the other lanes' memory dependencies to
+ * the leader. Inspect before inserting any implementation fences. */
+static bool
+atomic64_allow_combine(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_barrier &&
+             nir_intrinsic_execution_scope(intr) < SCOPE_WORKGROUP &&
+             nir_intrinsic_memory_semantics(intr))
+            return false;
+      }
+   }
+   return true;
+}
+
+static void
+lower_shared64_atomics(nir_shader *nir, const struct air_options *options,
+                       struct air_shader_info *info, bool allow_combine)
+{
+   if ((nir->info.stage != MESA_SHADER_COMPUTE &&
+        nir->info.stage != MESA_SHADER_MESH && nir->info.stage != MESA_SHADER_TASK) ||
+       !nir->info.shared_size ||
+       nir->info.workgroup_size_variable)
+      return;
+   /* Metal reserves one aligned grid header for object shaders. Check the
+    * total before choosing a path, including the lock-free cases. */
+   const unsigned limit = nir->info.stage == MESA_SHADER_TASK ? 32768 - 16 : 32768;
+   if (nir->info.shared_size > limit)
+      return;
+   struct shared64_state state = {.count = 1, .allow_combine = allow_combine};
+   for (unsigned i = 0; i < 3; i++) {
+      state.count *= nir->info.workgroup_size[i];
+      if (state.count == 0 || state.count > 1024)
+         return;
+   }
+   if (state.count > 1) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      bool found = false;
+      /* Prefer bounded turns even above 128 when there is no space for
+       * a local lock in an otherwise uniform compute shader. */
+      bool needs_lock = state.count > 128 &&
+                        (nir->info.stage != MESA_SHADER_COMPUTE ||
+                         nir->info.shared_size <= limit - 4);
+      bool one_region = nir->info.stage == MESA_SHADER_COMPUTE;
+      nir_cf_node *region = NULL;
+      nir_foreach_block(block, impl) {
+         if (nir_block_ends_in_jump(block) || nir_block_get_following_loop(block))
+            needs_lock = true;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (is_atomic64(intr, false)) {
+               found = true;
+               needs_lock |= block->cf_node.parent != &impl->cf_node;
+               nir_cf_node *outer = &block->cf_node;
+               while (outer->parent != &impl->cf_node)
+                  outer = outer->parent;
+               if (region && region != outer)
+                  one_region = false;
+               region = outer;
+            }
+            switch (intr->intrinsic) {
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+            case nir_intrinsic_abort:
+            case nir_intrinsic_printf_abort:
+               needs_lock = true;
+               one_region = false;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+      if (!found)
+         return;
+      if (one_region && shared64_serializable(region)) {
+         shared64_serialize(impl, region, state.count);
+         state.count = 1;
+      } else if (needs_lock && nir->info.shared_size > limit - 4) {
+         if (!options->atomic64_locks_offset)
+            return;
+         state.device_lock_offset = options->atomic64_locks_offset;
+         info->uses_atomic64_locks = true;
+      } else if (needs_lock) {
+         /* Initialize before any user branch, including an early return.
+          * Do not change the layout of application storage. */
+         state.lock = align(nir->info.shared_size, 4);
+         nir->info.shared_size = state.lock + 4;
+         nir_builder b = nir_builder_at(nir_before_impl(impl));
+         nir_def *id = nir_load_local_invocation_index(&b);
+         nir_if *first = nir_push_if(&b, nir_ieq_imm(&b, id, 0));
+         nir_store_shared(&b, nir_imm_int(&b, 0), nir_imm_int(&b, state.lock),
+                          .access = ACCESS_ATOMIC, .align_mul = 4, .write_mask = 1);
+         nir_pop_if(&b, first);
+         shared64_barrier(&b);
+         nir_progress(true, impl, nir_metadata_none);
+      }
+   }
+   bool progress = false;
+   NIR_PASS(progress, nir, nir_shader_intrinsics_pass, lower_shared64,
+            nir_metadata_none, &state);
+   if (progress) {
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+}
+
 static void
 optimize(nir_shader *nir)
 {
@@ -1205,6 +1953,161 @@ number_query(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Single-sample experiment. Reserve one flat field in the linked mesh/fragment
+ * pair. Rates are SPIR-V ShadingRate masks, independent of Metal's rate
+ * maps, which would change the rasterization of every primitive. */
+bool
+air_nir_lower_primitive_rate(nir_shader *nir, bool linked, bool marker,
+                             nir_block **fragment_body)
+{
+   const unsigned slot = VARYING_SLOT_VAR31;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (nir->info.stage == MESA_SHADER_MESH) {
+      if (!marker && (nir->info.outputs_written & BITFIELD64_BIT(slot)))
+         return false;
+      bool written = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_per_primitive_output)
+               continue;
+            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            if (sem.location != (marker ? slot : VARYING_SLOT_PRIMITIVE_SHADING_RATE))
+               continue;
+            if (intr->num_components != 1 || nir_intrinsic_component(intr) ||
+                nir_intrinsic_src_type(intr) != nir_type_int32)
+               return false;
+            sem.location = slot;
+            nir_intrinsic_set_io_semantics(intr, sem);
+
+            written = true;
+         }
+      }
+      nir_shader_gather_info(nir, impl);
+      return written;
+   }
+
+   if (nir->info.stage != MESA_SHADER_FRAGMENT ||
+       (nir->info.inputs_read & ~(marker ? BITFIELD64_BIT(slot) : 0)) ||
+       nir->info.fs.early_fragment_tests || nir->info.fs.uses_discard ||
+       nir->info.fs.needs_full_quad_helper_invocations ||
+       nir->info.fs.needs_coarse_quad_helper_invocations ||
+       nir->info.fs.uses_sample_shading || nir_start_block(impl) != nir_impl_last_block(impl))
+      return false;
+
+   /* Coarse derivatives need a neighbourhood of coarse fragments and
+    * interpolated inputs need a different position. Reject both here. */
+   nir_intrinsic_instr *store = NULL;
+   bool marked = false;
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      if (instr->type == nir_instr_type_load_const ||
+          instr->type == nir_instr_type_alu)
+         continue;
+      if (instr->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_per_primitive_input:
+         if (!marker || nir_intrinsic_io_semantics(intr).location != slot ||
+             intr->num_components != 1 || intr->def.bit_size != 32 ||
+             nir_intrinsic_component(intr) || !nir_src_is_const(intr->src[0]) ||
+             nir_src_as_uint(intr->src[0]))
+            return false;
+         marked = true;
+         break;
+      case nir_intrinsic_load_frag_shading_rate:
+         if (marker)
+            return false;
+         break;
+      case nir_intrinsic_vulkan_resource_index:
+      case nir_intrinsic_load_vulkan_descriptor:
+      case nir_intrinsic_global_atomic:
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_store_global:
+      case nir_intrinsic_ssbo_atomic:
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_store_ssbo:
+         break;
+      case nir_intrinsic_store_output:
+         if (store || nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DATA0 ||
+             nir_intrinsic_write_mask(intr) != 0xf ||
+             nir_intrinsic_src_type(intr) != nir_type_float32 ||
+             !nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]))
+            return false;
+         store = intr;
+         break;
+      default:
+         return false;
+      }
+   }
+   if (!store || (marker && !marked))
+      return false;
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_io_semantics sem = {.location = slot, .num_slots = 1};
+   nir_def *raw;
+   if (linked) {
+      raw = nir_load_per_primitive_input(&b, 1, 32, zero,
+                                         .dest_type = nir_type_int32, .io_semantics = sem);
+   } else {
+      nir_variable *input = nir_variable_create(nir, nir_var_shader_in,
+                                                glsl_int_type(), "primitive_rate");
+      input->data.location = slot;
+      input->data.interpolation = INTERP_MODE_FLAT;
+      input->data.per_primitive = true;
+      raw = nir_load_input(&b, 1, 32, zero, .dest_type = nir_type_int32, .io_semantics = sem);
+   }
+   nir_def *x = nir_b2i32(&b, nir_ine_imm(&b, nir_iand_imm(&b, raw, 12), 0));
+   nir_def *y = nir_b2i32(&b, nir_ine_imm(&b, nir_iand_imm(&b, raw, 3), 0));
+   nir_def *rate = nir_ior(&b, nir_ishl_imm(&b, x, 2), y);
+
+   /* The M5 numbers lanes within each quad by x + 2*y. Choose a covered
+    * lane in the same row, column or quad, including at primitive edges.
+    * In an all-helper group no lane executes the body. */
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *live = nir_inot(&b, nir_is_helper_invocation(&b, 1));
+   nir_def *mask = nir_ior(&b, x, nir_ishl_imm(&b, y, 1));
+   nir_def *base = nir_iand(&b, lane, nir_inot(&b, mask));
+   nir_def *rows = nir_ior_imm(&b, nir_ishl_imm(&b, y, 2), 1);
+   nir_def *cols = nir_ior_imm(&b, nir_ishl_imm(&b, x, 1), 1);
+   nir_def *group = nir_ishl(&b, nir_imul(&b, rows, cols), base);
+   nir_def *active = nir_iand(&b, nir_ballot(&b, 1, 32, live), group);
+   /* Set the lowest bit of the group as a fallback for all-helper groups. */
+   nir_def *fallback = nir_ishl(&b, nir_imm_int(&b, 1), base);
+   nir_def *highest = nir_uclz(&b, nir_ior(&b, active, fallback));
+   nir_def *leader = nir_isub(&b, nir_imm_int(&b, 31), highest);
+   nir_def *black = nir_imm_zero(&b, 4, 32);
+   nir_if *guard = nir_push_if(&b, nir_iand(&b, live, nir_ieq(&b, lane, leader)));
+   if (fragment_body)
+      *fragment_body = nir_if_first_then_block(guard);
+   nir_block *body = store->instr.block;
+   nir_foreach_instr_safe(instr, body) {
+      if (instr == &store->instr)
+         continue;
+      nir_instr_remove(instr);
+      if (instr->type == nir_instr_type_intrinsic &&
+          (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_shading_rate ||
+           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_per_primitive_input))
+         nir_def_rewrite_uses(&nir_instr_as_intrinsic(instr)->def, rate);
+      else
+         nir_builder_instr_insert(&b, instr);
+   }
+   nir_pop_if(&b, guard);
+   nir_def *value = nir_if_phi(&b, store->src[0].ssa, black);
+   nir_def *rgba[4];
+   for (unsigned c = 0; c < 4; c++)
+      rgba[c] = nir_shuffle(&b, nir_channel(&b, value, c), leader);
+   nir_src_rewrite(&store->src[0], nir_vec(&b, rgba, 4));
+   nir_src_rewrite(&store->src[1], zero);
+   nir_progress(true, impl, nir_metadata_none);
+   nir_shader_gather_info(nir, impl);
+   nir_validate_shader(nir, "after primitive shading rate");
+   return true;
+}
+
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -1225,10 +2128,12 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       return false;
    }
    if (nir->info.stage == MESA_SHADER_MESH &&
-       (nir->info.mesh.primitive_type != MESA_PRIM_TRIANGLES ||
+       ((nir->info.mesh.primitive_type != MESA_PRIM_POINTS &&
+         nir->info.mesh.primitive_type != MESA_PRIM_LINES &&
+         nir->info.mesh.primitive_type != MESA_PRIM_TRIANGLES) ||
         nir->info.mesh.max_vertices_out > 256 ||
         nir->info.mesh.max_primitives_out > 256)) {
-      *error = strdup("mesh AIR requires triangles and at most 256 vertices and primitives");
+      *error = strdup("unsupported mesh topology or more than 256 vertices or primitives");
       return false;
    }
    if ((nir->info.stage == MESA_SHADER_MESH || nir->info.stage == MESA_SHADER_TASK) &&
@@ -1410,6 +2315,26 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_float_class,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
+   const bool allow_combine = atomic64_allow_combine(nir);
+   lower_shared64_atomics(nir, options, info, allow_combine);
+   if (options->atomic64_locks_offset &&
+       (nir->info.stage == MESA_SHADER_COMPUTE ||
+        nir->info.stage == MESA_SHADER_TASK ||
+        nir->info.stage == MESA_SHADER_MESH ||
+        nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_FRAGMENT)) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_storage_image64,
+               nir_metadata_control_flow, NULL);
+      bool progress = false;
+      struct global64_state state = { options->atomic64_locks_offset, allow_combine };
+      NIR_PASS(progress, nir, nir_shader_intrinsics_pass, lower_global64,
+               nir_metadata_none, &state);
+      if (progress) {
+         info->uses_atomic64_locks = true;
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
       nir_foreach_instr(instr, block) {

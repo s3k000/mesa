@@ -28,7 +28,10 @@ struct kk_sampled_image_descriptor {
 
    uint16_t pad_to_64_bits;
    uint32_t border[4];
-   uint64_t pad_to_power_2[3];
+   /* Zero for unsupported views and samplers. These can be bound separately. */
+   uint32_t bilinear_size[2];
+   uint32_t bilinear_sampler;
+   uint32_t pad_to_power_2[3];
 };
 
 static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
@@ -39,7 +42,8 @@ struct kk_storage_image_descriptor {
 #if KK_SHADER_2D_VIEW_OF_3D
    /* Zero for ordinary images, z + 1 for a 2D slice of a 3D mip. */
    uint32_t slice_plus_one;
-   uint32_t pad;
+   /* Nonzero for a sparse R64 VA in place of a texture ID. */
+   uint32_t sparse_extent;
 #endif
 };
 
@@ -51,14 +55,17 @@ static_assert(sizeof(struct kk_storage_image_descriptor) ==
  * image descriptors.
  */
 struct kk_texel_buffer_descriptor {
-   uint64_t image_gpu_resource_id;
+   union {
+      uint64_t image_gpu_resource_id;
+      uint64_t r64_address;
+   };
 
    /* Non-zero for an RGB32 view on a GPU without the 96-bit texel buffer
     * formats (before Apple 11): the texture is the R32 format of the same
     * type, three texels an element. See kk_nir_lower_descriptors.c.
     */
    uint32_t rgb32;
-   uint32_t pad;
+   uint32_t r64_elements;
 };
 
 static_assert(sizeof(struct kk_texel_buffer_descriptor) == 16,

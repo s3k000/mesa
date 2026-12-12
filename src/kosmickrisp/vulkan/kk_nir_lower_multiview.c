@@ -5,6 +5,7 @@
  */
 
 #include "kk_shader.h"
+#include "kk_cmd_buffer.h"
 
 #include "nir.h"
 #include "nir_builder.h"
@@ -46,6 +47,53 @@ replace_view_id_with_value(nir_builder *b, nir_intrinsic_instr *instr,
    nir_def *view_index = (nir_def *)data;
    nir_def_replace(&instr->def, view_index);
    return true;
+}
+
+static bool
+write_mesh_view(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_set_vertex_and_primitive_count)
+      return false;
+   /* The view applies to every emitted primitive, even when the mesh
+    * shader does not read ViewIndex. Use the first invocation's count. */
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
+   nir_variable *index = nir_local_variable_create(b->impl, glsl_uint_type(), "view_prim");
+   nir_store_var(b, index, zero, 1);
+   nir_push_loop(b);
+   nir_def *i = nir_load_var(b, index);
+   nir_break_if(b, nir_uge(b, i, intr->src[1].ssa));
+   nir_store_per_primitive_output(b, (nir_def *)data, i, zero, .src_type = nir_type_int32,
+                                  .io_semantics.location = VARYING_SLOT_LAYER,
+                                  .io_semantics.num_slots = 1);
+   nir_store_var(b, index, nir_iadd_imm(b, i, 1), 1);
+   nir_pop_loop(b, NULL);
+   nir_pop_if(b, NULL);
+   return true;
+}
+
+void
+kk_nir_mesh_multiview(nir_shader *nir, uint32_t view_mask)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *view;
+   if (util_bitcount(view_mask) <= 1) {
+      view = nir_imm_int(&b, view_mask ? ffs(view_mask) - 1 : 0);
+   } else {
+      nir_def *draw = nir_load_per_draw_ptr_kk(&b, 1, 64);
+      nir_def *addr = nir_iadd_imm(&b, draw, offsetof(struct kk_per_draw_data, mesh_view_index));
+      view = nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4);
+   }
+   nir_shader_intrinsics_pass(nir, replace_view_id_with_value, nir_metadata_control_flow, view);
+   if (view_mask && nir->info.stage == MESA_SHADER_MESH) {
+      nir_shader_intrinsics_pass(nir, write_mesh_view, nir_metadata_none, view);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      nir->info.outputs_written |= VARYING_BIT_LAYER;
+      nir->info.per_primitive_outputs |= VARYING_BIT_LAYER;
+   }
+   NIR_PASS(_, nir, nir_opt_dce);
 }
 
 bool

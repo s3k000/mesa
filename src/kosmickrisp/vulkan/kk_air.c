@@ -16,6 +16,7 @@
 
 #include "kk_air.h"
 
+#include "kk_cmd_buffer.h"
 #include "kk_debug.h"
 
 #include "nir_to_air.h"
@@ -24,6 +25,7 @@
 #include "nir_builder.h"
 #include "util/format/u_format.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +82,44 @@ kk_air_constants_as_array(void)
       array = !(env && !strcmp(env, "0"));
    }
    return array;
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(atomic64_locks, "KK_KOSM_ATOMIC64_LOCKS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(r64_images, "KK_KOSM_R64_IMAGE", false)
+DEBUG_GET_ONCE_BOOL_OPTION(sparse_r64_images, "KK_KOSM_SPARSE_R64", false)
+DEBUG_GET_ONCE_BOOL_OPTION(sparse_r64_residency, "KK_KOSM_SPARSE_R64_RESIDENCY", false)
+DEBUG_GET_ONCE_BOOL_OPTION(rate_probe, "KK_KOSM_TEST_PRIMITIVE_RATE", false)
+
+bool
+kk_air_rate_probe(void)
+{
+   return debug_get_option_rate_probe();
+}
+
+bool
+kk_air_r64_images(void)
+{
+   return debug_get_option_r64_images() && kk_air_atomic64_lock_bytes() != 0;
+}
+
+bool
+kk_air_sparse_r64_images(void)
+{
+   return debug_get_option_sparse_r64_images() && kk_air_r64_images();
+}
+
+bool
+kk_air_sparse_r64_residency(void)
+{
+   return debug_get_option_sparse_r64_residency() && kk_air_sparse_r64_images();
+}
+
+uint32_t
+kk_air_atomic64_lock_bytes(void)
+{
+   return debug_get_option_atomic64_locks()
+             ? AIR_ATOMIC64_LOCK_COUNT * sizeof(uint32_t)
+             : 0;
 }
 
 static bool
@@ -395,6 +435,9 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
    struct air_shader_info *info = calloc(1, sizeof(*info));
    struct air_options options = {.function = "main_entrypoint",
                                  .max_mesh_workgroups = max_mesh_workgroups};
+   if (kk_air_atomic64_lock_bytes())
+      options.atomic64_locks_offset =
+         offsetof(struct kk_root_descriptor_table, atomic_locks);
    const char *rq = getenv("KK_KOSM_RAY_QUERY");
    options.ray_query = rq && !strcmp(rq, "1");
    char *error = NULL;
@@ -446,7 +489,7 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
       goto out;
    }
    /* The argument table's buffers, as Metal's source declares them. */
-   if (state.uses_slot[0])
+   if (state.uses_slot[0] || info->uses_atomic64_locks)
       add_buffer(info, 0, 8, "buf0");
    if (state.uses_slot[1])
       add_buffer(info, 1, 4096 * 8, "sampler_table");

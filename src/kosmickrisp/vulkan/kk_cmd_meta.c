@@ -138,6 +138,9 @@ kk_meta_begin(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
 
    save->in_meta = cmd->in_meta;
    cmd->in_meta = true;
+   /* Do not reuse the application's query addresses for a meta dispatch. */
+   if (kk_cmd_buffer_device(cmd)->vk.physical->supported_features.pipelineStatisticsQuery)
+      desc->root_dirty = true;
 
    static_assert(sizeof(save->push) == sizeof(desc->root.push),
                  "Size mismatch for push in meta_save");

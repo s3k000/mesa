@@ -18,6 +18,28 @@ protocol's working name.
 
 ## Version history
 
+### Bounded mesh draws
+
+The optional `KOSM_FEATURE_MESH_RANGE` (bit 19) accompanies mesh support.
+The guest uses it for task batches whose worst-case expansion exceeds
+4,096 passes. Hosts without the bit continue to accept ordinary mesh draws.
+
+`S_MESH_RANGE` (0x8c, three words) carries the GPU address of one aligned
+32-bit batch count in a CPU-mapped data region. The host submits the
+preceding work and waits once for that count. It saves the position after
+the record, then executes the body through `S_MESH_NEXT` (0x8d, one word)
+`max(1, count)` times. For zero batches the GPU writes zero indirect
+dimensions, so the single body preserves attachment and binding state
+without launching application work. Both records have argument zero and
+require closed encoders. Ranges cannot nest or cross a stream end.
+
+The guest seeds each argument binding with an absolute address in the
+body before using deltas. Only the GPU advances the task cursor. A task
+prepass can feed several mesh tiles without repeating task side effects.
+The decoder checks records again on every iteration, accepts counts up to
+2^22 and limits expanded range data across the stream to 64 MiB. The
+ordinary stream jump limit still applies.
+
 ### Inline ray queries
 
 A ray-tracing Metal device offers `KOSM_FEATURE_RAY_QUERY` (bit 18) when
@@ -63,8 +85,23 @@ additionally enables experimental Vulkan buffer binds on its graphics/compute
 queue. The guest suballocates a 64 MiB placement heap per context. Its
 device-local memory type backs sparse buffers in units of 16 KiB. Queue
 commits order each bind between the submission's semaphore waits and signals.
-Sparse texel-buffer views, sparse images and sparse aliasing are outside
-this experiment.
+Sparse aliasing stays disabled. The Linux AIR driver can also use this
+same transport for two narrower experiments. Both require the two buffer
+switches above, `KK_KOSM_ATOMIC64_LOCKS=1` and `KK_KOSM_R64_IMAGE=1`.
+
+- `KK_KOSM_SPARSE_R64=1` accepts opaque page bindings for optimal R64_UINT
+  and R64_SINT storage images. Only single-sample 2D images with one mip
+  and one layer are supported. The image must be fully bound before use.
+- Adding `KK_KOSM_SPARSE_R64_RESIDENCY=1` opts into experimental
+  `sparseResidencyImage2D` and `sparseImageInt64Atomics` on devices that
+  support the R64 path. Partially resident R64 storage images use one
+  16 KiB placement page per 64 by 32 texel block, including edge blocks.
+  An image narrower or shorter than one block uses an opaque mip tail.
+  R64 storage texel buffers can also use sparse pages. This mode does not
+  report shader residency queries or strict non-resident access semantics.
+
+Neither mode enables sampled images or image transfers on sparse images.
+All page-table updates use the existing buffer commits below.
 
 - `CREATE_HEAP` with kind `KOSM_HEAP_SPARSE_BACKING` creates a private
   placement heap. Its nonzero byte size is a multiple of 16 KiB, up to 1 GiB.

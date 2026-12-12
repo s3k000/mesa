@@ -254,6 +254,7 @@ struct air_ctx {
    struct air_value *expected4;
 
    struct air_io_slot outputs[AIR_IO_SLOTS];
+   uint8_t mesh_field[MAX_VARYING];
    struct air_result results[MAX_RESULTS];
    unsigned num_results;
 
@@ -1208,9 +1209,36 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
          continue;
       for (unsigned j = 0; j < num_inputs; j++)
          src[j] = to_float(ctx, src[j]);
-      ctx->defs[alu->def.index] =
-         air_math(ctx, math_functions[i].name, math_functions[i].has_fast,
-                  is_exact(alu), src, num_inputs);
+      if (alu->op == nir_op_ffract &&
+          (nir_alu_instr_is_inf_preserve(alu) ||
+           nir_alu_instr_is_nan_preserve(alu))) {
+         /* Metal's fract clamps even infinities. Use NIR's definition so
+          * that fract(+/-Inf) produces a NaN. */
+         struct air_value *floor = air_math(ctx, "floor", true, true, src, 1);
+         ctx->defs[alu->def.index] = fbinop(ctx, AIR_OP_FSUB, src[0], floor);
+         return;
+      }
+
+      result = air_math(ctx, math_functions[i].name, math_functions[i].has_fast,
+                        is_exact(alu), src, num_inputs);
+      if ((alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
+          nir_alu_instr_is_signed_zero_preserve(alu)) {
+         /* Metal can pick either sign on a zero tie. An OR equal to the
+          * sign bit identifies two zeros with at least one negative zero,
+          * independent of the target's denormal mode. */
+         struct air_value *a = to_int(ctx, src[0]);
+         struct air_value *b = to_int(ctx, src[1]);
+         struct air_value *bits = build_binop(ctx, AIR_OP_OR, a, b);
+         struct air_value *sign =
+            splat(ctx, air_const_int(int_type(ctx, bit_size),
+                                     BITFIELD64_BIT(bit_size - 1)), components);
+         struct air_value *tie =
+            air_build_icmp(&ctx->b, AIR_ICMP_EQ, bits, sign);
+         if (alu->op == nir_op_fmax)
+            bits = build_binop(ctx, AIR_OP_AND, a, b);
+         result = air_build_select(&ctx->b, tie, to_float(ctx, bits), result);
+      }
+      ctx->defs[alu->def.index] = result;
       return;
    }
 
@@ -1914,10 +1942,11 @@ load_value(struct air_ctx *ctx, nir_def *def, struct air_value *pointer,
  * stores with ACCESS_ATOMIC, as Metal's atomic_load_explicit and
  * atomic_store_explicit with memory_order_relaxed (probes mm.metal):
  *
- *   air.atomic.local.load.i32(pointer, 0, 1, true)
- *   air.atomic.local.store.i32(pointer, value, 0, 1, true)
+ *   air.atomic.local.load.i32(pointer, 0, 1, 0, true)
+ *   air.atomic.local.store.i32(pointer, value, 0, 1, 0, true)
  *
- * and global with 2, the device's scope. A plain load or store is not
+ * AIR 2.9 takes separate order, scope, memory flags and volatile
+ * operands. Global uses scope 2. A plain load or store is not
  * enough: Apple's GPU does not order a plain access to the memory a thread
  * group shares against atomic_thread_fence at the thread group's scope, so
  * a guard written and read plainly between two such fences can be seen
@@ -1952,16 +1981,17 @@ atomic_word(struct air_ctx *ctx, struct air_value *pointer,
    snprintf(name, sizeof(name), "air.atomic.%s.%s.i32",
             local ? "local" : "global", store ? "store" : "load");
    struct air_value *scope = const_i32(ctx, local ? 1 : 2);
+   struct air_value *flags = const_i32(ctx, 0);
    if (store) {
       struct air_value *args[] = {pointer, to_int(ctx, store),
-                                  const_i32(ctx, 0), scope,
+                                  const_i32(ctx, 0), scope, flags,
                                   const_bool(ctx, true)};
-      air_call(ctx, name, air_type_void(ctx->m), args, 5);
+      air_call(ctx, name, air_type_void(ctx->m), args, ARRAY_SIZE(args));
       return NULL;
    }
-   struct air_value *args[] = {pointer, const_i32(ctx, 0), scope,
+   struct air_value *args[] = {pointer, const_i32(ctx, 0), scope, flags,
                                const_bool(ctx, true)};
-   return air_call(ctx, name, ctx->i32, args, 4);
+   return air_call(ctx, name, ctx->i32, args, ARRAY_SIZE(args));
 }
 
 /* load_value, or an atomic load where the access asks for one. */
@@ -1972,7 +2002,8 @@ load_access(struct air_ctx *ctx, nir_intrinsic_instr *intr,
    if (!is_atomic_word(intr, &intr->def, pointer))
       return load_value(ctx, &intr->def, pointer, nir_intrinsic_align(intr));
    if (intr->def.bit_size == 64) {
-      fail(ctx, "a 64-bit atomic load");
+      fail(ctx, "a 64-bit atomic load (%s)",
+           nir_intrinsic_infos[intr->intrinsic].name);
       return NULL;
    }
    struct air_value *value = atomic_word(ctx, pointer, NULL);
@@ -2367,6 +2398,11 @@ emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       flags |= 1;
    if (modes & nir_var_mem_shared)
       flags |= 2;
+   /* In an object function the payload is a separate address space.
+    * Metal's mem_object_data is independent of mem_threadgroup. */
+   if (ctx->nir->info.stage == MESA_SHADER_TASK &&
+       ctx->nir->info.task_payload_size && (modes & nir_var_mem_task_payload))
+      flags |= 16;
    if (modes & nir_var_image)
       flags |= 4;
    if (nir_intrinsic_memory_scope(intr) == SCOPE_NONE)
@@ -2394,14 +2430,99 @@ emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       air_call(ctx, name, air_type_void(ctx->m), args, 3);
 }
 
-/* The ulong modify functions do not expose the previous value. */
 static bool
-is_u64_atomic_modify(nir_intrinsic_instr *intr)
+is_mask_constant64(nir_scalar s)
 {
-   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
-   return intr->def.bit_size == 64 && intr->def.num_components == 1 &&
-          (op == nir_atomic_op_umin || op == nir_atomic_op_umax) &&
-          nir_def_is_unused(&intr->def);
+   return nir_scalar_is_const(s) &&
+          (nir_scalar_as_uint(s) == 0 || nir_scalar_as_uint(s) == UINT64_MAX);
+}
+
+/* A whole-word mask can vary by invocation. Prove it is zero or all ones
+ * from the NIR expression, never from a sample of the input data. */
+static bool
+is_mask64(nir_scalar s)
+{
+   if (!nir_scalar_is_alu(s))
+      return is_mask_constant64(s);
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_bcsel:
+      return is_mask_constant64(nir_scalar_chase_alu_src(s, 1)) &&
+             is_mask_constant64(nir_scalar_chase_alu_src(s, 2));
+   case nir_op_ineg: {
+      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      return nir_scalar_is_alu(x) && nir_scalar_alu_op(x) == nir_op_b2i64;
+   }
+   case nir_op_ishr: {
+      nir_scalar shift = nir_scalar_chase_alu_src(s, 1);
+      return nir_scalar_is_const(shift) && nir_scalar_as_uint(shift) == 63;
+   }
+   default:
+      return false;
+   }
+}
+
+/* Metal's ulong min and max modify a whole word without returning its
+ * previous value. Keep the original data operand and surrounding barriers,
+ * including for identities such as add(0) that still require an atomic RMW. */
+static bool
+select_atomic64(struct air_ctx *ctx, nir_intrinsic_instr *intr, nir_atomic_op *op)
+{
+   const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+   /* Mixing native min/max with the lock protocol on aliases would lose
+    * updates. Refuse all 64-bit atomics left outside the protocol. */
+   if (ctx->options->atomic64_locks_offset) {
+      fail(ctx, "a 64-bit atomic outside the device lock protocol (%s)", name);
+      return false;
+   }
+   if (intr->def.num_components != 1) {
+      fail(ctx, "a vector 64-bit atomic (%s)", name);
+      return false;
+   }
+   if (*op == nir_atomic_op_cmpxchg || *op == nir_atomic_op_fcmpxchg) {
+      fail(ctx, "a 64-bit atomic compare-exchange (%s)", name);
+      return false;
+   }
+   unsigned data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic:
+      data = 1;
+      break;
+   case nir_intrinsic_ssbo_atomic:
+      data = 2;
+      break;
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_bindless_image_atomic:
+      data = 3;
+      break;
+   default:
+      fail(ctx, "a 64-bit atomic in unsupported storage (%s)", name);
+      return false;
+   }
+   nir_scalar operand = nir_scalar_resolved(intr->src[data].ssa, 0);
+   if (*op == nir_atomic_op_xchg && is_mask_constant64(operand)) {
+      *op = nir_scalar_is_zero(operand) ? nir_atomic_op_umin : nir_atomic_op_umax;
+   } else if ((*op == nir_atomic_op_iand || *op == nir_atomic_op_ior) &&
+              is_mask64(operand)) {
+      /* For either mask m, x & m = min(x, m) and x | m = max(x, m). */
+      *op = *op == nir_atomic_op_iand ? nir_atomic_op_umin : nir_atomic_op_umax;
+   } else if ((*op == nir_atomic_op_iadd || *op == nir_atomic_op_isub ||
+               *op == nir_atomic_op_ixor) && nir_scalar_is_zero(operand)) {
+      *op = nir_atomic_op_umax;
+   }
+   if (*op != nir_atomic_op_umin && *op != nir_atomic_op_umax) {
+      nir_op alu = nir_atomic_op_to_alu(*op);
+      const char *operation = *op == nir_atomic_op_xchg ? "exchange"
+                              : alu != nir_num_opcodes ? nir_op_infos[alu].name
+                                                       : "modify";
+      fail(ctx, "a 64-bit atomic %s (%s)", operation, name);
+      return false;
+   }
+   if (!nir_def_is_unused(&intr->def)) {
+      fail(ctx, "a 64-bit atomic requiring the previous value (%s)", name);
+      return false;
+   }
+   return true;
 }
 
 static void
@@ -2421,6 +2542,9 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       {nir_atomic_op_fadd, "add"},
    };
    nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   bool wide = intr->def.bit_size == 64;
+   if (wide && !select_atomic64(ctx, intr, &op))
+      return;
    const char *op_name = NULL;
    for (unsigned i = 0; i < ARRAY_SIZE(ops); i++) {
       if (ops[i].op == op)
@@ -2430,9 +2554,6 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       fail(ctx, "the atomic operation %u", op);
       return;
    }
-   bool wide = is_u64_atomic_modify(intr) &&
-               (intr->intrinsic == nir_intrinsic_ssbo_atomic ||
-                intr->intrinsic == nir_intrinsic_global_atomic);
    if (!wide && (intr->def.bit_size != 32 || intr->def.num_components != 1)) {
       fail(ctx, "an atomic operation on %u bits", intr->def.bit_size);
       return;
@@ -2535,7 +2656,8 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    struct air_value *value = get_src(ctx, intr->src[0]);
    if (is_atomic_word(intr, intr->src[0].ssa, pointer)) {
       if (intr->src[0].ssa->bit_size == 64) {
-         fail(ctx, "a 64-bit atomic store");
+         fail(ctx, "a 64-bit atomic store (%s)",
+              nir_intrinsic_infos[intr->intrinsic].name);
          return;
       }
       atomic_word(ctx, pointer, value);
@@ -2570,17 +2692,18 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 /* A call that makes no value, in a block of its own that is entered where
  * the condition holds. What follows goes on in a new block. */
 static void
-emit_discard(struct air_ctx *ctx, struct air_value *condition)
+emit_void_call_if(struct air_ctx *ctx, struct air_value *condition,
+                  const char *name, struct air_value **args, unsigned count)
 {
    if (!condition) {
-      air_call(ctx, "air.discard_fragment", air_type_void(ctx->m), NULL, 0);
+      air_call(ctx, name, air_type_void(ctx->m), args, count);
       return;
    }
    struct air_block *then = air_append_block(ctx->fn);
    struct air_block *after = air_append_block(ctx->fn);
    air_build_cond_br(&ctx->b, condition, then, after);
    air_position_at_end(&ctx->b, then);
-   air_call(ctx, "air.discard_fragment", air_type_void(ctx->m), NULL, 0);
+   air_call(ctx, name, air_type_void(ctx->m), args, count);
    air_build_br(&ctx->b, after);
    air_position_at_end(&ctx->b, after);
 }
@@ -2781,6 +2904,33 @@ emit_query(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 
 static void emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr);
 
+/* Metal gives these primitive attributes dedicated setters. They are part
+ * of the primitive layout but do not consume user field indices. */
+static const struct {
+   unsigned location;
+   const char *attribute;
+   const char *setter;
+   const char *name;
+} mesh_primitive_builtins[] = {
+   {VARYING_SLOT_PRIMITIVE_ID, "air.primitive_id",
+    "air.set_primitive_id_mesh", "id"},
+   {VARYING_SLOT_VIEWPORT, "air.viewport_array_index",
+    "air.set_viewport_array_index_mesh.i32", "viewport"},
+   {VARYING_SLOT_LAYER, "air.render_target_array_index",
+    "air.set_render_target_array_index_mesh.i32", "layer"},
+   {VARYING_SLOT_CULL_PRIMITIVE, "air.primitive_culled",
+    "air.set_primitive_culled_mesh", "culled"},
+};
+
+/* Only invocation zero supplies the output counts and task grid. */
+static struct air_value *
+first_mesh_invocation(struct air_ctx *ctx)
+{
+   return air_build_icmp(&ctx->b, AIR_ICMP_EQ,
+                         sysval(ctx, AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP),
+                         const_i32(ctx, 0));
+}
+
 static void
 emit_mesh_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
@@ -2792,7 +2942,8 @@ emit_mesh_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    struct air_value *args[] = {air_function_param(ctx->fn, ctx->mesh_arg), NULL, NULL};
    args[1] = build_bitcast(ctx, get_src(ctx, intr->src[1]), ctx->i32);
    if (intr->intrinsic == nir_intrinsic_set_vertex_and_primitive_count) {
-      air_call(ctx, "air.set_primitive_count_mesh", none, args, 2);
+      emit_void_call_if(ctx, first_mesh_invocation(ctx),
+                        "air.set_primitive_count_mesh", args, 2);
       return;
    }
    unsigned loc = nir_intrinsic_io_semantics(intr).location;
@@ -2804,21 +2955,73 @@ emit_mesh_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       fail(ctx, "unsupported mesh output offset or width");
       return;
    }
+   if (intr->intrinsic == nir_intrinsic_store_per_primitive_output &&
+       intr->num_components == 1 && mask == 1 && component == 0) {
+      for (unsigned i = 0; i < ARRAY_SIZE(mesh_primitive_builtins); ++i) {
+         if (mesh_primitive_builtins[i].location != loc)
+            continue;
+         args[2] = build_bitcast(ctx, value, ctx->i32);
+         if (loc == VARYING_SLOT_CULL_PRIMITIVE)
+            args[2] = air_build_icmp(&ctx->b, AIR_ICMP_NE, args[2],
+                                     const_i32(ctx, 0));
+         air_call(ctx, mesh_primitive_builtins[i].setter, none, args, 3);
+         return;
+      }
+   }
    if (loc == VARYING_SLOT_POS && mask == 15 && component == 0 &&
        intr->intrinsic == nir_intrinsic_store_per_vertex_output) {
       args[2] = build_bitcast(ctx, value, vec_type(ctx, ctx->f32, 4));
       air_call(ctx, "air.set_position_mesh", none, args, 3);
-   } else if (loc == VARYING_SLOT_VAR0 && mask == 15 && component == 0 &&
-              nir_intrinsic_src_type(intr) == nir_type_float32 &&
-              intr->intrinsic == nir_intrinsic_store_per_primitive_output) {
-      struct air_value *colour[] = {
-         args[0], const_i32(ctx, 0), args[1],
-         build_bitcast(ctx, value, vec_type(ctx, ctx->f32, 4))
+      if (ctx->nir->info.mesh.primitive_type == MESA_PRIM_POINTS &&
+          !(ctx->nir->info.outputs_written & VARYING_BIT_PSIZ)) {
+         args[2] = const_f32(ctx, 1.0);
+         air_call(ctx, "air.set_point_size_mesh", none, args, 3);
+      }
+   } else if ((loc == VARYING_SLOT_CLIP_DIST0 || loc == VARYING_SLOT_CLIP_DIST1) &&
+              intr->intrinsic == nir_intrinsic_store_per_vertex_output) {
+      unsigned first = (loc - VARYING_SLOT_CLIP_DIST0) * 4 + component;
+      u_foreach_bit(i, mask) {
+         if (first + i >= ctx->nir->info.clip_distance_array_size) {
+            fail(ctx, "mesh clip distance outside declared array");
+            return;
+         }
+         struct air_value *v = intr->num_components == 1 ? value :
+                               build_extract_element(ctx, value, i);
+         struct air_value *data[] = {
+            args[0], const_i32(ctx, first + i), args[1], build_bitcast(ctx, v, ctx->f32)
+         };
+         air_call(ctx, "air.set_clip_distance_mesh", none, data, ARRAY_SIZE(data));
+      }
+   } else if (loc == VARYING_SLOT_PSIZ && mask == 1 && component == 0 &&
+              intr->intrinsic == nir_intrinsic_store_per_vertex_output &&
+              intr->num_components == 1) {
+      if (ctx->nir->info.mesh.primitive_type == MESA_PRIM_POINTS) {
+         args[2] = build_bitcast(ctx, value, ctx->f32);
+         air_call(ctx, "air.set_point_size_mesh", none, args, 3);
+      }
+   } else if (loc >= VARYING_SLOT_VAR0 && loc <= VARYING_SLOT_VAR31) {
+      const struct air_io_slot *slot = &ctx->outputs[loc];
+      assert(slot->used);
+      bool primitive = intr->intrinsic == nir_intrinsic_store_per_primitive_output;
+      struct air_type *type = type_for(ctx, slot->base_type, 32, slot->components);
+      char suffix[16], name[64];
+      type_suffix(suffix, sizeof(suffix), type);
+      snprintf(name, sizeof(name), "air.set_%s_data_mesh.%s",
+               primitive ? "primitive" : "vertex", suffix);
+      struct air_value *data[] = {
+         args[0], const_i32(ctx, ctx->mesh_field[loc - VARYING_SLOT_VAR0]),
+         args[1], build_bitcast(ctx, value, type)
       };
-      air_call(ctx, "air.set_primitive_data_mesh.v4f32", none, colour, 4);
-   } else if (loc == VARYING_SLOT_PRIMITIVE_INDICES && (mask << component) < 8 &&
+      air_call(ctx, name, none, data, ARRAY_SIZE(data));
+   } else if (loc == VARYING_SLOT_PRIMITIVE_INDICES &&
               intr->intrinsic == nir_intrinsic_store_per_primitive_output) {
-      struct air_value *base = build_binop(ctx, AIR_OP_MUL, args[1], const_i32(ctx, 3));
+      unsigned stride = mesa_vertices_per_prim(ctx->nir->info.mesh.primitive_type);
+      if ((mask << component) & ~BITFIELD_MASK(stride)) {
+         fail(ctx, "mesh index exceeds primitive width");
+         return;
+      }
+      struct air_value *base =
+         build_binop(ctx, AIR_OP_MUL, args[1], const_i32(ctx, stride));
       u_foreach_bit(i, mask) {
          args[1] = build_binop(ctx, AIR_OP_ADD, base, const_i32(ctx, component + i));
          struct air_value *idx = intr->num_components == 1 ? value : build_extract_element(ctx, value, i);
@@ -2826,7 +3029,7 @@ emit_mesh_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
          air_call(ctx, "air.set_index_mesh", none, args, 3);
       }
    } else {
-      fail(ctx, "unsupported mesh output (expected position, triangle indices or primitive float4 at location 0)");
+      fail(ctx, "unsupported mesh output at slot %u", loc);
    }
 }
 
@@ -2865,8 +3068,12 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
          air_function_param(ctx->fn, ctx->mesh_grid_arg),
          build_bitcast(ctx, get_src(ctx, intr->src[0]), vec_type(ctx, ctx->i32, 3)),
       };
-      air_call(ctx, "air.set_threadgroups_per_grid_mesh_properties",
-               air_type_void(ctx->m), args, 2);
+      /* Each invocation reaches EmitMeshTasksEXT, but NIR takes the grid
+       * dimensions from invocation zero, even across multiple SIMD groups.
+       * Keep payload writes outside this condition.
+       */
+      emit_void_call_if(ctx, first_mesh_invocation(ctx),
+                        "air.set_threadgroups_per_grid_mesh_properties", args, 2);
       break;
    }
    case nir_intrinsic_load_task_payload:
@@ -3046,11 +3253,12 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 
    case nir_intrinsic_demote:
    case nir_intrinsic_terminate:
-      emit_discard(ctx, NULL);
+      emit_void_call_if(ctx, NULL, "air.discard_fragment", NULL, 0);
       break;
    case nir_intrinsic_demote_if:
    case nir_intrinsic_terminate_if:
-      emit_discard(ctx, get_src(ctx, intr->src[0]));
+      emit_void_call_if(ctx, get_src(ctx, intr->src[0]), "air.discard_fragment",
+                        NULL, 0);
       break;
 
    case nir_intrinsic_ddx:
@@ -3795,6 +4003,16 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
       {nir_atomic_op_cmpxchg, "compare_exchange_weak"},
    };
    nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   bool wide = intr->def.bit_size == 64;
+   if (wide && !select_atomic64(ctx, intr, &op))
+      return;
+   if (wide && (nir_intrinsic_format(intr) != PIPE_FORMAT_R64_UINT ||
+                ref->access != 3 ||
+                (nir_intrinsic_access(intr) & ACCESS_VOLATILE))) {
+      fail(ctx, "a 64-bit atomic on %s outside non-volatile read/write R64_UINT",
+           ref->dim);
+      return;
+   }
    const char *op_name = NULL;
    for (unsigned i = 0; i < ARRAY_SIZE(ops); i++) {
       if (ops[i].op == op)
@@ -3802,9 +4020,6 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
    }
    bool known_dim = !strcmp(ref->dim, "2d") || !strcmp(ref->dim, "2d_array") ||
                     !strcmp(ref->dim, "3d") || ref->buffer;
-   bool wide = is_u64_atomic_modify(intr) &&
-               nir_intrinsic_format(intr) == PIPE_FORMAT_R64_UINT &&
-               ref->access == 3 && !(nir_intrinsic_access(intr) & ACCESS_VOLATILE);
    if (!op_name || (!wide && (!known_dim || intr->def.bit_size != 32))) {
       fail(ctx, "an atomic operation %u on a storage image of kind %s", op,
            ref->dim);
@@ -3927,7 +4142,9 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    bool store = intr->intrinsic == nir_intrinsic_image_store ||
                 intr->intrinsic == nir_intrinsic_bindless_image_store;
    if ((store ? intr->src[3].ssa->bit_size : intr->def.bit_size) == 64) {
-      fail(ctx, "a 64-bit storage image %s", store ? "store" : "load");
+      fail(ctx, "a 64-bit %sstorage image %s (%s)",
+           nir_intrinsic_access(intr) & ACCESS_ATOMIC ? "atomic " : "",
+           store ? "store" : "load", dim);
       return;
    }
    nir_alu_type base = nir_alu_type_get_base_type(
@@ -4075,6 +4292,72 @@ user_name(char *out, size_t size, unsigned location)
    return true;
 }
 
+/* Mesh outputs have already been lowered to indexed stores. AIR numbers
+ * vertex and primitive fields independently, starting at zero in each
+ * record. Only the user name carries the Vulkan location. */
+static void
+add_mesh_fields(struct air_ctx *ctx, struct md_list *vertices,
+                struct md_list *primitives)
+{
+   bool per_primitive[MAX_VARYING] = {false};
+   unsigned builtins = vertices->count;
+   nir_foreach_block(block, nir_shader_get_entrypoint(ctx->nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         bool primitive =
+            intr->intrinsic == nir_intrinsic_store_per_primitive_output;
+         if (!primitive && intr->intrinsic != nir_intrinsic_store_per_vertex_output)
+            continue;
+         unsigned loc = nir_intrinsic_io_semantics(intr).location;
+         if (loc < VARYING_SLOT_VAR0 || loc > VARYING_SLOT_VAR31)
+            continue;
+
+         unsigned varying = loc - VARYING_SLOT_VAR0;
+         nir_alu_type base =
+            nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+         unsigned n = intr->num_components;
+         if (!n || n > 4 || intr->src[0].ssa->bit_size != 32 ||
+             nir_intrinsic_component(intr) ||
+             nir_intrinsic_write_mask(intr) != BITFIELD_MASK(n) ||
+             (base != nir_type_float && base != nir_type_int && base != nir_type_uint)) {
+            fail(ctx, "unsupported mesh field at location %u", varying);
+            return;
+         }
+         struct air_io_slot *slot = &ctx->outputs[loc];
+         if (slot->used) {
+            if (slot->components != n || slot->base_type != base ||
+                per_primitive[varying] != primitive) {
+               fail(ctx, "inconsistent mesh field at location %u", varying);
+               return;
+            }
+            continue;
+         }
+         *slot = (struct air_io_slot){
+            .used = true, .base_type = base, .components = n, .bit_size = 32
+         };
+         per_primitive[varying] = primitive;
+
+         struct md_list *fields = primitive ? primitives : vertices;
+         /* Built-ins have their own setters and consume no user indices. */
+         unsigned index = primitive ? primitives->count : vertices->count - builtins;
+         ctx->mesh_field[varying] = index;
+         struct md_list field = {0};
+         char user[32], type[16], name[16];
+         user_name(user, sizeof(user), loc);
+         air_type_name(type, sizeof(type), base, 32, n);
+         snprintf(name, sizeof(name), "field%u", index);
+         md_add_string(ctx, &field, primitive ? "air.mesh_primitive_data"
+                                              : "air.mesh_vertex_data");
+         md_add_i32(ctx, &field, index);
+         md_add_string(ctx, &field, user);
+         md_add_type_and_name(ctx, &field, type, name);
+         md_add(fields, md_node(ctx, field.operands, field.count));
+      }
+   }
+}
+
 static void
 add_stage_inputs(struct air_ctx *ctx)
 {
@@ -4111,29 +4394,52 @@ add_stage_inputs(struct air_ctx *ctx)
       struct md_list position = {0};
       md_add_string(ctx, &position, "air.position");
       md_add_type_and_name(ctx, &position, "float4", "position");
-      struct air_md *field = md_node(ctx, position.operands, position.count);
-      bool has_colour = info->per_primitive_outputs & BITFIELD64_BIT(VARYING_SLOT_VAR0);
-      struct air_md *primitives = md_node(ctx, NULL, 0);
-      if (has_colour) {
-         struct md_list colour = {0};
-         md_add_string(ctx, &colour, "air.mesh_primitive_data");
-         md_add_i32(ctx, &colour, 0);
-         md_add_string(ctx, &colour, "user(locn0)");
-         md_add_type_and_name(ctx, &colour, "float4", "colour");
-         struct air_md *entry = md_node(ctx, colour.operands, colour.count);
-         primitives = md_node(ctx, &entry, 1);
+      struct md_list vertices = {0}, primitives = {0};
+      md_add(&vertices, md_node(ctx, position.operands, position.count));
+      bool points = info->mesh.primitive_type == MESA_PRIM_POINTS;
+      bool lines = info->mesh.primitive_type == MESA_PRIM_LINES;
+      if (points) {
+         struct md_list size = {0};
+         md_add_string(ctx, &size, "air.point_size");
+         md_add_type_and_name(ctx, &size, "float", "size");
+         md_add(&vertices, md_node(ctx, size.operands, size.count));
+      }
+      if (info->clip_distance_array_size) {
+         struct md_list clip = {0};
+         md_add_string(ctx, &clip, "air.clip_distance");
+         md_add_string(ctx, &clip, "air.clip_distance_array_size");
+         md_add_i32(ctx, &clip, info->clip_distance_array_size);
+         md_add_type_and_name(ctx, &clip, "float", "distances");
+         md_add(&vertices, md_node(ctx, clip.operands, clip.count));
+      }
+      add_mesh_fields(ctx, &vertices, &primitives);
+      for (unsigned i = 0; i < ARRAY_SIZE(mesh_primitive_builtins); ++i) {
+         unsigned loc = mesh_primitive_builtins[i].location;
+         if (!(info->outputs_written & BITFIELD64_BIT(loc)))
+            continue;
+         struct md_list field = {0};
+         md_add_string(ctx, &field, mesh_primitive_builtins[i].attribute);
+         md_add_type_and_name(ctx, &field,
+                              loc == VARYING_SLOT_CULL_PRIMITIVE ? "bool" : "uint",
+                              mesh_primitive_builtins[i].name);
+         md_add(&primitives, md_node(ctx, field.operands, field.count));
       }
       struct air_md *layout[] = {
-         md_string(ctx, "air.mesh_type_info"), md_node(ctx, &field, 1),
-         primitives, md_i32(ctx, info->mesh.max_vertices_out),
-         md_i32(ctx, info->mesh.max_primitives_out), md_string(ctx, "air.triangle"),
+         md_string(ctx, "air.mesh_type_info"),
+         md_node(ctx, vertices.operands, vertices.count),
+         md_node(ctx, primitives.operands, primitives.count),
+         md_i32(ctx, info->mesh.max_vertices_out),
+         md_i32(ctx, info->mesh.max_primitives_out),
+         md_string(ctx, points ? "air.point" : lines ? "air.line" : "air.triangle"),
       };
       struct md_list md = {.count = 1};
       md_add_string(ctx, &md, "air.mesh");
       md_add(&md, md_node(ctx, layout, ARRAY_SIZE(layout)));
       char type_name[80];
-      snprintf(type_name, sizeof(type_name), "mesh<Vertex, %s, %u, %u, triangle>",
-               has_colour ? "Primitive" : "void", info->mesh.max_vertices_out, info->mesh.max_primitives_out);
+      snprintf(type_name, sizeof(type_name), "mesh<Vertex, %s, %u, %u, %s>",
+               primitives.count ? "Primitive" : "void",
+               info->mesh.max_vertices_out, info->mesh.max_primitives_out,
+               points ? "point" : lines ? "line" : "triangle");
       md_add_type_and_name(ctx, &md, type_name, "out");
       struct air_type *handle = air_type_opaque_struct(ctx->m, "struct._mesh_t");
       ctx->mesh_arg = add_arg(ctx, air_type_typed_pointer(ctx->m, handle, 7), &md);
@@ -4150,9 +4456,10 @@ add_stage_inputs(struct air_ctx *ctx)
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
+                  continue;
                unsigned location = nir_intrinsic_io_semantics(intr).location;
-               if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
-                   location < AIR_IO_SLOTS)
+               if (location < AIR_IO_SLOTS)
                   ctx->interpolant[location] = true;
             }
          }
@@ -4308,6 +4615,8 @@ sysvals_of(const nir_intrinsic_instr *intr, bool need[AIR_NUM_SYSVALS])
    case nir_intrinsic_load_num_workgroups:
       need[AIR_SYSVAL_THREADGROUPS_PER_GRID] = true;
       break;
+   case nir_intrinsic_launch_mesh_workgroups:
+   case nir_intrinsic_set_vertex_and_primitive_count:
    case nir_intrinsic_load_local_invocation_index:
       need[AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP] = true;
       break;

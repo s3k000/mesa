@@ -7,6 +7,10 @@
 
 #include "kk_format.h"
 
+#if KK_AIR && KK_REMOTE && !defined(_WIN32)
+#include "kk_air.h"
+#endif
+
 #include "kk_buffer_view.h"
 #include "kk_entrypoints.h"
 #include "kk_image.h"
@@ -405,6 +409,20 @@ static const struct kk_va_format kk_vf_formats[] = {
 const struct kk_va_format *
 kk_get_va_format(enum pipe_format format)
 {
+#if KK_AIR && KK_REMOTE && !defined(_WIN32)
+   if ((format == PIPE_FORMAT_R64_UINT || format == PIPE_FORMAT_R64_SINT) &&
+       kk_air_r64_images()) {
+      /* Two physical words. AIR performs the atomic operation under a
+       * device lock, so the Metal texture needs no native atomic usage. */
+      static const struct kk_va_format words = {
+         .mtl_pixel_format = MTL_PIXEL_FORMAT_R32G32_UINT,
+         .bit_widths = 64, .write = 1, .gpu_family = 10,
+         .unswizzle = {.red = PIPE_SWIZZLE_X, .green = PIPE_SWIZZLE_Y,
+                       .blue = PIPE_SWIZZLE_Z, .alpha = PIPE_SWIZZLE_W},
+      };
+      return &words;
+   }
+#endif
    if (format >= ARRAY_SIZE(kk_vf_formats))
       return NULL;
 

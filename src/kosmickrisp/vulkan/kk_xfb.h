@@ -23,6 +23,9 @@ enum kk_xfb_kernel {
    KK_XFB_KERNEL_COPY,
    KK_XFB_KERNEL_PREFIX_SUM,
    KK_XFB_KERNEL_SETUP,
+   KK_KERNEL_PAIR_MESH_GRID,
+   KK_KERNEL_MESH_BATCHES,
+   KK_KERNEL_STATISTICS,
    KK_XFB_KERNEL_NUM,
 };
 
@@ -34,6 +37,23 @@ struct kk_xfb_copy_args {
    uint64_t src[4];
    uint32_t sub[4];
    uint32_t div[4];
+};
+
+struct kk_mesh_batches_args {
+   uint64_t dst, src;
+   uint32_t capacity;
+   uint32_t streamed;
+   uint64_t batch_start;
+};
+
+struct kk_pair_mesh_args {
+   uint64_t dst, src, stride;
+};
+
+struct kk_stat_args {
+   uint64_t draws, indices, index_count;
+   uint64_t vertices, primitives, patches, clip_in, clip_out;
+   uint32_t stride, prefix, step, index_bytes, restart;
 };
 
 struct kk_xfb_sum_args {

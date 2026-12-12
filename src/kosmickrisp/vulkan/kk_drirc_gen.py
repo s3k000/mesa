@@ -10,7 +10,7 @@ VALID_COMMON_VK_OPTIONS = {
     "force_vk_vendor",
 }
 
-def declare_options():
+def declare_options(kosm):
     import drirc_gen
 
     B = drirc_gen.DrircBool
@@ -19,7 +19,10 @@ def declare_options():
         B("kk_fake_depth_bounds", False,
           "Reports support for depth bounds test even if the hardware does not support it",
           c_name="fake_depth_bounds"),
-        B("vs_position_always_invariant", False,
+        # A depth prepass and a separately compiled color pass can rely on
+        # equal depth even when neither shader declares invariant position.
+        # Keep their position calculations consistent by default on Kosmodrom.
+        B("vs_position_always_invariant", kosm,
           "Forces all pre-rasterization shader geometry outputs to be invariant",
           c_name="position_always_invariant"),
     ]
@@ -44,12 +47,13 @@ def main():
     parser.add_argument('--drirc-src', required=True)
     parser.add_argument('--drirc-hdr', required=True)
     parser.add_argument('--validate', required=True)
+    parser.add_argument('--kosm', action='store_true')
     args = parser.parse_args()
 
     sys.path.insert(0, args.import_path)
     import drirc_gen
 
-    options = declare_options()
+    options = declare_options(args.kosm)
 
     drirc_gen.drirc_validate([args.validate], options)
 

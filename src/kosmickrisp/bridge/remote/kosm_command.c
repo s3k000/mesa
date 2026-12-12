@@ -1153,6 +1153,29 @@ mtl_render_set_argument_table(mtl_render_encoder *encoder,
 }
 
 void
+kosm_mesh_range(mtl_command_buffer *cmd, uint64_t count)
+{
+   struct kosm_cmdbuf *cb = cmd;
+   struct kosm_s_mesh_range *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_MESH_RANGE, KOSM_WORDS(struct kosm_s_mesh_range), 0);
+   r->count = kosm_u64_make(count);
+   /* Replaying the body starts with the bindings left by its last
+    * iteration. Seed each binding with an absolute address before
+    * allowing deltas or suppressing redundant table updates again. */
+   util_dynarray_foreach(&cb->tables, struct kosm_table *, t) {
+      if ((*t)->cb == cb && (*t)->rec == cb->rec_no)
+         (*t)->sent_mask = 0;
+   }
+}
+
+void
+kosm_mesh_next(mtl_command_buffer *cmd)
+{
+   struct kosm_cmdbuf *cb = cmd;
+   *s_reserve(cb, sizeof(uint32_t)) = KOSM_HDR(KOSM_OP_S_MESH_NEXT, 1, 0);
+}
+
+void
 kosm_draw_mesh(mtl_render_encoder *encoder, const uint32_t grid[3],
                const uint32_t object_tg[3], const uint32_t mesh_tg[3])
 {

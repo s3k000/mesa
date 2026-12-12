@@ -16,7 +16,8 @@
  *   --attribute NAME INDEX TYPE USED
  *                      with --wrap: a vertex attribute for the library's
  *                      list. TYPE is Metal's MTLDataType number
- *   --stage STAGE      vert, frag or comp; else from the file's name
+ *   --stage STAGE      vert, mesh, frag or comp; else from the file's name
+ *   --primitive-rate   experimental single-sample mesh/fragment pair
  *   --entry NAME       the entry point in the SPIR-V, "main" if not given
  *   --name NAME        the function's name in the library, "main0" if not
  *   --slot KIND SET BINDING SLOT
@@ -39,6 +40,8 @@
  *   --scalar           every operation made one of single values, as
  *                      KosmicKrisp's msl_optimize_nir leaves them, for a
  *                      test of what that costs on the GPU
+ *   --atomic64-locks   test the BDA path with the device lock table
+ *                      address at byte offset 8 of buffer slot 0
  *   --images-by-handle every storage image and every texel buffer is
  *                      reached by its handle in memory, as KosmicKrisp
  *                      reaches it: the push constants are one 64-bit
@@ -249,7 +252,7 @@ main(int argc, char **argv)
    struct air_slot slots[AIR_MAX_BINDINGS];
    struct air_shader_info wrapped = {0};
    bool print_nir = false, triangle_merge = false, by_handle = false;
-   bool scalar = false, blend = false;
+   bool scalar = false, blend = false, rate = false;
 
    options.slots = slots;
    for (int i = 1; i < argc; i++) {
@@ -293,6 +296,11 @@ main(int argc, char **argv)
          slot->slot = atoi(argv[++i]);
       } else if (!strcmp(a, "--triangle-merge")) {
          triangle_merge = true;
+      } else if (!strcmp(a, "--primitive-rate")) {
+         rate = true;
+         triangle_merge = true;
+      } else if (!strcmp(a, "--atomic64-locks")) {
+         options.atomic64_locks_offset = 8;
       } else if (!strcmp(a, "--images-by-handle")) {
          by_handle = true;
       } else if (!strcmp(a, "--scalar")) {
@@ -379,6 +387,22 @@ main(int argc, char **argv)
    if (by_handle && !images_by_handle(nir))
       return 4;
    bool ok = air_lower_nir(nir, &options, &info, &error);
+   if (ok && rate && (blend || !air_nir_lower_primitive_rate(nir, false, false, NULL))) {
+      fprintf(stderr, "airc: unsupported primitive shading rate experiment\n");
+      return 4;
+   }
+   /* Reproduce KosmicKrisp's argument table for descriptor-free tests.
+    * Slot zero is the root. A standalone push block occupies slot one. */
+   if (ok && info.uses_atomic64_locks &&
+       (!info.num_bindings ||
+        (info.num_bindings == 1 && info.bindings[0].push_constants))) {
+      if (info.num_bindings)
+         info.bindings[0].slot = 1;
+      info.bindings[info.num_bindings++] = (struct air_binding){
+         .kind = AIR_BINDING_BUFFER, .set = UINT32_MAX, .slot = 0,
+         .count = 1, .size = 16, .type_name = "Buffer", .name = "root",
+      };
+   }
    if (ok && blend && nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_lower_blend_options opts = {0};
       for (unsigned i = 0; i < 8; i++)

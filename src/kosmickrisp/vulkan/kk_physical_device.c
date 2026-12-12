@@ -124,8 +124,13 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_imageless_framebuffer = true,
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_separate_depth_stencil_layouts = true,
-      /* Metal exposes only unsigned 64-bit min/max with no old value. */
-      .KHR_shader_atomic_int64 = false,
+#if KK_AIR && KK_REMOTE && !defined(_WIN32)
+      /* Experimental, restricted to the tested backend and explicit opt-in. */
+      .KHR_shader_atomic_int64 =
+         pdev->info.gpu_apple_family >= 10 && kk_air_atomic64_lock_bytes() != 0,
+      .EXT_shader_image_atomic_int64 =
+         pdev->info.gpu_apple_family >= 10 && kk_air_r64_images(),
+#endif
       .KHR_shader_float_controls = true,
       .KHR_shader_float16_int8 = true,
       .KHR_shader_subgroup_extended_types = true,
@@ -276,6 +281,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
        * S_RENDER_BEGIN carries them. */
       .EXT_sample_locations = !KK_PVG || KK_REMOTE,
       .EXT_shader_atomic_float = true,
+#if KK_REMOTE && !defined(_WIN32)
+      .EXT_shader_atomic_float2 = true,
+#endif
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
       .EXT_shader_subgroup_vote = true,
@@ -295,6 +303,17 @@ kk_get_device_extensions(const struct kk_instance *instance,
    };
 }
 
+static bool
+kk_pipeline_statistics(const struct kk_device_info *info)
+{
+#if KK_REMOTE && KK_AIR && !defined(_WIN32)
+   return info->gpu_apple_family >= 10 &&
+          debug_get_bool_option("KK_KOSM_STATS", false);
+#else
+   return false;
+#endif
+}
+
 static void
 kk_get_device_features(
    const struct kk_device_info *info, const struct kk_instance *instance,
@@ -304,6 +323,10 @@ kk_get_device_features(
    *features = (struct vk_features){
       .taskShader = supported_extensions->EXT_mesh_shader && info->gpu_apple_family >= 9,
       .meshShader = supported_extensions->EXT_mesh_shader,
+      .meshShaderQueries = supported_extensions->EXT_mesh_shader &&
+                           info->gpu_apple_family >= 10,
+      .multiviewMeshShader = supported_extensions->EXT_mesh_shader &&
+                             info->gpu_apple_family >= 10,
       /* Vulkan 1.0 */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
       .rayQuery = supported_extensions->KHR_ray_query,
@@ -326,6 +349,7 @@ kk_get_device_features(
       .logicOp = true,
       .multiViewport = KK_PVG_VIEWPORTS,
       .occlusionQueryPrecise = true,
+      .pipelineStatisticsQuery = kk_pipeline_statistics(info),
       .robustBufferAccess = true,
       .samplerAnisotropy = true,
       .sampleRateShading = true,
@@ -334,6 +358,9 @@ kk_get_device_features(
       .shaderImageGatherExtended = true,
       .shaderInt16 = true,
       .shaderInt64 = true,
+      .shaderSharedInt64Atomics = supported_extensions->KHR_shader_atomic_int64,
+      .shaderBufferInt64Atomics = supported_extensions->KHR_shader_atomic_int64,
+      .shaderImageInt64Atomics = supported_extensions->EXT_shader_image_atomic_int64,
       .shaderResourceMinLod = true,
       .shaderSampledImageArrayDynamicIndexing = true,
       .shaderStorageBufferArrayDynamicIndexing = true,
@@ -604,6 +631,10 @@ kk_get_device_features(
       .shaderSharedFloat32AtomicAdd =
          info->msl_version >= MTL_LANGUAGE_VERSION_4_1,
 
+      /* VK_EXT_shader_atomic_float2 */
+      .shaderBufferFloat32AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2,
+
       /* VK_EXT_vertex_attribute_robustness */
       .vertexAttributeRobustness = true,
 
@@ -619,6 +650,16 @@ kk_get_device_properties(
    struct vk_properties *properties)
 {
    VkSampleCountFlags sample_counts = pdev->info.supported_sample_counts;
+
+   /* The compute task pass handles non-replayable grids and full shared
+    * arrays on Apple10. Keep the smaller profile for older bridges. */
+   const bool large_mesh =
+      supported_extensions->EXT_mesh_shader && pdev->info.gpu_apple_family >= 10 &&
+      pdev->info.max_compute_shared_memory_size >= 32768 &&
+      MIN3(pdev->info.max_workgroup_count[0], pdev->info.max_workgroup_count[1],
+           pdev->info.max_workgroup_count[2]) >= 128;
+   const uint32_t mesh_threads = large_mesh ? 128 : 32;
+   const uint32_t mesh_output = large_mesh ? 32768 : 256 * (16 + 16 + 3);
 
    uint64_t os_page_size = 4096;
    os_get_page_size(&os_page_size);
@@ -700,23 +741,29 @@ kk_get_device_properties(
       .maxFragmentDualSrcAttachments = 1,
       .maxFragmentCombinedOutputResources = KK_MAX_DESCRIPTORS,
       .maxComputeSharedMemorySize = pdev->info.max_compute_shared_memory_size,
-      .maxMeshWorkGroupTotalCount = 65535,
+      .maxMeshWorkGroupTotalCount = large_mesh ? (1u << 22) : 65535,
       .maxMeshWorkGroupCount = {65535, 65535, 65535},
-      .maxTaskWorkGroupTotalCount = 65535,
+      .maxTaskWorkGroupTotalCount = large_mesh ? (1u << 22) : 65535,
       .maxTaskWorkGroupCount = {65535, 65535, 65535},
-      .maxTaskWorkGroupInvocations = 32,
-      .maxTaskWorkGroupSize = {32, 32, 32},
+      .maxTaskWorkGroupInvocations = mesh_threads,
+      .maxTaskWorkGroupSize = {mesh_threads, mesh_threads, mesh_threads},
       .maxPreferredTaskWorkGroupInvocations = 32,
       .maxTaskPayloadSize = 16384,
-      .maxTaskPayloadAndSharedMemorySize = 16384,
-      .maxMeshWorkGroupInvocations = 32,
-      .maxMeshWorkGroupSize = {32, 32, 32},
+      .maxTaskSharedMemorySize = large_mesh ? 32768 : 0,
+      .maxTaskPayloadAndSharedMemorySize = large_mesh ? 32768 : 16384,
+      .maxMeshWorkGroupInvocations = mesh_threads,
+      .maxMeshWorkGroupSize = {mesh_threads, mesh_threads, mesh_threads},
+      .maxMeshSharedMemorySize = large_mesh ? 28672 : 0,
+      .maxMeshPayloadAndSharedMemorySize = large_mesh ? 28672 : 0,
       .maxMeshOutputVertices = 256,
       .maxMeshOutputPrimitives = 256,
-      .maxMeshOutputComponents = 8,
-      .maxMeshOutputLayers = 1,
-      .maxMeshOutputMemorySize = 256 * (16 + 16 + 3),
-      .maxMeshPayloadAndOutputMemorySize = 16384 + 256 * (16 + 16 + 3),
+      /* The experimental mesh linker moves excess components into
+       * GPU records when the native 124-scalar budget is exhausted. */
+      .maxMeshOutputComponents = large_mesh ? 128 : 8,
+      .maxMeshOutputLayers = large_mesh ? 8 : 1,
+      .maxMeshMultiviewViewCount = large_mesh ? 8 : 0,
+      .maxMeshOutputMemorySize = mesh_output,
+      .maxMeshPayloadAndOutputMemorySize = large_mesh ? 48128 : 16384 + mesh_output,
       .maxPreferredMeshWorkGroupInvocations = 32,
       .meshOutputPerVertexGranularity = 1,
       .meshOutputPerPrimitiveGranularity = 1,
@@ -1118,6 +1165,21 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
     * get it from a cache that was filled without the switch too. */
    const uint8_t air_constants = kk_air_constants_as_array();
    _mesa_blake3_update(&blake3_ctx, &air_constants, sizeof(air_constants));
+   const uint32_t lock_bytes = kk_air_atomic64_lock_bytes();
+   if (lock_bytes)
+      _mesa_blake3_update(&blake3_ctx, &lock_bytes, sizeof(lock_bytes));
+   if (kk_air_r64_images()) {
+      const uint32_t image_formats[] = {VK_FORMAT_R64_UINT, VK_FORMAT_R64_SINT};
+      _mesa_blake3_update(&blake3_ctx, image_formats, sizeof(image_formats));
+      if (kk_air_sparse_r64_images())
+         _mesa_blake3_update(&blake3_ctx, "sparse-r64", sizeof("sparse-r64"));
+      if (kk_air_sparse_r64_residency())
+         _mesa_blake3_update(&blake3_ctx, "tiled-r64", sizeof("tiled-r64"));
+   }
+   if (kk_air_rate_probe()) {
+      const char tag[] = "primitive-rate-probe-1";
+      _mesa_blake3_update(&blake3_ctx, tag, sizeof(tag));
+   }
 #endif
 
    /* What else a shader's code depends on that no shader's key holds. It
@@ -1126,7 +1188,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    const uint64_t compiler_flags[] = {
       pdev->info.gpu_apple_family,
       pdev->settings.disabled_workarounds,
-      KK_DEBUG(FORCE_ROBUSTNESS) ? 1 : 0,
+      (KK_DEBUG(FORCE_ROBUSTNESS) ? BITFIELD64_BIT(0) : 0) |
+         (KK_REMOTE && KK_EXPERIMENTAL(PRECISE_BILINEAR) ? BITFIELD64_BIT(1) : 0) |
+         (kk_pipeline_statistics(&pdev->info) ? BITFIELD64_BIT(2) : 0),
 #if KK_RAY_QUERY
       pdev->vk.supported_extensions.KHR_ray_query,
 #endif
@@ -1648,6 +1712,12 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    if (kosm_sparse_supported(pdev->mtl_dev_handle)) {
       supported_features.sparseBinding = true;
       supported_features.sparseResidencyBuffer = true;
+#if KK_SPARSE_R64
+      if (supported_features.shaderImageInt64Atomics && kk_air_sparse_r64_residency()) {
+         supported_features.sparseResidencyImage2D = true;
+         supported_features.sparseImageInt64Atomics = true;
+      }
+#endif
       properties.sparseAddressSpaceSize = pdev->info.max_buffer_size;
    }
 #endif

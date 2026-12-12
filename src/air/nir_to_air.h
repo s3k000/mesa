@@ -134,6 +134,7 @@ struct air_shader_info {
    /* The function reads or writes through 64-bit addresses that it is
     * handed as numbers: what they point at is the caller's to keep there. */
    bool uses_addresses;
+   bool uses_atomic64_locks;
 
    /* Compute: threads in a group. */
    uint32_t local_size[3];
@@ -146,7 +147,13 @@ struct air_slot {
    uint32_t slot;
 };
 
+#define AIR_ATOMIC64_LOCK_COUNT 1024
+
 struct air_options {
+   /* Nonzero: slot 0's root holds a device address of zero-initialized
+    * uint locks here, shared across draws and dispatches on this device. */
+   uint32_t atomic64_locks_offset;
+
    /* The function's name in the library. "main0" if NULL. */
    const char *function;
 
@@ -188,6 +195,11 @@ extern const nir_shader_compiler_options air_nir_options;
 /* Address formats for spirv_to_nir's options. */
 #define AIR_UBO_ADDR_FORMAT  nir_address_format_32bit_index_offset
 #define AIR_SSBO_ADDR_FORMAT nir_address_format_32bit_index_offset
+
+/* Experimental mesh/fragment lowering, before linking or in standalone airc.
+ * Marker mode takes the rate from a reserved per-primitive field. */
+bool air_nir_lower_primitive_rate(nir_shader *nir, bool linked, bool marker,
+                                  nir_block **fragment_body);
 
 /* Lowers a shader as air_spirv_to_nir leaves it to what nir_to_air takes,
  * and fills in what the caller has to know. Returns false, with a line in

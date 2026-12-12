@@ -741,4 +741,12 @@ struct kosm_s_draw_mesh_indirect {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_s_draw_mesh_indirect) == 36, "s draw mesh indirect");
 
+/* A GPU-produced uint32_t in mapped storage. A range cannot nest and
+ * includes one potentially empty indirect mesh batch even for count 0. */
+struct kosm_s_mesh_range {
+   uint32_t hdr;
+   struct kosm_u64 count;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_mesh_range) == 12, "s mesh range");
+
 #endif /* KOSM_RECORDS_H */

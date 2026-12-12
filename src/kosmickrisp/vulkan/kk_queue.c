@@ -10,6 +10,7 @@
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
+#include "kk_image.h"
 #include "kk_physical_device.h"
 #include "kk_sync.h"
 
@@ -221,6 +222,84 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    return result;
 }
 
+#if KK_REMOTE && !defined(_WIN32)
+static VkResult
+bind_sparse_pages(struct kk_queue *queue, mtl_buffer *buffer, uint64_t size,
+                  unsigned count, const VkSparseMemoryBind *binds)
+{
+   const uint64_t limit = align64(size, KOSM_SPARSE_PAGE);
+   for (unsigned j = 0; j < count; ++j) {
+      const VkSparseMemoryBind *b = &binds[j];
+      VK_FROM_HANDLE(kk_device_memory, mem, b->memory);
+      if (!buffer || b->flags || !b->size || b->resourceOffset % KOSM_SPARSE_PAGE ||
+          b->resourceOffset >= limit || b->size > limit - b->resourceOffset ||
+          (b->size % KOSM_SPARSE_PAGE && b->resourceOffset + b->size != size))
+         return vk_queue_set_lost(&queue->vk, "invalid sparse resource range");
+      uint32_t heap_page = KOSM_SPARSE_UNMAP;
+      if (mem) {
+         if (!mem->sparse_token || b->memoryOffset % KOSM_SPARSE_PAGE ||
+             b->memoryOffset >= mem->vk.size || b->size > mem->vk.size - b->memoryOffset)
+            return vk_queue_set_lost(&queue->vk, "invalid sparse backing range");
+         heap_page = (mem->sparse_token - KOSM_SPARSE_PAGE + b->memoryOffset) /
+                     KOSM_SPARSE_PAGE;
+      }
+      if (!kosm_sparse_bind(queue->mtl_handle, buffer,
+                            b->resourceOffset / KOSM_SPARSE_PAGE,
+                            DIV_ROUND_UP(b->size, KOSM_SPARSE_PAGE), heap_page))
+         return vk_queue_set_lost(&queue->vk, "sparse page commit failed");
+   }
+   return VK_SUCCESS;
+}
+#endif
+
+#if KK_SPARSE_R64
+static VkResult
+bind_sparse_tiles(struct kk_queue *queue, const VkSparseImageMemoryBindInfo *info)
+{
+   VK_FROM_HANDLE(kk_image, image, info->image);
+   const VkExtent3D e = image->vk.extent;
+   const unsigned pitch = DIV_ROUND_UP(e.width, KK_R64_TILE_WIDTH);
+   for (unsigned j = 0; j < info->bindCount; ++j) {
+      const VkSparseImageMemoryBind *b = &info->pBinds[j];
+      unsigned x = b->offset.x, y = b->offset.y;
+      unsigned w = b->extent.width, h = b->extent.height;
+      if (!image->sparse_tiled || b->flags ||
+          b->subresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+          b->subresource.mipLevel || b->subresource.arrayLayer ||
+          b->offset.z || b->extent.depth != 1 ||
+          x >= e.width || y >= e.height || !w || !h ||
+          w > e.width - x || h > e.height - y ||
+          x % KK_R64_TILE_WIDTH || y % KK_R64_TILE_HEIGHT ||
+          (w % KK_R64_TILE_WIDTH && x + w != e.width) ||
+          (h % KK_R64_TILE_HEIGHT && y + h != e.height))
+         return vk_queue_set_lost(&queue->vk, "invalid sparse image tile range");
+      uint64_t row_bytes = DIV_ROUND_UP(w, KK_R64_TILE_WIDTH) * KOSM_SPARSE_PAGE;
+      unsigned rows = DIV_ROUND_UP(h, KK_R64_TILE_HEIGHT);
+      VK_FROM_HANDLE(kk_device_memory, mem, b->memory);
+      if (mem && (b->memoryOffset >= mem->vk.size ||
+                  rows * row_bytes > mem->vk.size - b->memoryOffset))
+         return vk_queue_set_lost(&queue->vk, "invalid sparse image backing range");
+
+      /* Backing pages are consecutive across the bound rectangle. The
+       * virtual stride, in contrast, is the width of the whole image. */
+      for (unsigned r = 0; r < rows; ++r) {
+         unsigned page = (y / KK_R64_TILE_HEIGHT + r) * pitch + x / KK_R64_TILE_WIDTH;
+         VkSparseMemoryBind row = {
+            .resourceOffset = (uint64_t)page * KOSM_SPARSE_PAGE,
+            .size = row_bytes,
+            .memory = b->memory,
+            .memoryOffset = mem ? b->memoryOffset + r * row_bytes : 0,
+         };
+         VkResult result = bind_sparse_pages(queue, image->sparse_buffer, image->sparse_size,
+                                             1, &row);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+   }
+   return VK_SUCCESS;
+}
+#endif
+
 static VkResult
 kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -262,37 +341,38 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    kk_device_make_resources_resident(dev);
 
 #if KK_REMOTE && !defined(_WIN32)
+#if !KK_SPARSE_R64
    if (submit->image_bind_count || submit->image_opaque_bind_count)
       return vk_queue_set_lost(vk_queue, "unsupported sparse image bind");
+#endif
 
    /* The runtime already split VkBindSparseInfo batches and translated their
     * semaphore and fence payloads. Queue the mappings between those events. */
    for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
       const VkSparseBufferMemoryBindInfo *info = &submit->buffer_binds[i];
       VK_FROM_HANDLE(kk_buffer, buf, info->buffer);
-      const uint64_t limit = align64(buf->vk.size, KOSM_SPARSE_PAGE);
-      for (uint32_t j = 0; j < info->bindCount; j++) {
-         const VkSparseMemoryBind *b = &info->pBinds[j];
-         VK_FROM_HANDLE(kk_device_memory, mem, b->memory);
-         if (!(buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
-             b->flags || !b->size || b->resourceOffset % KOSM_SPARSE_PAGE ||
-             b->resourceOffset >= limit || b->size > limit - b->resourceOffset ||
-             (b->size % KOSM_SPARSE_PAGE && b->resourceOffset + b->size != buf->vk.size))
-            return vk_queue_set_lost(vk_queue, "invalid sparse buffer range");
-         uint32_t heap_page = KOSM_SPARSE_UNMAP;
-         if (mem) {
-            if (!mem->sparse_token || b->memoryOffset % KOSM_SPARSE_PAGE ||
-                b->memoryOffset >= mem->vk.size || b->size > mem->vk.size - b->memoryOffset)
-               return vk_queue_set_lost(vk_queue, "invalid sparse backing range");
-            heap_page = (mem->sparse_token - KOSM_SPARSE_PAGE + b->memoryOffset) /
-                        KOSM_SPARSE_PAGE;
-         }
-         if (!kosm_sparse_bind(queue->mtl_handle, buf->metal.handle,
-                               b->resourceOffset / KOSM_SPARSE_PAGE,
-                               DIV_ROUND_UP(b->size, KOSM_SPARSE_PAGE), heap_page))
-            return vk_queue_set_lost(vk_queue, "sparse buffer commit failed");
-      }
+      if (!(buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+         return vk_queue_set_lost(vk_queue, "non-sparse buffer");
+      VkResult result = bind_sparse_pages(queue, buf->metal.handle, buf->vk.size,
+                                          info->bindCount, info->pBinds);
+      if (result != VK_SUCCESS)
+         return result;
    }
+#if KK_SPARSE_R64
+   for (uint32_t i = 0; i < submit->image_bind_count; i++) {
+      VkResult result = bind_sparse_tiles(queue, &submit->image_binds[i]);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
+      const VkSparseImageOpaqueMemoryBindInfo *info = &submit->image_opaque_binds[i];
+      VK_FROM_HANDLE(kk_image, image, info->image);
+      VkResult result = bind_sparse_pages(queue, image->sparse_buffer, image->sparse_size,
+                                          info->bindCount, info->pBinds);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+#endif
 #endif
 
    mtl_command_buffer *batch[128];
@@ -307,7 +387,7 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        * (bridge/remote/PROTOCOL.md 2): there it is committed as it is. */
       const bool rerecord = cmd_buffer->submitted && !KK_REMOTE;
 
-      if (cmd_buffer->drawable || rerecord) {
+      if (cmd_buffer->drawable || rerecord || cmd_buffer->mesh_replay_event) {
          if (batch_count > 0u) {
             kk_queue_commit_batch(queue, batch, batch_count, commit_callback,
                                   dev);
@@ -318,6 +398,10 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             mtl_command_queue_wait_for_drawable(queue->mtl_handle,
                                                 cmd_buffer->drawable);
          }
+
+         if (cmd_buffer->mesh_replay_event && cmd_buffer->mesh_replay_value)
+            mtl_wait_for_event(queue->mtl_handle, cmd_buffer->mesh_replay_event,
+                               cmd_buffer->mesh_replay_value);
 
          if (rerecord) {
 #if KK_PVG
@@ -334,6 +418,10 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          }
 
          cmd_buffer->submitted = true;
+
+         if (cmd_buffer->mesh_replay_event)
+            mtl_signal_event(queue->mtl_handle, cmd_buffer->mesh_replay_event,
+                             ++cmd_buffer->mesh_replay_value);
 
          if (cmd_buffer->drawable) {
             mtl_command_queue_signal_drawable(queue->mtl_handle,

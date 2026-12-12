@@ -11,6 +11,7 @@
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
+#include "kk_physical_device.h"
 #include "kk_shader.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -34,7 +35,10 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
       mask &= 1u;
    kk_pvg_flush_descriptor_uses(desc, encoder, 0u, mask);
 #endif
-   if (desc->root_dirty)
+   /* A shader using only physical addresses may have no descriptors. */
+   if (desc->root_dirty ||
+       (!desc->root.addr && (kk_cmd_buffer_device(cmd)->atomic_locks ||
+          kk_cmd_buffer_device(cmd)->vk.physical->supported_features.pipelineStatisticsQuery)))
       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
 
    if (desc->root.addr)

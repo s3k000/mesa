@@ -13,10 +13,13 @@
 #include "kk_bo.h"
 #include "kk_buffer.h"
 #include "kk_buffer_view.h"
+#include "kk_debug.h"
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
+#include "kk_format.h"
 #include "kk_image_view.h"
+#include "kk_image.h"
 #include "kk_physical_device.h"
 #include "kk_sampler.h"
 
@@ -442,6 +445,18 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
       VK_FROM_HANDLE(kk_image_view, view, info->imageView);
 
       plane_count = view->plane_count;
+      if (KK_REMOTE && KK_EXPERIMENTAL(PRECISE_BILINEAR) &&
+          !is_input_attachment && plane_count == 1 &&
+          view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
+          view->vk.image->image_type == VK_IMAGE_TYPE_2D &&
+          view->vk.image->samples == VK_SAMPLE_COUNT_1_BIT &&
+          view->vk.level_count == 1 &&
+          view->vk.min_lod <= view->vk.base_mip_level &&
+          (view->vk.format == VK_FORMAT_R8G8B8A8_UNORM ||
+           view->vk.format == VK_FORMAT_B8G8R8A8_UNORM)) {
+         desc[0].bilinear_size[0] = view->vk.extent.width;
+         desc[0].bilinear_size[1] = view->vk.extent.height;
+      }
       for (uint8_t plane = 0; plane < plane_count; plane++) {
          if (is_input_attachment) {
 #if KK_PVG
@@ -478,6 +493,20 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
    if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
        descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
       VK_FROM_HANDLE(kk_sampler, sampler, info->sampler);
+
+      if (KK_REMOTE && KK_EXPERIMENTAL(PRECISE_BILINEAR) &&
+          !sampler->vk.flags && !sampler->vk.ycbcr_conversion &&
+          !sampler->has_border) {
+         const struct mtl_sampler_packed *s = &sampler->planes[0].hw->key;
+         desc[0].bilinear_sampler =
+            s->normalized_coordinates && s->max_anisotropy == 1 &&
+            s->mode_u == MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE &&
+            s->mode_v == MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE &&
+            s->min_filter == MTL_SAMPLER_MIN_MAG_FILTER_LINEAR &&
+            s->mag_filter == MTL_SAMPLER_MIN_MAG_FILTER_LINEAR &&
+            s->reduction_mode == MTL_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE &&
+            s->compare_func == MTL_COMPARE_FUNCTION_ALWAYS;
+      }
 
       if (sampler->has_border)
          assert(plane_count == 1);
@@ -574,6 +603,15 @@ get_storage_image_view_desc(
 #if KK_SHADER_2D_VIEW_OF_3D
       if (kk_image_view_is_2d_slice(view))
          desc.slice_plus_one = view->vk.storage.z_slice_offset + 1;
+#if KK_SPARSE_R64
+      if (view->vk.image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
+         VkExtent3D e = view->vk.image->extent;
+         desc.sparse_extent = e.width | (e.height << 16);
+         const struct kk_image *image = container_of(view->vk.image, struct kk_image, vk);
+         if (image->sparse_tiled)
+            desc.sparse_extent |= KK_R64_TILED;
+      }
+#endif
 #endif
 
       /* Storage images are always single plane */
@@ -670,18 +708,24 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
    if (bufferView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
 
-      assert(view->mtl_texel_buffer_handle);
-      desc.rgb32 = view->rgb32;
+      if (kk_format_is_r64_integer(view->vk.format) &&
+          !view->mtl_texel_buffer_handle) {
+         desc.r64_address = vk_buffer_address(view->vk.buffer, view->vk.offset);
+         desc.r64_elements = view->vk.elements;
+      } else {
+         assert(view->mtl_texel_buffer_handle);
+         desc.rgb32 = view->rgb32;
 #if KK_PVG
-      uint64_t gpu_id = pvg_get_or_place_tex_id(&view->texel_buffer_gpu_id,
-                                                view->mtl_texel_buffer_handle);
-      assert(gpu_id);
-      desc.image_gpu_resource_id = gpu_id;
-      id = pvg_texture_resource_id(view->mtl_texel_buffer_handle, NULL);
+         uint64_t gpu_id = pvg_get_or_place_tex_id(&view->texel_buffer_gpu_id,
+                                                   view->mtl_texel_buffer_handle);
+         assert(gpu_id);
+         desc.image_gpu_resource_id = gpu_id;
+         id = pvg_texture_resource_id(view->mtl_texel_buffer_handle, NULL);
 #else
-      assert(view->texel_buffer_gpu_id);
-      desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
+         assert(view->texel_buffer_gpu_id);
+         desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
 #endif
+      }
    }
    write_desc(set, binding, elem, &desc, sizeof(desc));
 #if KK_PVG

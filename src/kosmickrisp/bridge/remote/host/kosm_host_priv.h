@@ -451,6 +451,7 @@ void kh_x_fill_mode(void *encoder, uint32_t mode);
 
 uint64_t kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count);
 uint64_t kh_x_as_id(void *as);
+bool kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch);
 uint32_t kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *source,
                                  uint64_t offset, uint32_t *count, void *staging,
                                  struct kh_as_children *children, void **snapshot);

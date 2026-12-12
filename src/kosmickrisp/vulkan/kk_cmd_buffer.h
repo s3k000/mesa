@@ -27,6 +27,11 @@
 
 struct kk_query_pool;
 
+/* Core pipeline statistics are ordered by VkQueryPipelineStatisticFlagBits.
+ * The two EXT_mesh_shader counters travel with per-draw data. */
+#define KK_STAT_COUNT 11
+#define KK_STAT(name) (ffs(VK_QUERY_PIPELINE_STATISTIC_##name##_BIT) - 1)
+
 struct kk_root_descriptor_table {
    uint64_t addr;
 
@@ -60,6 +65,10 @@ struct kk_root_descriptor_table {
 
    /* Start index in dynamic_buffers where each set starts */
    uint8_t set_dynamic_buffer_start[KK_MAX_SETS];
+
+   /* Device-wide locks for compute buffer atomics, when enabled. */
+   uint64_t atomic_locks;
+   uint64_t statistics[KK_STAT_COUNT];
 };
 
 struct kk_descriptor_state {
@@ -131,9 +140,20 @@ struct kk_per_draw_data {
    /* The vertex stream of a GS that is rasterized */
    uint32_t rasterization_stream;
 
-   /* Where poly's pre-GS kernel adds to the counters of pipeline statistics,
-    * which KK has none of: words nothing reads */
+   /* Poly's pre-GS pass is for capture. Application shader statistics
+    * are counted separately, so its counter writes go to a sink. */
    uint64_t stat_sink;
+   /* Task compute pass and its paired object groups. */
+   uint64_t mesh_records;
+   uint64_t mesh_grid_addr;
+   uint32_t mesh_batch_start;
+   uint32_t mesh_spill_size;
+   uint64_t mesh_spill;
+   uint32_t mesh_view_index;
+   uint32_t mesh_tile_base;
+   uint64_t task_invocations;
+   uint64_t mesh_invocations;
+   uint64_t mesh_primitives;
 };
 
 struct kk_attachment {
@@ -188,6 +208,11 @@ struct kk_graphics_state {
    struct kk_rendering_state render;
    struct kk_descriptor_state descriptors;
    struct kk_per_draw_data per_draw_data;
+   /* Retained for subsequent task batches in this command buffer. */
+   uint64_t mesh_record_buffer;
+   uint32_t mesh_record_capacity;
+   uint64_t mesh_spill_buffer;
+   uint32_t mesh_spill_capacity;
 
    mtl_depth_stencil_state *depth_stencil_state;
    mtl_render_pass_descriptor *render_pass_descriptor;
@@ -351,6 +376,9 @@ struct kk_cmd_buffer {
    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
     * enqueueing in the trampolines since they can never be replayed. */
    bool one_time_submit;
+   bool simultaneous_use;
+   mtl_shared_event *mesh_replay_event;
+   uint64_t mesh_replay_value;
    /* Metal command buffers are single-shot: a resubmission must re-record
     * by replaying the enqueued commands (see rerecord_cmd_buffer). */
    bool submitted;
@@ -390,6 +418,8 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
 void cs_start_render(struct kk_cmd_buffer *cmd);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+void cs_suspend_render(struct kk_cmd_buffer *cmd);
+void kk_set_view_mask(mtl_render_encoder *encoder, uint32_t view_mask);
 void cs_end(struct kk_cmd_buffer *cmd);
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
