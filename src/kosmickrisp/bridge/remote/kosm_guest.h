@@ -198,6 +198,7 @@ struct kosm_buffer {
     * KOSM_PRIVATE_HEAP. */
    struct kosm_hobj sparse; /* the sparse VA itself */
    uint64_t sparse_gpu;
+   struct kosm_buffer *page_map; /* optional, one uint32_t per sparse page */
    struct kosm_pchunk *priv;
    uint64_t priv_offset, priv_size;
 };

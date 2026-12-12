@@ -349,6 +349,8 @@ struct air_instr {
    uint32_t fast_math;
    /* ALLOCA, LOAD and STORE: in bytes, 0 for none given. */
    uint32_t align;
+   /* LOAD and STORE. */
+   bool is_volatile;
    /* GEP. */
    bool inbounds;
    /* GEP: what the pointer points at. CALL: the callee's function type.

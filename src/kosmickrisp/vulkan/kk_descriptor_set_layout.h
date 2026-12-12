@@ -15,6 +15,9 @@
 
 #include "util/bitset.h"
 
+uint32_t kk_storage_image_desc_size(void);
+uint32_t kk_texel_buffer_desc_size(void);
+
 struct kk_device;
 struct kk_physical_device;
 struct kk_sampler;

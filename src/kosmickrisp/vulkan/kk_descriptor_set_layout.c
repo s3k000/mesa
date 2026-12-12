@@ -14,6 +14,29 @@
 #include "kk_sampler.h"
 
 #include "vk_pipeline_layout.h"
+#if KK_SPARSE_R64
+#include "kk_air.h"
+#endif
+
+uint32_t
+kk_storage_image_desc_size(void)
+{
+#if KK_SPARSE_R64
+   if (!kk_air_sparse_r64_residency())
+      return offsetof(struct kk_storage_image_descriptor, sparse);
+#endif
+   return sizeof(struct kk_storage_image_descriptor);
+}
+
+uint32_t
+kk_texel_buffer_desc_size(void)
+{
+#if KK_SPARSE_R64
+   if (!kk_air_sparse_r64_residency())
+      return offsetof(struct kk_texel_buffer_descriptor, sparse);
+#endif
+   return sizeof(struct kk_texel_buffer_descriptor);
+}
 
 static bool
 binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
@@ -44,14 +67,14 @@ kk_descriptor_stride_align_for_type(
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-      *stride = *alignment = sizeof(struct kk_texel_buffer_descriptor);
+      *stride = *alignment = kk_texel_buffer_desc_size();
       break;
 
    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
       *stride = *alignment = sizeof(uint64_t);
       break;
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-      *stride = *alignment = sizeof(struct kk_storage_image_descriptor);
+      *stride = *alignment = kk_storage_image_desc_size();
       break;
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:

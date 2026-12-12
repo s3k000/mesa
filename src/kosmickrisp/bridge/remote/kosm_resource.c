@@ -526,6 +526,7 @@ static void
 buffer_destroy(struct kosm_object *object)
 {
    struct kosm_buffer *b = (struct kosm_buffer *)object;
+   mtl_release(b->page_map);
    if (b->sparse.id)
       kosm_hobj_release(b->heap->dev, &b->sparse);
    struct kosm_pchunk *chunk = b->priv;
@@ -767,8 +768,15 @@ kosm_sparse_used(mtl_device *device)
    return used;
 }
 
+uint64_t
+kosm_sparse_page_map(mtl_buffer *buffer)
+{
+   struct kosm_buffer *b = buffer;
+   return b->page_map ? mtl_buffer_get_gpu_address(b->page_map) : 0;
+}
+
 mtl_buffer *
-kosm_sparse_buffer(mtl_device *device, uint64_t size)
+kosm_sparse_buffer(mtl_device *device, uint64_t size, bool track_pages)
 {
    struct kosm_device *dev = device;
    pthread_mutex_lock(&dev->priv_lock);
@@ -781,6 +789,19 @@ kosm_sparse_buffer(mtl_device *device, uint64_t size)
       return NULL;
    b->heap = mtl_retain(heap);
    b->length = size;
+   if (track_pages) {
+      uint64_t bytes = DIV_ROUND_UP(size, KOSM_SPARSE_PAGE) * sizeof(uint32_t);
+      mtl_heap *table = mtl_new_heap(device, bytes, 0);
+      if (table) {
+         b->page_map = mtl_new_buffer_with_length(table, bytes, 0);
+         mtl_release(table);
+      }
+      if (!kosm_sparse_page_map(b)) {
+         mtl_release(b);
+         return NULL;
+      }
+      memset(mtl_get_contents(b->page_map), 0, bytes);
+   }
    if (!private_buffer_new(dev, heap->range.id, 0, align64(size, KOSM_SPARSE_PAGE),
                            true, &b->sparse, &b->sparse_gpu)) {
       mtl_release(b);

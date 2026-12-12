@@ -7,6 +7,10 @@
 
 #include "kk_device.h"
 
+#if KK_AIR
+#include "kk_air.h"
+#endif
+#include "kk_bo.h"
 #include "kk_buffer.h"
 #include "kk_buffer_view.h"
 #include "kk_cmd_buffer.h"
@@ -552,9 +556,22 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS)
       goto fail_query_table;
 
+#if KK_AIR
+   uint32_t lock_bytes = kk_air_atomic64_lock_bytes();
+   if (lock_bytes) {
+      result = kk_alloc_bo(dev, &dev->vk.base, lock_bytes, 256,
+                           &dev->atomic_locks);
+      if (result != VK_SUCCESS)
+         goto fail_sampler_heap;
+      memset(dev->atomic_locks->cpu, 0, lock_bytes);
+   }
+#endif
    result = kk_device_init_lib(dev);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      if (dev->atomic_locks)
+         kk_destroy_bo(dev, dev->atomic_locks);
       goto fail_sampler_heap;
+   }
 
    if (pdev->settings.gpu_capture_immediately) {
       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
@@ -623,6 +640,9 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
    kk_query_table_finish(dev, &dev->occlusion_queries);
    kk_destroy_sampler_heap(dev, &dev->samplers);
+
+   if (dev->atomic_locks)
+      kk_destroy_bo(dev, dev->atomic_locks);
 
    /* Geometry heap */
    if (dev->heap)

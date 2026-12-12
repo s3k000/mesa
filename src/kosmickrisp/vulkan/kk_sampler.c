@@ -29,14 +29,16 @@ uses_border(const VkSamplerCreateInfo *info)
 }
 
 static bool
-is_border_color_custom(VkBorderColor color)
+needs_border_emulation(const VkSamplerCreateInfo *info)
 {
-   /* If border color features are enabled, we need to workaround RGBA4 UNORM
-    * issues with opaque black. This only affects float opaque black, there are
-    * no pure integer RGBA4 formats to worry about. */
-   return color == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ||
-          color == VK_BORDER_COLOR_INT_CUSTOM_EXT ||
-          color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+   /* Opaque black needs emulation for RGBA4 UNORM. Depth comparisons never
+    * sample RGBA4 and skip the custom border shader lowering. They must use
+    * the native black border instead of the emulation's white first plane.
+    */
+   return (!info->compareEnable &&
+           info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) ||
+          info->borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT ||
+          info->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
 }
 
 static struct mtl_sampler_packed
@@ -169,7 +171,7 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
 
    bool custom_border = dev->vk.enabled_features.customBorderColors &&
                         uses_border(pCreateInfo) &&
-                        is_border_color_custom(pCreateInfo->borderColor);
+                        needs_border_emulation(pCreateInfo);
 
    struct mtl_sampler_packed packed =
       pack_sampler_info(pdev, pCreateInfo, custom_border);

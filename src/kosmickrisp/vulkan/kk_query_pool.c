@@ -45,7 +45,10 @@ kk_reports_per_query(struct kk_query_pool *pool)
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TIMESTAMP:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
       return 1;
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      return util_bitcount(pool->vk.pipeline_statistics);
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       /* Primitives written, then primitives needed */
       return 2;
@@ -473,6 +476,27 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    }
 }
 
+static void
+kk_set_statistics(struct kk_cmd_buffer *cmd, const struct kk_query_pool *pool,
+                  uint64_t addr)
+{
+   struct kk_per_draw_data *draw = &cmd->state.gfx.per_draw_data;
+   u_foreach_bit(i, pool->vk.pipeline_statistics) {
+      if (i < KK_STAT_COUNT) {
+         struct kk_descriptor_state *desc = i == KK_STAT(COMPUTE_SHADER_INVOCATIONS)
+            ? &cmd->state.cs.descriptors : &cmd->state.gfx.descriptors;
+         desc->root.statistics[i] = addr;
+         desc->root_dirty = true;
+      } else if (BITFIELD_BIT(i) == VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT) {
+         draw->task_invocations = addr;
+      } else if (BITFIELD_BIT(i) == VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT) {
+         draw->mesh_invocations = addr;
+      }
+      if (addr)
+         addr += sizeof(struct kk_query_report);
+   }
+}
+
 static inline bool
 kk_pool_is_xfb(struct kk_query_pool *pool)
 {
@@ -488,6 +512,16 @@ kk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    kk_isolate_query(cmd);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
 
+   struct kk_per_draw_data *draw = &cmd->state.gfx.per_draw_data;
+   if (pool->vk.query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT) {
+      draw->mesh_primitives = kk_query_report_addr(kk_cmd_buffer_device(cmd), pool, query);
+      return;
+   }
+   if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      uint64_t addr = kk_query_report_addr(kk_cmd_buffer_device(cmd), pool, query);
+      kk_set_statistics(cmd, pool, addr);
+      return;
+   }
    if (kk_pool_is_xfb(pool)) {
       /* The pre-GS kernel of each draw that captures adds to the reports,
        * which the reset left at 0 */
@@ -513,7 +547,12 @@ kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    kk_isolate_query(cmd);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
 
-   if (kk_pool_is_xfb(pool)) {
+   struct kk_per_draw_data *draw = &cmd->state.gfx.per_draw_data;
+   if (pool->vk.query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT) {
+      draw->mesh_primitives = 0;
+   } else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      kk_set_statistics(cmd, pool, 0);
+   } else if (kk_pool_is_xfb(pool)) {
       assert(index < KK_MAX_XFB_BUFFERS);
       cmd->state.gfx.xfb.query[index] = 0u;
    } else {

@@ -140,6 +140,12 @@ kk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_image, image, _image);
 
+#if KK_SPARSE_R64
+   if (image->sparse_buffer) {
+      kk_clear_sparse_r64(cmd, image, pColor, rangeCount, pRanges);
+      return;
+   }
+#endif
    VkClearValue clear_value = {
       .color = *pColor,
    };

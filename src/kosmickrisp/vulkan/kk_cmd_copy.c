@@ -17,6 +17,7 @@
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
 #include "util/format/u_format.h"
+#include "vk_format.h"
 
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
@@ -83,65 +84,179 @@ vk_buffer_image_copy_to_mtl_buffer_image_copy(
    return copy;
 }
 
+#if KK_SPARSE_R64
+/* Translate a rectangular blit to contiguous buffer runs. The sparse VA
+ * is stable even if the application binds the pages after recording. */
+static void
+copy_sparse_r64(mtl_compute_encoder *encoder, const struct kk_image *image,
+                const VkBufferImageCopy2 *region, mtl_buffer *buffer,
+                uint64_t offset, bool upload, bool repeat_row)
+{
+   const VkImageSubresourceLayers *sub = &region->imageSubresource;
+   const VkExtent3D e = vk_image_mip_level_extent(&image->vk, sub->mipLevel);
+   const bool tiled = sub->mipLevel < image->sparse_tail_lod;
+   const unsigned pitch = DIV_ROUND_UP(e.width, KK_R64_TILE_WIDTH);
+   const unsigned slices = MAX2(vk_image_subresource_layer_count(&image->vk, sub),
+                                region->imageExtent.depth);
+   const struct vk_image_buffer_layout layout =
+      vk_image_buffer_copy_layout(&image->vk, region);
+   for (unsigned s = 0; s < slices; ++s) {
+      uint64_t base = kk_sparse_r64_offset(image, sub->mipLevel,
+                                          sub->baseArrayLayer + region->imageOffset.z + s);
+      for (unsigned r = 0; r < region->imageExtent.height; ++r) {
+         unsigned y = region->imageOffset.y + r;
+         uint64_t row = repeat_row ? offset :
+            offset + s * layout.image_stride_B + r * (uint64_t)layout.row_stride_B;
+         for (unsigned i = 0; i < region->imageExtent.width;) {
+            unsigned x = region->imageOffset.x + i;
+            unsigned n = region->imageExtent.width - i;
+            uint64_t index = y * e.width + x;
+            if (tiled) {
+               unsigned tile = (y / KK_R64_TILE_HEIGHT) * pitch + x / KK_R64_TILE_WIDTH;
+               unsigned line = tile * KK_R64_TILE_HEIGHT + y % KK_R64_TILE_HEIGHT;
+               index = line * KK_R64_TILE_WIDTH + x % KK_R64_TILE_WIDTH;
+               n = MIN2(n, KK_R64_TILE_WIDTH - x % KK_R64_TILE_WIDTH);
+            }
+            uint64_t addr = base + index * 8;
+            if (upload)
+               mtl_copy_from_buffer_to_buffer(encoder, buffer, row + i * 8,
+                                              image->sparse_buffer, addr, n * 8);
+            else
+               mtl_copy_from_buffer_to_buffer(encoder, image->sparse_buffer, addr,
+                                              buffer, row + i * 8, n * 8);
+            i += n;
+         }
+      }
+   }
+}
+
+void
+kk_clear_sparse_r64(struct kk_cmd_buffer *cmd, const struct kk_image *image,
+                    const VkClearColorValue *value, uint32_t count,
+                    const VkImageSubresourceRange *ranges)
+{
+   struct kk_ptr row = kk_pool_alloc(cmd, image->vk.extent.width * 8, 8);
+   if (!row.cpu)
+      return;
+   for (unsigned i = 0; i < image->vk.extent.width; ++i)
+      memcpy((uint8_t *)row.cpu + i * 8, value->uint32, 8);
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   for (unsigned r = 0; r < count; ++r) {
+      unsigned levels = vk_image_subresource_level_count(&image->vk, &ranges[r]);
+      for (unsigned l = 0; l < levels; ++l) {
+         unsigned level = ranges[r].baseMipLevel + l;
+         VkBufferImageCopy2 region = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level,
+                                 ranges[r].baseArrayLayer, ranges[r].layerCount},
+            .imageExtent = vk_image_mip_level_extent(&image->vk, level),
+         };
+         copy_sparse_r64(encoder, image, &region, row.buffer, row.offset, true, true);
+      }
+   }
+}
+#endif
+
+static void
+copy_buffer_image(mtl_compute_encoder *encoder, struct kk_image *image,
+                  const VkBufferImageCopy2 *region, mtl_buffer *buffer,
+                  uint64_t offset, bool upload)
+{
+#if KK_SPARSE_R64
+   if (image->sparse_buffer) {
+      copy_sparse_r64(encoder, image, region, buffer, offset, upload, false);
+      return;
+   }
+#endif
+   const uint8_t plane_index = kk_image_memory_aspects_to_plane(
+      image, region->imageSubresource.aspectMask);
+   struct kk_image_plane *plane = &image->planes[plane_index];
+   struct kk_buffer_image_copy_info info =
+      vk_buffer_image_copy_to_mtl_buffer_image_copy(region, plane);
+   info.mtl_data.buffer = buffer;
+   info.mtl_data.image = plane->mtl_handle;
+   kk_foreach_slice(slice, image, imageSubresource)
+   {
+      info.mtl_data.image_slice = slice;
+      info.mtl_data.buffer_offset_B = offset;
+      if (upload)
+         mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
+      else
+         mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+      offset += info.buffer_slice_size_B;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
-                         const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
+                         const VkCopyBufferToImageInfo2 *info)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(kk_buffer, buffer, pCopyBufferToImageInfo->srcBuffer);
-   VK_FROM_HANDLE(kk_image, image, pCopyBufferToImageInfo->dstImage);
-
+   VK_FROM_HANDLE(kk_buffer, buffer, info->srcBuffer);
+   VK_FROM_HANDLE(kk_image, image, info->dstImage);
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
-   for (int r = 0; r < pCopyBufferToImageInfo->regionCount; r++) {
-      const VkBufferImageCopy2 *region = &pCopyBufferToImageInfo->pRegions[r];
-      const uint8_t plane_index = kk_image_memory_aspects_to_plane(
-         image, region->imageSubresource.aspectMask);
-      struct kk_image_plane *plane = &image->planes[plane_index];
-      struct kk_buffer_image_copy_info info =
-         vk_buffer_image_copy_to_mtl_buffer_image_copy(region, plane);
-      info.mtl_data.buffer = buffer->metal.handle;
-      info.mtl_data.image = plane->mtl_handle;
-      size_t buffer_offset = kk_buffer_mtl_offset(buffer, region->bufferOffset);
-
-      kk_foreach_slice(slice, image, imageSubresource)
-      {
-         info.mtl_data.image_slice = slice;
-         info.mtl_data.buffer_offset_B = buffer_offset;
-         mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
-         buffer_offset += info.buffer_slice_size_B;
-      }
+   for (unsigned r = 0; r < info->regionCount; r++) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
+      copy_buffer_image(encoder, image, region, buffer->metal.handle,
+                        kk_buffer_mtl_offset(buffer, region->bufferOffset), true);
    }
 }
 
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
-                         const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
+                         const VkCopyImageToBufferInfo2 *info)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(kk_image, image, pCopyImageToBufferInfo->srcImage);
-   VK_FROM_HANDLE(kk_buffer, buffer, pCopyImageToBufferInfo->dstBuffer);
-
+   VK_FROM_HANDLE(kk_image, image, info->srcImage);
+   VK_FROM_HANDLE(kk_buffer, buffer, info->dstBuffer);
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
-   for (unsigned r = 0; r < pCopyImageToBufferInfo->regionCount; r++) {
-      const VkBufferImageCopy2 *region = &pCopyImageToBufferInfo->pRegions[r];
-      const uint8_t plane_index = kk_image_memory_aspects_to_plane(
-         image, region->imageSubresource.aspectMask);
-      struct kk_image_plane *plane = &image->planes[plane_index];
-      struct kk_buffer_image_copy_info info =
-         vk_buffer_image_copy_to_mtl_buffer_image_copy(region, plane);
-      info.mtl_data.buffer = buffer->metal.handle;
-      info.mtl_data.image = plane->mtl_handle;
-      size_t buffer_offset = kk_buffer_mtl_offset(buffer, region->bufferOffset);
-
-      kk_foreach_slice(slice, image, imageSubresource)
-      {
-         info.mtl_data.image_slice = slice;
-         info.mtl_data.buffer_offset_B = buffer_offset;
-         mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
-         buffer_offset += info.buffer_slice_size_B;
-      }
+   for (unsigned r = 0; r < info->regionCount; r++) {
+      const VkBufferImageCopy2 *region = &info->pRegions[r];
+      copy_buffer_image(encoder, image, region, buffer->metal.handle,
+                        kk_buffer_mtl_offset(buffer, region->bufferOffset), false);
    }
 }
+
+#if KK_SPARSE_R64
+/* A dense peer can use another size-compatible format. Count source
+ * blocks in the packed intermediate buffer, then expand to dst texels. */
+static void
+copy_sparse_image(struct kk_cmd_buffer *cmd, struct kk_image *src,
+                  struct kk_image *dst, const VkImageCopy2 *region)
+{
+   VkBufferImageCopy2 read = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .imageOffset = region->srcOffset,
+      .imageSubresource = region->srcSubresource,
+      .imageExtent = vk_image_sanitize_extent(&src->vk, region->extent),
+   };
+   struct vk_image_buffer_layout layout = vk_image_buffer_copy_layout(&src->vk, &read);
+   uint32_t slices = MAX2(read.imageExtent.depth,
+                          vk_image_subresource_layer_count(&src->vk, &read.imageSubresource));
+   struct kk_ptr buf = kk_pool_alloc(cmd, layout.image_stride_B * slices, 8);
+   if (!buf.gpu)
+      return;
+
+   uint32_t cols = layout.row_stride_B / layout.element_size_B;
+   uint32_t rows = layout.image_stride_B / layout.row_stride_B;
+   VkFormat fmt = vk_format_get_aspect_format(dst->vk.format, region->dstSubresource.aspectMask);
+   VkExtent3D e = vk_image_mip_level_extent(&dst->vk, region->dstSubresource.mipLevel);
+   VkBufferImageCopy2 write = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .imageOffset = region->dstOffset,
+      .imageSubresource = region->dstSubresource,
+      .imageExtent = {
+         MIN2(cols * vk_format_get_blockwidth(fmt), e.width - region->dstOffset.x),
+         MIN2(rows * vk_format_get_blockheight(fmt), e.height - region->dstOffset.y),
+         dst->vk.image_type == VK_IMAGE_TYPE_3D ? slices : 1,
+      },
+   };
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   copy_buffer_image(encoder, src, &read, buf.buffer, buf.offset, false);
+   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT);
+   copy_buffer_image(encoder, dst, &write, buf.buffer, buf.offset, true);
+}
+#endif
 
 /* Copies images by doing a texture->buffer->texture transfer. Returns the new
  * buffer offset for subsequent copies. */
@@ -356,6 +471,13 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(kk_image, src, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(kk_image, dst, pCopyImageInfo->dstImage);
 
+#if KK_SPARSE_R64
+   if (src->sparse_buffer || dst->sparse_buffer) {
+      for (unsigned i = 0; i < pCopyImageInfo->regionCount; ++i)
+         copy_sparse_image(cmd, src, dst, &pCopyImageInfo->pRegions[i]);
+      return;
+   }
+#endif
    size_t buffer_size = 0u;
 
    /* Copy as much as we can through Metal's image to image copy that only

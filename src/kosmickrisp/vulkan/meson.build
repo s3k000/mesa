@@ -107,6 +107,11 @@ kk_files = files(
   'kk_nir_lower_custom_border.c',
   'kk_nir_lower_descriptors.c',
   'kk_nir_lower_image_view_min_lod.c',
+  'kk_nir_lower_mesh_distances.c',
+  'kk_nir_mesh_grid.c',
+  'kk_nir_statistics.c',
+  'kk_nir_pack_mesh_outputs.c',
+  'kk_nir_spill_mesh_outputs.c',
   'kk_nir_lower_multiview.c',
   'kk_nir_lower_null_images.c',
   'kk_nir_lower_textures.c',
@@ -149,7 +154,7 @@ kk_drirc = custom_target(
     '--drirc-src', '@OUTPUT0@',
     '--drirc-hdr', '@OUTPUT1@',
     '--validate', '@INPUT2@',
-  ],
+  ] + (kk_remote ? ['--kosm'] : []),
 )
 
 kk_entrypoints = custom_target(

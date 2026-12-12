@@ -16,6 +16,15 @@
 
 #include <assert.h>
 
+#if KK_REMOTE && DETECT_OS_LINUX && KK_AIR
+#define KK_SPARSE_R64 1
+#else
+#define KK_SPARSE_R64 0
+#endif
+#define KK_R64_TILE_WIDTH 64u
+#define KK_R64_TILE_HEIGHT 32u
+#define KK_R64_TILED BITFIELD_BIT(31)
+
 #if KK_REMOTE && DETECT_OS_LINUX
 #define KK_SHADER_2D_VIEW_OF_3D 1
 #else

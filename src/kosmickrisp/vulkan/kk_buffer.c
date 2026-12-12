@@ -208,13 +208,15 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
 #if KK_REMOTE && !defined(_WIN32)
    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
       /* Metal tier 1 cannot make a texture view over this VA. */
-      if (!pdev->sparse_types ||
-          (buffer->vk.usage & (VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-                               VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT))) {
+      if (!pdev->sparse_types || (buffer->vk.usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
+          ((buffer->vk.usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) &&
+           !pdev->vk.supported_features.sparseImageInt64Atomics)) {
          vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
          return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
       }
-      buffer->metal.handle = kosm_sparse_buffer(dev->mtl_handle, buffer->vk.size);
+      buffer->metal.handle = kosm_sparse_buffer(
+         dev->mtl_handle, buffer->vk.size,
+         (buffer->vk.usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) != 0);
       if (!buffer->metal.handle) {
          vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -263,7 +265,7 @@ kk_GetDeviceBufferMemoryRequirements(
        * Protocol 1.3 gives them pages of their own (kk_buffer_take_pages). */
       .memoryTypeBits =
          BITFIELD_MASK(pdev->mem_type_count) & ~pdev->sparse_types &
-         ~((pdev->pageless_buffers ||
+         ~(((pdev->pageless_buffers && !dev->atomic_locks) ||
             mtl_device_has_private_buffers(dev->mtl_handle))
               ? 0
               : pdev->pageless_types),
@@ -350,8 +352,21 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
    VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
 
-   if (mem->bo->pageless && kk_device_physical(dev)->pageless_buffers &&
-       !mtl_device_has_private_buffers(dev->mtl_handle)) {
+   /* Two Metal buffers covering the same host pages can have different GPU
+    * addresses. On M5 even a shared atomic lock and device fences do not
+    * make simultaneous updates through those mappings mutually visible.
+    * Give every view of this allocation a single GPU base. The memory's
+    * full-length handle gets its backing only on first use. */
+   const bool canonical = dev->atomic_locks && mem->bo->pageless;
+   if (canonical) {
+      if (!mtl_device_has_private_buffers(dev->mtl_handle) ||
+          !mtl_buffer_get_gpu_address(mem->bo->map))
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      buffer->metal.handle = mem->bo->map;
+      buffer->metal.offset = info->memoryOffset;
+      mtl_retain(buffer->metal.handle);
+   } else if (mem->bo->pageless && kk_device_physical(dev)->pageless_buffers &&
+              !mtl_device_has_private_buffers(dev->mtl_handle)) {
       VkResult result = kk_buffer_take_pages(dev, buffer);
       if (result != VK_SUCCESS)
          return result;
@@ -368,7 +383,7 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
       mtl_retain(buffer->metal.handle);
    }
 
-   if (buffer->vk.base.object_name)
+   if (!canonical && buffer->vk.base.object_name)
       mtl_resource_set_label(buffer->metal.handle, buffer->vk.base.object_name);
 
    buffer->vk.device_address =

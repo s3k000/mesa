@@ -21,4 +21,12 @@ bool kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
  * cache's key has it. */
 bool kk_air_constants_as_array(void);
 
+/* Zero unless experimental compute buffer atomics are requested. */
+uint32_t kk_air_atomic64_lock_bytes(void);
+
+bool kk_air_r64_images(void);
+bool kk_air_sparse_r64_images(void);
+bool kk_air_sparse_r64_residency(void);
+bool kk_air_rate_probe(void);
+
 #endif /* KK_AIR_H */

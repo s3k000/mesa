@@ -16,6 +16,12 @@ struct kk_physical_device;
 enum pipe_format;
 enum mtl_pixel_format;
 
+static inline bool
+kk_format_is_r64_integer(VkFormat format)
+{
+   return format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT;
+}
+
 struct kk_va_format {
    /* Transforms from the native format to the emulated format.
     * Would love to use enum pipe_swizzle, but it's bigger than the required

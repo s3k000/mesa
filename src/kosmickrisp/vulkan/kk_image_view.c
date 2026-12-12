@@ -55,10 +55,23 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
 {
    VK_FROM_HANDLE(kk_image, image, pCreateInfo->image);
    struct kk_physical_device *pdev = kk_device_physical(dev);
+   if (kk_format_is_r64_integer(pCreateInfo->format) &&
+       image->vk.format != pCreateInfo->format)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    memset(view, 0, sizeof(*view));
 
    vk_image_view_init(&dev->vk, &view->vk, pCreateInfo);
+
+#if KK_SPARSE_R64
+   if (image->sparse_buffer) {
+      view->plane_count = 1;
+      unsigned slice = view->vk.base_array_layer + view->vk.storage.z_slice_offset;
+      view->planes[0].storage_gpu_resource_id = image->planes[0].addr +
+         kk_sparse_r64_offset(image, view->vk.base_mip_level, slice);
+      return VK_SUCCESS;
+   }
+#endif
 
    if (image->wsi_opaque_alpha &&
        (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA))

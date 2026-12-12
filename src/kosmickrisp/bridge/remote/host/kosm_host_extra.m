@@ -144,7 +144,8 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
       caps->features = KOSM_FEATURE_PRIVATE_TEXTURES | KOSM_FEATURE_METALLIB |
                        KOSM_FEATURE_MSL | KOSM_FEATURE_SURFACE_RGBA8 |
                        KOSM_FEATURE_SURFACE_TEXTURE_WIDTH |
-                       KOSM_FEATURE_MESH | KOSM_FEATURE_TIMESTAMPS;
+                       KOSM_FEATURE_MESH | KOSM_FEATURE_TIMESTAMPS |
+                       KOSM_FEATURE_MESH_RANGE;
       const char *ray_query = getenv("KK_KOSM_RAY_QUERY");
       if (ray_query && !strcmp(ray_query, "1") && dev.supportsRaytracing)
          caps->features |= KOSM_FEATURE_RAY_QUERY;
@@ -839,8 +840,8 @@ kh_x_as_id(void *as)
 
 /* Finish every command preceding the snapshot (including earlier command
  * buffers in this COMMIT). Keep the KOSM completion for the final suffix. */
-static bool
-submit_as_prefix(struct kh_queue *q, struct kh_batch *batch)
+bool
+kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch)
 {
    id<MTL4CommandQueue> queue = q->mtl_queue;
    MTL4CommitOptions *opts = [[MTL4CommitOptions new] autorelease];
@@ -937,7 +938,7 @@ kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *instan
       [enc copyFromBuffer:instance_buffer sourceOffset:offset
                  toBuffer:copy destinationOffset:0 size:bytes];
       [enc endEncoding];
-      if (!submit_as_prefix(q, batch))
+      if (!kh_x_submit_prefix(q, batch))
          return KOSM_ERR_STREAM;
       uint32_t err = resolve_instances(q->ctx, copy.contents, count, children);
       if (!err)
@@ -994,7 +995,7 @@ kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch, struct kh_obj *a
          descriptor:as_descriptor(shape, count, opaque, input)
          scratchBuffer:(MTL4BufferRange){scratch, scratch_bytes}];
       [enc endEncoding];
-      if (!submit_as_prefix(q, batch))
+      if (!kh_x_submit_prefix(q, batch))
          return KOSM_ERR_STREAM;
       return KOSM_ERR_NONE;
    }

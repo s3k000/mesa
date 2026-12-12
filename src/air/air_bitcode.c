@@ -1329,14 +1329,14 @@ write_instr(struct ctx *c, struct air_value *v, unsigned id)
       push_value_and_type(c, ops[0], id);
       push(&c->r, type_id(v->type));
       push(&c->r, encoded_align(in->align));
-      push(&c->r, 0);
+      push(&c->r, in->is_volatile);
       break;
    case AIR_OP_STORE:
       code = FUNC_INST_STORE;
       push_value_and_type(c, ops[1], id);
       push_value_and_type(c, ops[0], id);
       push(&c->r, encoded_align(in->align));
-      push(&c->r, 0);
+      push(&c->r, in->is_volatile);
       break;
    case AIR_OP_GEP:
       code = FUNC_INST_GEP;

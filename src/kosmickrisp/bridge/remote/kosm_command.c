@@ -1153,6 +1153,29 @@ mtl_render_set_argument_table(mtl_render_encoder *encoder,
 }
 
 void
+kosm_mesh_range(mtl_command_buffer *cmd, uint64_t count)
+{
+   struct kosm_cmdbuf *cb = cmd;
+   struct kosm_s_mesh_range *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_MESH_RANGE, KOSM_WORDS(struct kosm_s_mesh_range), 0);
+   r->count = kosm_u64_make(count);
+   /* Replaying the body starts with the bindings left by its last
+    * iteration. Seed each binding with an absolute address before
+    * allowing deltas or suppressing redundant table updates again. */
+   util_dynarray_foreach(&cb->tables, struct kosm_table *, t) {
+      if ((*t)->cb == cb && (*t)->rec == cb->rec_no)
+         (*t)->sent_mask = 0;
+   }
+}
+
+void
+kosm_mesh_next(mtl_command_buffer *cmd)
+{
+   struct kosm_cmdbuf *cb = cmd;
+   *s_reserve(cb, sizeof(uint32_t)) = KOSM_HDR(KOSM_OP_S_MESH_NEXT, 1, 0);
+}
+
+void
 kosm_draw_mesh(mtl_render_encoder *encoder, const uint32_t grid[3],
                const uint32_t object_tg[3], const uint32_t mesh_tg[3])
 {
@@ -1597,6 +1620,44 @@ mtl_command_queue_commit(mtl_command_queue *queue,
    }
 }
 
+/* A CPU store at submit time would race earlier dispatches, including
+ * those ordered before an unbind by a semaphore wait. Publish the page
+ * state on the mapping queue, before its signal events. */
+static bool
+sparse_publish_pages(struct kosm_queue *q, struct kosm_buffer *table,
+                     uint32_t first, uint32_t count, bool mapped)
+{
+   struct kosm_cmdbuf *cb = mtl_new_command_buffer(q->dev);
+   if (!cb)
+      return false;
+   mtl_begin_command_buffer(cb, NULL);
+   mtl_compute_encoder *enc = mtl_new_compute_command_encoder(cb);
+   if (!enc) {
+      mtl_release(cb);
+      return false;
+   }
+   mtl_barrier_after_queue_stages(enc, MTL_STAGE_ALL, MTL_STAGE_BLIT);
+   bool ok = true;
+   struct kosm_s_fill_buffer *fill = (void *)s_reserve(cb, sizeof(*fill));
+   *fill = (struct kosm_s_fill_buffer){
+      .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(struct kosm_s_fill_buffer),
+                      mapped ? 0xff : 0),
+      .dst = buffer_ref(cb, table, (uint64_t)first * sizeof(uint32_t), &ok),
+      .length = count * sizeof(uint32_t),
+   };
+   mtl_barrier_after_stages(enc, MTL_STAGE_BLIT, MTL_STAGE_ALL);
+   mtl_end_encoding(enc);
+   mtl_release(enc);
+   mtl_end_command_buffer(cb);
+   if (ok && !cb->failed) {
+      mtl_command_buffer *cmd = cb;
+      mtl_command_queue_commit(q, &cmd, 1, NULL);
+   }
+   ok = ok && cb->committed && !cb->failed;
+   mtl_release(cb);
+   return ok;
+}
+
 bool
 kosm_sparse_bind(mtl_command_queue *queue, mtl_buffer *buffer,
                  uint32_t first_page, uint32_t page_count, uint32_t heap_page)
@@ -1625,6 +1686,9 @@ kosm_sparse_bind(mtl_command_queue *queue, mtl_buffer *buffer,
    dev->last_commit_no[q->index] = q->commit_no;
    pthread_mutex_unlock(&dev->queue_lock);
    pthread_mutex_unlock(&dev->ring_lock);
+   if (b->page_map && !sparse_publish_pages(q, b->page_map, first_page, page_count,
+                                             heap_page != KOSM_SPARSE_UNMAP))
+      return false;
    return kosm_device_ok(dev);
 }
 

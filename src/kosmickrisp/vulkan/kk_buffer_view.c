@@ -53,6 +53,11 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
    if (p_format == PIPE_FORMAT_NONE)
       return 0;
 
+   if (kk_format_is_r64_integer(vk_format) &&
+       pdev->vk.supported_extensions.EXT_shader_image_atomic_int64)
+      return VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+
    const struct kk_va_format *format = kk_get_va_format(p_format);
    /* Texel buffers: kk_physical_device.h's switch for the pvg bridge. */
    if (KK_PVG_TEXEL_BUFFERS && format &&
@@ -95,6 +100,19 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       vk_buffer_view_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*view));
    if (!view)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* R64 uses the buffer's real GPU address, including for atomic
+    * operations shared with a storage buffer descriptor. */
+   if (kk_format_is_r64_integer(view->vk.format) &&
+       pdev->vk.supported_extensions.EXT_shader_image_atomic_int64) {
+      view->mtl_texel_buffer_handle = NULL;
+      *pBufferView = kk_buffer_view_to_handle(view);
+      return VK_SUCCESS;
+   }
+   if (view->vk.buffer->create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+      vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
+      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   }
 
    enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
    uint32_t width_px = view->vk.elements;
@@ -166,7 +184,8 @@ kk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
    if (!view)
       return;
 
-   mtl_release(view->mtl_texel_buffer_handle);
+   if (view->mtl_texel_buffer_handle)
+      mtl_release(view->mtl_texel_buffer_handle);
    vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
 }
 

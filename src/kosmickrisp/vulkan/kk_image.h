@@ -72,6 +72,13 @@ struct kk_image {
    /* An image of Mesa's window system (wsi_image_create_info): its memory
     * has pages, whatever else it is. */
    bool wsi;
+#if KK_SPARSE_R64
+   /* Opaque sparse bindings have a stable VA but no Metal texture. */
+   mtl_buffer *sparse_buffer;
+   uint64_t sparse_size;
+   /* Mips before the tail are tiled. Each level contains all its slices. */
+   uint32_t sparse_tail_lod;
+#endif
 
    /* Before internal transfer support adds SAMPLED to vk.usage. */
    bool color_transfer_only;
@@ -80,6 +87,11 @@ struct kk_image {
    uint8_t plane_count;
    struct kk_image_plane planes[3];
 };
+
+#if KK_SPARSE_R64
+uint64_t kk_sparse_r64_offset(const struct kk_image *image, unsigned level,
+                              unsigned slice);
+#endif
 
 #define kk_foreach_slice(ndx, image, subresource_member)                       \
    for (uint32_t ndx = region->subresource_member.baseArrayLayer;              \

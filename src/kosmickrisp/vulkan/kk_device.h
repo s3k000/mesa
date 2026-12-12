@@ -117,6 +117,9 @@ struct kk_device {
    struct kk_bo *heap;
    util_once_flag heap_init_once;
 
+   /* Shared across all queues and dispatches, including BDA-only shaders. */
+   struct kk_bo *atomic_locks;
+
    /* Transform feedback's kernels, each made on its first use; under the
     * lock. */
    struct {

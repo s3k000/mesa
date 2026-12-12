@@ -85,6 +85,12 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
 {
    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
 
+   if (cmd->mesh_replay_event) {
+      mtl_release(cmd->mesh_replay_event);
+      cmd->mesh_replay_event = NULL;
+      cmd->mesh_replay_value = 0;
+   }
+
    kk_cmd_release_dynamic_ds_state(cmd);
    kk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    kk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
@@ -292,6 +298,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->enqueue_for_replay =
       !(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
       debug_get_option_kosm_primary_replay();
+   cmd->simultaneous_use =
+      pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
 
    /* vk_command_buffer_begin will reset the command buffer meaning the
     * allocator may be returned to the pool. Request a new one. */
@@ -381,14 +389,7 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
    state->render.ds_write_available = false;
    state->render.storage_write_available = false;
 
-   uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
-   uint32_t count = 0u;
-   u_foreach_bit(id, view_mask)
-      layer_ids[count++] = id;
-   if (view_mask == 0u) {
-      layer_ids[count++] = 0;
-   }
-   mtl_set_vertex_amplification_count(cmd->metal.render, layer_ids, count);
+   kk_set_view_mask(cmd->metal.render, view_mask);
 
    /* Argument table won't ever change */
    mtl_render_set_argument_table(
@@ -396,6 +397,16 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
       MTL_RENDER_STAGE_VERTEX | MTL_RENDER_STAGE_FRAGMENT);
 
    kk_cmd_buffer_dirty_all_gfx(cmd);
+}
+
+void
+kk_set_view_mask(mtl_render_encoder *encoder, uint32_t view_mask)
+{
+   uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
+   uint32_t count = 0;
+   u_foreach_bit(id, view_mask)
+      layer_ids[count++] = id;
+   mtl_set_vertex_amplification_count(encoder, layer_ids, MAX2(count, 1));
 }
 
 mtl_render_encoder *
@@ -414,8 +425,8 @@ cs_get_render(struct kk_cmd_buffer *cmd)
    return cmd->metal.render;
 }
 
-mtl_compute_encoder *
-cs_get_compute(struct kk_cmd_buffer *cmd)
+void
+cs_suspend_render(struct kk_cmd_buffer *cmd)
 {
    kk_pass_interrupt(cmd->profile, KK_PASS_cut_compute);
    if (cmd->merge.pending)
@@ -430,7 +441,12 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
       kk_cmd_buffer_dirty_all_gfx(cmd);
       cmd->state.gfx.need_to_start_render_pass = true;
    }
+}
 
+mtl_compute_encoder *
+cs_get_compute(struct kk_cmd_buffer *cmd)
+{
+   cs_suspend_render(cmd);
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
       if (cmd->profile)
@@ -971,8 +987,14 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
       return 0u;
 
    root->addr = root_ptr.gpu;
+   struct kk_bo *locks = kk_cmd_buffer_device(cmd)->atomic_locks;
+   root->atomic_locks = locks ? locks->gpu : 0;
 
    memcpy(root_ptr.cpu, root, sizeof(*root));
+   if (cmd->in_meta) {
+      struct kk_root_descriptor_table *copy = root_ptr.cpu;
+      memset(copy->statistics, 0, sizeof(copy->statistics));
+   }
    desc->root_dirty = false;
 
    return root_ptr.gpu;
