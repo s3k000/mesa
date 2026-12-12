@@ -1,0 +1,84 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Compile twice for Vulkan 1.2, with and without -DSHARED.
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(buffer_reference, buffer_reference_align = 8, std430) buffer Words {
+   uint64_t word[];
+};
+layout(buffer_reference, buffer_reference_align = 8, std430) buffer Signed {
+   int64_t value;
+};
+layout(push_constant) uniform Params {
+   Words dest;
+#ifndef SHARED
+   Words counters;
+   Words shifted;
+   Signed minimum;
+#endif
+};
+
+#ifdef SHARED
+// The last CAS word and signed minimum fill the end of 32 KiB.
+shared uint64_t words[4095];
+shared int64_t signedWord;
+#define second words[1]
+#define SCOPE gl_ScopeWorkgroup
+#else
+// The second pointer starts one word into the same allocation.
+#define words counters.word
+#define second shifted.word[0]
+#define signedWord minimum.value
+#define SCOPE gl_ScopeDevice
+#endif
+
+void main()
+{
+   uint index = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+   uint base = index * 12u;
+#ifdef SHARED
+   uint id = gl_LocalInvocationIndex;
+   uint group = gl_WorkGroupID.x;
+   if (id == 0u) {
+      words[0] = 0x56781234fedcabcdul;
+      words[1] = (uint64_t(group + 1u) << 32) | 0xfffffffeul;
+      words[2] = 0ul;
+      words[4094] = 0x0123456789abcdeful;
+      signedWord = 5l;
+   }
+   barrier();
+#else
+   uint id = index;
+   uint group = 0u;
+#endif
+
+   if (id % 7u != 0u) {
+      for (uint j = 0u; j <= id % 3u; ++j) {
+         uint offset = (id + group + j) & 1u;
+         if (offset == 1u && (id & 2u) != 0u)
+            dest.word[base + j] = atomicAdd(second, 1ul);
+         else
+            dest.word[base + j] = atomicAdd(words[offset], 1ul);
+      }
+      dest.word[base + 3] = atomicCompSwap(words[4094], 0x0123456789abcdeful,
+                                           0x8000000000000000ul | id);
+      dest.word[base + 4] = atomicLoad(words[4094], SCOPE, gl_StorageSemanticsNone,
+                                      gl_SemanticsRelaxed);
+      dest.word[base + 5] = uint64_t(atomicMin(signedWord, -0x100000000l - int64_t(id)));
+      // Each step is 1 modulo 1024, revealing the order of the old values.
+      uint64_t step = 0xfffffffdf47ffc01ul - 1024ul * id;
+      dest.word[base + 6] = atomicAdd(words[2], step);
+   }
+#ifdef SHARED
+   barrier();
+   dest.word[base + 7] = words[0];
+   dest.word[base + 8] = words[1];
+   dest.word[base + 9] = words[4094];
+   dest.word[base + 10] = uint64_t(signedWord);
+   dest.word[base + 11] = words[2];
+#endif
+}
