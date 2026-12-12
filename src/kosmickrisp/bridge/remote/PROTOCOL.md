@@ -908,7 +908,8 @@ value slot is written only after its object exists).
     link is a cache miss. The serializer also writes there, then the helper renames
     the finished archive into the store. A helper removes its directory on shutdown
     and reclaims those of dead helpers at startup. Evicted bytes can stay on disk
-    until the last reader releases its link.
+    until the last reader releases its link. The [archive test](host/tests/README.md)
+    exercises eviction with a live reader and recovery after a reader dies.
   - **The store cleans itself:** a generation that serves a pipeline gets that moment as its
     time, once a process; beyond 32 files or 512 MiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) the least
     recently used go, at start and after each save. Their pipelines are built again once and land
