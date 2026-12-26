@@ -1427,6 +1427,25 @@ compute_hit_sbt_index(nir_builder *b, struct kk_rt_uber_ctx *ctx,
                    inst_sbt);
 }
 
+/* The transform of a hit's instance in one word, to tell whether two hits lie
+ * in triangles that were placed alike. */
+static nir_def *
+transform_hash(nir_builder *b, nir_def *rq, bool committed)
+{
+   nir_def *hash = nir_imm_int(b, 0x811c9dc5);
+   for (unsigned c = 0; c < 4; c++) {
+      nir_def *column = nir_rq_load(
+         b, 3, 32, rq, .committed = committed, .column = c,
+         .ray_query_value = nir_ray_query_value_intersection_object_to_world);
+      for (unsigned r = 0; r < 3; r++) {
+         hash = nir_imul_imm(b, nir_ixor(b, hash, nir_channel(b, column, r)),
+                             0x01000193);
+         hash = nir_ixor(b, hash, nir_ushr_imm(b, hash, 15));
+      }
+   }
+   return hash;
+}
+
 /* Build the single hardware ray_query traversal helper function (shader_id = 1). */
 static nir_function *
 build_traversal_function(struct kk_rt_uber_ctx *ctx)
@@ -1446,13 +1465,18 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
    nir_store_var(b, v->isec_terminated, nir_imm_false(b), 0x1);
 
    /* The last hit on an edge that an any-hit shader ignored: its distance, its
-    * place in the hit table plus one, or 0, and the side of its triangle. */
+    * place in the hit table plus one, or 0, the side of its triangle and its
+    * instance's transform (transform_hash). */
    nir_variable *ignored_t = NULL, *ignored_sbt = NULL, *ignored_front = NULL;
+   nir_variable *ignored_xform = NULL;
    if (ctx->uses_anyhit) {
       ignored_t = nir_local_variable_create(impl, glsl_float_type(), "rt.ign_t");
       ignored_sbt = nir_local_variable_create(impl, glsl_uint_type(), "rt.ign_sbt");
       ignored_front =
          nir_local_variable_create(impl, glsl_bool_type(), "rt.ign_front");
+      ignored_xform =
+         nir_local_variable_create(impl, glsl_uint_type(), "rt.ign_xform");
+      nir_store_var(b, ignored_xform, nir_imm_int(b, 0), 0x1);
       nir_store_var(b, ignored_t, nir_imm_float(b, 0.0f), 0x1);
       nir_store_var(b, ignored_sbt, nir_imm_int(b, 0), 0x1);
       nir_store_var(b, ignored_front, nir_imm_false(b), 0x1);
@@ -1527,7 +1551,11 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                    * re-invoking AnyHit on the edge duplicate. Interior hits,
                    * different hit groups/facing, opaque triangles, and AABBs
                    * are unaffected. The same goes for a neighbour of a hit
-                   * the AnyHit shader has just ignored on such an edge. */
+                   * the AnyHit shader has just ignored on such an edge.
+                   *
+                   * Only triangles with identical transforms can share an
+                   * edge. Vulkan asks for this within one instance, its
+                   * conformance test closedFan2 between instances too. */
                   nir_def *cur_comm_type = nir_rq_load(
                      b, 1, 32, &rq_c->def, .committed = true,
                      .ray_query_value = nir_ray_query_value_intersection_type);
@@ -1576,9 +1604,13 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                      nir_def *same_group_and_face =
                         nir_iand(b, nir_ieq(b, comm_sbt_idx, sbt_idx),
                                  nir_ieq(b, comm_front, front));
+                     nir_def *same_transform =
+                        nir_ieq(b, transform_hash(b, &rq_c->def, true),
+                                transform_hash(b, &rq_c->def, false));
                      dup_hit = nir_iand(
                         b, nir_iand(b, nir_fge(b, comm_t, cand_t), same_group_and_face),
-                        nir_iand(b, ulps_ok, comm_on_edge));
+                        nir_iand(b, nir_iand(b, ulps_ok, comm_on_edge),
+                                 same_transform));
                   }
                   nir_push_else(b, NULL);
                   nir_pop_if(b, NULL);
@@ -1593,7 +1625,15 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                                       nir_iadd_imm(b, sbt_idx, 1))),
                      nir_iand(b, nir_ule_imm(b, ignored_ulps, 4u),
                               nir_ieq(b, nir_load_var(b, ignored_front), front)));
-                  skip_edge_dup = nir_ior(b, skip_edge_dup, ignored_dup);
+                  nir_push_if(b, ignored_dup);
+                  nir_def *ignored_shares =
+                     nir_ieq(b, nir_load_var(b, ignored_xform),
+                             transform_hash(b, &rq_c->def, false));
+                  nir_push_else(b, NULL);
+                  nir_pop_if(b, NULL);
+                  skip_edge_dup = nir_ior(
+                     b, skip_edge_dup,
+                     nir_if_phi(b, ignored_shares, no_dup));
 
                   nir_push_if(b, nir_inot(b, skip_edge_dup));
                   {
@@ -1639,6 +1679,8 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                         nir_store_var(b, ignored_sbt,
                                       nir_iadd_imm(b, sbt_idx, 1), 0x1);
                         nir_store_var(b, ignored_front, front, 0x1);
+                        nir_store_var(b, ignored_xform,
+                                      transform_hash(b, &rq_c->def, false), 0x1);
                         nir_pop_if(b, NULL);
                      }
                      nir_pop_if(b, NULL);

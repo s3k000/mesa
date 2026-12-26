@@ -5,6 +5,7 @@
 #include "kk_acceleration.h"
 
 #include "kk_bo.h"
+#include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
@@ -168,6 +169,9 @@ struct kk_as_dev_state {
    /* Compacted sizes for the driver itself, one a query (kk_as.size_slot) */
    struct kk_as_bo_ref *sizes_bo;
    uint32_t sizes_used;
+
+   struct rb_tree inputs; /* struct kk_buffer.as_input, under lock */
+   uint64_t max_input_bytes; /* of all there ever were */
    struct util_dynarray sizes_free; /* uint32_t */
 };
 
@@ -534,6 +538,7 @@ kk_as_get_dev_state(struct kk_device *dev, bool create)
    list_inithead(&st->snapshots);
    util_dynarray_init(&st->dead_bos, NULL);
    util_dynarray_init(&st->sizes_free, NULL);
+   rb_tree_init(&st->inputs);
    st->next = kk_as_states;
    kk_as_states = st;
    simple_mtx_unlock(&kk_as_table_lock);
@@ -1487,6 +1492,114 @@ kk_as_begin_compute_barriers(struct kk_cmd_buffer *cmd,
  * Create / Destroy / DeviceAddress
  * ------------------------------------------------------------------------ */
 
+static bool
+kk_is_vkd3d(const struct kk_device *dev)
+{
+   const char *engine = dev->vk.physical->instance->app_info.engine_name;
+   return engine && strcmp(engine, "vkd3d") == 0;
+}
+
+/* rb_tree puts what compares as less after the node: turned round, so that the
+ * tree is in the order of the addresses. */
+static int
+cmp_input_address(const struct rb_node *node, const void *key)
+{
+   const struct kk_buffer *buffer =
+      rb_node_data(struct kk_buffer, node, as_input);
+   const uint64_t address = *(const uint64_t *)key;
+   return buffer->vk.device_address < address   ? 1
+          : buffer->vk.device_address > address ? -1
+                                                : 0;
+}
+
+static int
+cmp_input(const struct rb_node *a, const struct rb_node *b)
+{
+   return cmp_input_address(
+      a, &rb_node_data(struct kk_buffer, b, as_input)->vk.device_address);
+}
+
+void
+kk_as_note_input(struct kk_device *dev, struct kk_buffer *buffer)
+{
+   /* vkd3d-proton gives this usage to all it has, and counts its vertices. */
+   if (!(buffer->vk.usage &
+         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR) ||
+       !dev->vk.enabled_features.accelerationStructure || kk_is_vkd3d(dev) ||
+       buffer->is_as_input)
+      return;
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (!st)
+      return;
+   pthread_mutex_lock(&st->lock);
+   rb_tree_insert(&st->inputs, &buffer->as_input, cmp_input);
+   st->max_input_bytes = MAX2(st->max_input_bytes, buffer->vk.size);
+   buffer->is_as_input = true;
+   pthread_mutex_unlock(&st->lock);
+   kk_as_dev_state_unref(st);
+}
+
+void
+kk_as_forget_input(struct kk_device *dev, struct kk_buffer *buffer)
+{
+   if (!buffer->is_as_input)
+      return;
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
+   if (!st)
+      return;
+   pthread_mutex_lock(&st->lock);
+   rb_tree_remove(&st->inputs, &buffer->as_input);
+   buffer->is_as_input = false;
+   pthread_mutex_unlock(&st->lock);
+   kk_as_dev_state_unref(st);
+}
+
+/* Many programs give maxVertex as the number of their vertices, which is one
+ * more than the last one's index. Other drivers never look past the indices,
+ * the helper refuses a range that leaves the buffer and gives up the context.
+ * So take that one vertex off where no buffer has it. Buffers may overlap: one
+ * that has it all settles the matter whatever else ends inside the range.
+ */
+static uint64_t
+kk_as_trim_vertices(struct kk_device *dev, uint64_t address, uint64_t bytes,
+                    uint64_t stride)
+{
+   if (kk_is_vkd3d(dev) || bytes <= stride)
+      return bytes;
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
+   if (!st)
+      return bytes;
+
+   bool all = false, all_but_one = false;
+   pthread_mutex_lock(&st->lock);
+   /* The last buffer that starts at or before the address, then down to where
+    * even the largest would end before it. */
+   struct rb_node *node = NULL;
+   for (struct rb_node *x = st->inputs.root; x;) {
+      if (cmp_input_address(x, &address) >= 0) {
+         node = x;
+         x = x->right;
+      } else {
+         x = x->left;
+      }
+   }
+   for (; node && !all; node = rb_node_prev(node)) {
+      const struct kk_buffer *buffer =
+         rb_node_data(struct kk_buffer, node, as_input);
+      const uint64_t skipped = address - buffer->vk.device_address;
+      if (skipped >= st->max_input_bytes)
+         break;
+      if (skipped >= buffer->vk.size)
+         continue;
+      const uint64_t left = buffer->vk.size - skipped;
+      all = left >= bytes;
+      all_but_one |= left >= bytes - stride;
+   }
+   pthread_mutex_unlock(&st->lock);
+   kk_as_dev_state_unref(st);
+   return !all && all_but_one ? bytes - stride : bytes;
+}
+
 /* D3D12 names an acceleration structure by its address alone. vkd3d-proton
  * makes a generic structure there over all the rest of the buffer and keeps
  * it for whatever the program builds at that address later, of either level.
@@ -1497,9 +1610,8 @@ static bool
 kk_as_is_placed(struct kk_device *dev,
                 const VkAccelerationStructureCreateInfoKHR *info)
 {
-   const char *engine = dev->vk.physical->instance->app_info.engine_name;
-   return info->type == VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR && engine &&
-          strcmp(engine, "vkd3d") == 0;
+   return info->type == VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR &&
+          kk_is_vkd3d(dev);
 }
 
 /* Storage of at least `bytes` for contents of `role`. What the structure had
@@ -2650,8 +2762,9 @@ kk_CmdBuildAccelerationStructuresKHR(
                      tri->maxVertex >= gr->firstVertex
                         ? (uint64_t)(tri->maxVertex - gr->firstVertex) + 1
                         : 1;
-                  g->input_bytes = kosm_u64_make(
-                     (rem_verts - 1) * g->stride + fmt->size);
+                  g->input_bytes = kosm_u64_make(kk_as_trim_vertices(
+                     dev, vert_base, (rem_verts - 1) * g->stride + fmt->size,
+                     g->stride));
                   g->indices = kosm_u64_make(idx_addr);
                }
             }

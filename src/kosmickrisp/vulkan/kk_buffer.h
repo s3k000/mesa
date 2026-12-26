@@ -13,6 +13,8 @@
 
 #include "kosmickrisp/bridge/mtl_types.h"
 
+#include "util/rb_tree.h"
+
 #include "vk_buffer.h"
 
 struct kk_bo;
@@ -21,6 +23,11 @@ struct kk_device;
 
 struct kk_buffer {
    struct vk_buffer vk;
+
+   /* By its address among the inputs of acceleration structure builds, see
+    * kk_as_note_input */
+   struct rb_node as_input;
+   bool is_as_input;
 
    struct {
       mtl_buffer *handle;
