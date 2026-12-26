@@ -24,7 +24,10 @@ struct vk_pipeline_layout;
 #define KK_RT_HANDLE_ALIGN              32u
 #define KK_RT_HANDLE_BASE_ALIGN         64u
 #define KK_RT_MAX_SHADER_GROUP_STRIDE   4096u
-#define KK_RT_MAX_RECURSION_DEPTH       4u
+/* What D3D12 promises its programs. The stack is the driver's own memory, a
+ * pipeline takes what its declared depth needs, and a trace beyond the depth
+ * or the stack is left out. */
+#define KK_RT_MAX_RECURSION_DEPTH       31u
 #define KK_RT_MAX_HIT_ATTRIB_SIZE       32u
 #define KK_RT_HANDLE_MAGIC              0x4b4b5254u /* "KKRT" */
 
