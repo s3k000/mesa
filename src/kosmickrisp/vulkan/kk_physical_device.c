@@ -314,6 +314,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
       .EXT_nested_command_buffer = true,
+#if KK_RAY_QUERY && KK_AIR
+      .EXT_pipeline_library_group_handles = rt_pipeline,
+#endif
       .EXT_post_depth_coverage = true,
       .EXT_primitive_restart_index = true,
       .EXT_primitive_topology_list_restart = true,
@@ -662,6 +665,10 @@ kk_get_device_features(
       .nestedCommandBuffer = true,
       .nestedCommandBufferRendering = true,
       .nestedCommandBufferSimultaneousUse = true,
+
+      /* VK_EXT_pipeline_library_group_handles */
+      .pipelineLibraryGroupHandles =
+         supported_extensions->EXT_pipeline_library_group_handles,
 
       /* VK_EXT_primitive_restart_index */
       .primitiveRestartIndex = true,
