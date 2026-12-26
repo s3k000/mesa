@@ -84,6 +84,7 @@ struct ctx {
    uint32_t scratch_align;
    bool has_pipeline_library;
    bool has_maintenance5;
+   bool has_rt_maintenance1;
 
    PFN_vkGetAccelerationStructureBuildSizesKHR get_as_sizes;
    PFN_vkCreateAccelerationStructureKHR create_as;
@@ -101,6 +102,7 @@ struct ctx {
    PFN_vkCmdSetRayTracingPipelineStackSizeKHR cmd_set_rt_stack_size;
    PFN_vkCmdTraceRaysKHR cmd_trace_rays;
    PFN_vkCmdTraceRaysIndirectKHR cmd_trace_rays_indirect;
+   PFN_vkCmdTraceRaysIndirect2KHR cmd_trace_rays_indirect2; /* optional */
 };
 
 static bool
@@ -408,6 +410,7 @@ ctx_init(struct ctx *c)
                 has_ext(exts, ec, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
       bool plib = has_ext(exts, ec, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
       bool m5 = has_ext(exts, ec, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+      bool rm1 = has_ext(exts, ec, VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME);
       free(exts);
       if (!ok)
          continue;
@@ -442,6 +445,7 @@ ctx_init(struct ctx *c)
       c->pdev = devs[i];
       c->has_pipeline_library = plib;
       c->has_maintenance5 = m5;
+      c->has_rt_maintenance1 = rm1;
       found = true;
       break;
    }
@@ -513,15 +517,24 @@ ctx_init(struct ctx *c)
       exts[ext_count++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
    if (c->has_maintenance5)
       exts[ext_count++] = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
+   if (c->has_rt_maintenance1)
+      exts[ext_count++] = VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME;
 
    VkPhysicalDeviceMaintenance5FeaturesKHR m5f = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
       .maintenance5 = VK_TRUE,
    };
+   VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rm1f = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR,
+      .pNext = c->has_maintenance5 ? &m5f : NULL,
+      .rayTracingMaintenance1 = VK_TRUE,
+      .rayTracingPipelineTraceRaysIndirect2 = VK_TRUE,
+   };
    VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = {
       .sType =
          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
-      .pNext = c->has_maintenance5 ? &m5f : NULL,
+      .pNext = c->has_rt_maintenance1 ? (void *)&rm1f : rm1f.pNext,
       .accelerationStructure = VK_TRUE,
    };
    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtpf = {
@@ -565,8 +578,10 @@ ctx_init(struct ctx *c)
    VK_CHECK(vkCreateCommandPool(c->dev, &cpci, NULL, &c->pool));
 
 #define LOAD(field, name)                                                      \
-   c->field = (PFN_##name)vkGetDeviceProcAddr(c->dev, #name);                  \
-   CHECK(c->field != NULL, "missing " #name)
+   do {                                                                        \
+      c->field = (PFN_##name)vkGetDeviceProcAddr(c->dev, #name);               \
+      CHECK(c->field != NULL, "missing " #name);                               \
+   } while (0)
    LOAD(get_as_sizes, vkGetAccelerationStructureBuildSizesKHR);
    LOAD(create_as, vkCreateAccelerationStructureKHR);
    LOAD(destroy_as, vkDestroyAccelerationStructureKHR);
@@ -582,6 +597,8 @@ ctx_init(struct ctx *c)
    LOAD(cmd_set_rt_stack_size, vkCmdSetRayTracingPipelineStackSizeKHR);
    LOAD(cmd_trace_rays, vkCmdTraceRaysKHR);
    LOAD(cmd_trace_rays_indirect, vkCmdTraceRaysIndirectKHR);
+   if (c->has_rt_maintenance1)
+      LOAD(cmd_trace_rays_indirect2, vkCmdTraceRaysIndirect2KHR);
 #undef LOAD
 }
 
@@ -2448,9 +2465,35 @@ case_recursion(const struct ctx *c)
    as_destroy(c, &blas);
 }
 
+enum { MAX_SLOTS = 32 };
+
+static void
+check_indirect_output(const uint32_t *out)
+{
+   for (uint32_t z = 0; z < 2; z++) {
+      for (uint32_t y = 0; y < 3; y++) {
+         for (uint32_t x = 0; x < 4; x++) {
+            uint32_t flat = (z * 3 + y) * 4 + x;
+            uint32_t exp_pay = ((x & 1u) == 0u) ? 1u : 2u;
+            uint32_t exp_w = (4u << 16u) | (3u << 8u) | exp_pay;
+            CHECK(out[flat * 4 + 0] == x && out[flat * 4 + 1] == y &&
+                     out[flat * 4 + 2] == z && out[flat * 4 + 3] == exp_w,
+                  "indirect[%u]: got (%u,%u,%u,%#x), exp (%u,%u,%u,%#x)", flat,
+                  out[flat * 4 + 0], out[flat * 4 + 1], out[flat * 4 + 2],
+                  out[flat * 4 + 3], x, y, z, exp_w);
+         }
+      }
+   }
+   for (uint32_t i = 24 * 4; i < MAX_SLOTS * 4; i++) {
+      CHECK(out[i] == 0xCAFEBABEu,
+            "indirect overran into sentinel out[%u] = %#x", i, out[i]);
+   }
+}
+
 /* ============================================================================
  * Case 8: indirect (vkCmdTraceRaysIndirectKHR non-zero 3D dims + zero-dim
- *         no-op for both direct and indirect)
+ *         no-op for both direct and indirect, and the same launch with
+ *         vkCmdTraceRaysIndirect2KHR where the driver has it)
  * ============================================================================ */
 static void
 case_indirect(const struct ctx *c)
@@ -2462,11 +2505,12 @@ case_indirect(const struct ctx *c)
       make_inst(mat_scale_translate(1, 1, 1, 0, 0, 0), 0, 0, blas.addr);
    struct accel tlas = build_tlas(c, 1, &inst);
 
-   const uint32_t MAX_SLOTS = 32;
    struct buf out_buf = buf_create(c, MAX_SLOTS * 4 * sizeof(uint32_t),
                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
    struct buf ind_buf = buf_create(
-      c, 2 * sizeof(VkTraceRaysIndirectCommandKHR),
+      c,
+      2 * sizeof(VkTraceRaysIndirectCommandKHR) +
+         sizeof(VkTraceRaysIndirectCommand2KHR),
       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
       true);
@@ -2630,23 +2674,35 @@ case_indirect(const struct ctx *c)
       ind_buf.addr + sizeof(VkTraceRaysIndirectCommandKHR));
    cmd_submit_wait(c, cmd);
 
-   for (uint32_t z = 0; z < 2; z++) {
-      for (uint32_t y = 0; y < 3; y++) {
-         for (uint32_t x = 0; x < 4; x++) {
-            uint32_t flat = (z * 3 + y) * 4 + x;
-            uint32_t exp_pay = ((x & 1u) == 0u) ? 1u : 2u;
-            uint32_t exp_w = (4u << 16u) | (3u << 8u) | exp_pay;
-            CHECK(out[flat * 4 + 0] == x && out[flat * 4 + 1] == y &&
-                     out[flat * 4 + 2] == z && out[flat * 4 + 3] == exp_w,
-                  "indirect[%u]: got (%u,%u,%u,%#x), exp (%u,%u,%u,%#x)", flat,
-                  out[flat * 4 + 0], out[flat * 4 + 1], out[flat * 4 + 2],
-                  out[flat * 4 + 3], x, y, z, exp_w);
-         }
-      }
-   }
-   for (uint32_t i = 24 * 4; i < MAX_SLOTS * 4; i++) {
-      CHECK(out[i] == 0xCAFEBABEu,
-            "indirect overran into sentinel out[%u] = %#x", i, out[i]);
+   check_indirect_output(out);
+
+   /* The same launch with the tables read from memory as well */
+   if (c->has_rt_maintenance1) {
+      VkTraceRaysIndirectCommand2KHR *cmd2 = (void *)&cmds[2];
+      *cmd2 = (VkTraceRaysIndirectCommand2KHR){
+         .raygenShaderRecordAddress = rgen.deviceAddress,
+         .raygenShaderRecordSize = rgen.size,
+         .missShaderBindingTableAddress = miss.deviceAddress,
+         .missShaderBindingTableSize = miss.size,
+         .missShaderBindingTableStride = miss.stride,
+         .hitShaderBindingTableAddress = hit.deviceAddress,
+         .hitShaderBindingTableSize = hit.size,
+         .hitShaderBindingTableStride = hit.stride,
+         .width = 4,
+         .height = 3,
+         .depth = 2,
+      };
+      for (uint32_t i = 0; i < MAX_SLOTS * 4; i++)
+         out[i] = 0xCAFEBABEu;
+
+      cmd = cmd_begin(c);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipe);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                              layout, 0, 1, &ds, 0, NULL);
+      c->cmd_trace_rays_indirect2(
+         cmd, ind_buf.addr + 2 * sizeof(VkTraceRaysIndirectCommandKHR));
+      cmd_submit_wait(c, cmd);
+      check_indirect_output(out);
    }
 
    vkDestroyDescriptorPool(c->dev, dpool, NULL);
