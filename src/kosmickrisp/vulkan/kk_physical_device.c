@@ -766,7 +766,7 @@ kk_get_device_properties(
       .maxImageArrayLayers = 2048,
       /* Less the texels before a view's first, kk_CreateBufferView. */
       .maxTexelBufferElements =
-         16384 * 16384 - KK_MIN_TEXEL_BUFFER_ALIGNMENT,
+         KK_MAX_TEXEL_BUFFER_WIDTH - KK_MIN_TEXEL_BUFFER_ALIGNMENT,
       .maxUniformBufferRange = 65536,
       .maxStorageBufferRange = UINT32_MAX,
       .maxPushConstantsSize = KK_MAX_PUSH_SIZE,

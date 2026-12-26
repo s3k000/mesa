@@ -51,6 +51,7 @@
 #define KK_SSBO_BOUNDS_CHECK_ALIGNMENT 4
 #define KK_MAX_MULTIVIEW_VIEW_COUNT    32
 #define KK_TEXTURE_BUFFER_WIDTH        (1u << 14)
+#define KK_MAX_TEXEL_BUFFER_WIDTH      (1u << 28)
 #define KK_MAX_OCCLUSION_QUERIES       (262144)
 /* The device's table of occlusion queries is pages of this many results.
  * With the guest's bridges the host writes a pass's visibility results only

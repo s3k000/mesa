@@ -168,6 +168,9 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    assert(skip_B % util_format_get_blocksize(p_format) == 0);
    view->first_texel = skip_B / util_format_get_blocksize(p_format);
    width_px += view->first_texel;
+   /* D3D12 has no limit for the elements of a view, and the helper gives up a
+    * context that asks for more than Metal takes. */
+   width_px = MIN2(width_px, KK_MAX_TEXEL_BUFFER_WIDTH);
    const struct kk_va_format *supported_format = kk_get_va_format(p_format);
 
    /* If we reached here, we support reading at least */
