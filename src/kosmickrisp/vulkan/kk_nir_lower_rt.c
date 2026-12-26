@@ -272,6 +272,8 @@ struct kk_rt_uber_vars {
 
    /* Active trace_ray / hit parameters */
    nir_variable *accel_struct;
+   /* Its instances' offsets into the hit table, or 0: ask the directory */
+   nir_variable *sbt_offsets;
    nir_variable *flags;
    nir_variable *cull_mask;
    nir_variable *sbt_offset;
@@ -328,6 +330,8 @@ struct kk_rt_uber_ctx {
    bool uses_wto;
    bool uses_obj_ray;
    bool uses_pos_fetch;
+   /* Some trace has its structure from a descriptor */
+   bool uses_sbt_directory;
 
    /* Every shader a ray calls is put in place of the trace that calls it, see
     * plan_inline_calls. The offsets are those of the frames on the stack. */
@@ -598,6 +602,7 @@ init_uber_vars(struct kk_rt_uber_ctx *ctx)
    v->launch_size = nir_variable_create(s, nir_var_shader_temp, uvec3, "rt.launch_size");
 
    v->accel_struct = nir_variable_create(s, nir_var_shader_temp, u64, "rt.accel_struct");
+   v->sbt_offsets = nir_variable_create(s, nir_var_shader_temp, u64, "rt.sbt_offsets");
    v->flags = nir_variable_create(s, nir_var_shader_temp, u32, "rt.flags");
    v->cull_mask = nir_variable_create(s, nir_var_shader_temp, u32, "rt.cull_mask");
    v->sbt_offset = nir_variable_create(s, nir_var_shader_temp, u32, "rt.sbt_offset");
@@ -674,6 +679,10 @@ scan_stage_usage(struct kk_rt_uber_ctx *ctx, nir_shader *nir)
             break;
          case nir_intrinsic_load_ray_triangle_vertex_positions:
             ctx->uses_pos_fetch = true;
+            break;
+         case nir_intrinsic_trace_ray:
+            if (intr->src[0].ssa->num_components == 1)
+               ctx->uses_sbt_directory = true;
             break;
          default:
             break;
@@ -758,6 +767,17 @@ struct lower_fn_ctx {
    uint32_t inline_sp;
 };
 
+/* What kk_nir_lower_rq_addresses made of a trace's structure */
+static void
+store_accel_struct(nir_builder *b, const struct kk_rt_uber_vars *v, nir_def *as)
+{
+   nir_store_var(b, v->accel_struct, nir_channel(b, as, 0), 0x1);
+   nir_store_var(b, v->sbt_offsets,
+                 as->num_components > 1 ? nir_channel(b, as, 1)
+                                        : nir_imm_int64(b, 0),
+                 0x1);
+}
+
 static nir_def *
 stage_sp(nir_builder *b, const struct lower_fn_ctx *lctx)
 {
@@ -780,7 +800,7 @@ emit_inline_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
 
    nir_store_var(b, v->payload_abs_offset,
                  nir_iadd_imm(b, intr->src[10].ssa, lctx->inline_sp), 0x1);
-   nir_store_var(b, v->accel_struct, intr->src[0].ssa, 0x1);
+   store_accel_struct(b, v, intr->src[0].ssa);
    nir_store_var(b, v->flags, intr->src[1].ssa, 0x1);
    nir_store_var(b, v->cull_mask, nir_iand_imm(b, intr->src[2].ssa, 0xFFu), 0x1);
    nir_store_var(b, v->sbt_offset, nir_iand_imm(b, intr->src[3].ssa, 0xFu), 0x1);
@@ -864,7 +884,7 @@ emit_lower_rt_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
       nir_store_var(b, v->payload_abs_offset, payload_abs, 0x1);
       nir_store_var(b, v->recursion_depth, nir_iadd_imm(b, rec_depth, 1), 0x1);
 
-      nir_store_var(b, v->accel_struct, intr->src[0].ssa, 0x1);
+      store_accel_struct(b, v, intr->src[0].ssa);
       nir_store_var(b, v->flags, intr->src[1].ssa, 0x1);
       nir_store_var(b, v->cull_mask, nir_iand_imm(b, intr->src[2].ssa, 0xFFu), 0x1);
       nir_store_var(b, v->sbt_offset, nir_iand_imm(b, intr->src[3].ssa, 0xFu), 0x1);
@@ -1373,13 +1393,34 @@ populate_hit_state_from_rq(nir_builder *b, struct kk_rt_uber_ctx *ctx,
 }
 
 static nir_def *
-compute_hit_sbt_index(nir_builder *b, struct kk_rt_uber_vars *v,
+compute_hit_sbt_index(nir_builder *b, struct kk_rt_uber_ctx *ctx,
                       nir_def *geom_idx, bool committed)
 {
+   struct kk_rt_uber_vars *v = &ctx->vars;
    nir_deref_instr *rq = nir_build_deref_var(b, v->rq);
-   nir_def *inst_sbt = nir_rq_load(
+   nir_def *offsets = nir_load_var(b, v->sbt_offsets);
+
+   nir_push_if(b, nir_ine_imm(b, offsets, 0));
+   nir_def *instance = nir_rq_load(
       b, 1, 32, &rq->def, .committed = committed,
-      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
+      .ray_query_value = nir_ray_query_value_intersection_instance_id);
+   nir_def *own = nir_iand_imm(
+      b,
+      nir_load_global(
+         b, 1, 32,
+         nir_iadd(b, offsets, nir_u2u64(b, nir_ishl_imm(b, instance, 2))),
+         .align_mul = 4),
+      0xffffff);
+   nir_push_else(b, NULL);
+   nir_def *found =
+      ctx->uses_sbt_directory
+         ? nir_rq_load(b, 1, 32, &rq->def, .committed = committed,
+                       .ray_query_value =
+                          nir_ray_query_value_intersection_instance_sbt_index)
+         : nir_imm_int(b, 0);
+   nir_pop_if(b, NULL);
+   nir_def *inst_sbt = nir_if_phi(b, own, found);
+
    return nir_iadd(b,
                    nir_iadd(b, nir_load_var(b, v->sbt_offset),
                             nir_imul(b, nir_load_var(b, v->sbt_stride), geom_idx)),
@@ -1443,7 +1484,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                nir_def *geom_idx = nir_rq_load(
                   b, 1, 32, &rq_c->def, .committed = false,
                   .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-               nir_def *sbt_idx = compute_hit_sbt_index(b, v, geom_idx, false);
+               nir_def *sbt_idx = compute_hit_sbt_index(b, ctx, geom_idx, false);
                struct sbt_lookup_result sbt = emit_sbt_lookup(
                   b, offsetof(struct kk_rt_dispatch_params, hit), sbt_idx, true);
 
@@ -1504,7 +1545,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                         b, 1, 32, &rq_c->def, .committed = true,
                         .ray_query_value = nir_ray_query_value_intersection_geometry_index);
                      nir_def *comm_sbt_idx =
-                        compute_hit_sbt_index(b, v, comm_geom_idx, true);
+                        compute_hit_sbt_index(b, ctx, comm_geom_idx, true);
                      nir_def *comm_bary = nir_rq_load(
                         b, 2, 32, &rq_c->def, .committed = true,
                         .ray_query_value = nir_ray_query_value_intersection_barycentrics);
@@ -1594,7 +1635,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                nir_def *geom_idx = nir_rq_load(
                   b, 1, 32, &rq_c->def, .committed = false,
                   .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-               nir_def *sbt_idx = compute_hit_sbt_index(b, v, geom_idx, false);
+               nir_def *sbt_idx = compute_hit_sbt_index(b, ctx, geom_idx, false);
                struct sbt_lookup_result sbt = emit_sbt_lookup(
                   b, offsetof(struct kk_rt_dispatch_params, hit), sbt_idx, true);
 
@@ -1682,7 +1723,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
             nir_def *geom_idx = nir_rq_load(
                b, 1, 32, &rq_hit->def, .committed = true,
                .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-            nir_def *sbt_idx = compute_hit_sbt_index(b, v, geom_idx, true);
+            nir_def *sbt_idx = compute_hit_sbt_index(b, ctx, geom_idx, true);
             struct sbt_lookup_result hit_sbt = emit_sbt_lookup(
                b, offsetof(struct kk_rt_dispatch_params, hit), sbt_idx, true);
 
@@ -2483,6 +2524,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             nir_store_var(&ub, v->shader_record_ptr, rg_sbt.record_ptr, 0x1);
             nir_store_var(&ub, v->payload_abs_offset, z32, 0x1);
             nir_store_var(&ub, v->accel_struct, z64, 0x1);
+            nir_store_var(&ub, v->sbt_offsets, z64, 0x1);
             nir_store_var(&ub, v->flags, z32, 0x1);
             nir_store_var(&ub, v->cull_mask, z32, 0x1);
             nir_store_var(&ub, v->sbt_offset, z32, 0x1);

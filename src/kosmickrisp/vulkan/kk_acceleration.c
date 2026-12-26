@@ -164,7 +164,14 @@ struct kk_as_dev_state {
 
    struct kk_as_top_cache_entry top_cache[KK_AS_TOP_CACHE_SIZE];
    uint32_t top_cache_next;
+
+   /* Compacted sizes for the driver itself, one a query (kk_as.size_slot) */
+   struct kk_as_bo_ref *sizes_bo;
+   uint32_t sizes_used;
+   struct util_dynarray sizes_free; /* uint32_t */
 };
+
+#define KK_AS_SIZE_SLOTS 65536u
 
 struct kk_as {
    struct vk_acceleration_structure vk;
@@ -184,6 +191,25 @@ struct kk_as {
    uint32_t sbt_count;
    struct kk_as_bo_ref *blas_addrs_bo;
    uint32_t blas_addrs_cap;
+
+   /* The helper's storage gets the size and the role of what is built or
+    * copied into the structure, when that is recorded: see kk_as_is_placed.
+    * Else it is made with the structure, of the structure's size. */
+   bool placed;
+   uint64_t host_bytes;
+   uint32_t host_role;
+   /* Storage this structure has outgrown. Commands may still run on it. */
+   struct util_dynarray outgrown; /* struct kk_as_outgrown */
+   /* Where the GPU writes the compacted size of the present contents, for a
+    * copy recorded once the program has read it: a kk_as_dev_state size slot
+    * plus one, or 0. */
+   uint32_t size_slot;
+   struct util_dynarray size_slots; /* uint32_t, all it ever had */
+};
+
+struct kk_as_outgrown {
+   struct kosm_named *host;
+   uint64_t resource;
 };
 
 static inline uint64_t
@@ -288,6 +314,7 @@ kk_as_dev_state_unref(struct kk_as_dev_state *st)
 {
    if (__atomic_sub_fetch(&st->refs, 1, __ATOMIC_ACQ_REL) == 0) {
       util_dynarray_fini(&st->dead_bos);
+      util_dynarray_fini(&st->sizes_free);
       free(st->entries);
       pthread_mutex_destroy(&st->lock);
       free(st);
@@ -506,6 +533,7 @@ kk_as_get_dev_state(struct kk_device *dev, bool create)
    list_inithead(&st->active_dirs);
    list_inithead(&st->snapshots);
    util_dynarray_init(&st->dead_bos, NULL);
+   util_dynarray_init(&st->sizes_free, NULL);
    st->next = kk_as_states;
    kk_as_states = st;
    simple_mtx_unlock(&kk_as_table_lock);
@@ -1002,8 +1030,12 @@ kk_as_device_finish(struct kk_device *dev)
    st->snapshot_count = 0;
    st->snapshot_bytes = 0;
    st->va_map_count = 0;
+   struct kk_as_bo_ref *sizes_bo = st->sizes_bo;
+   st->sizes_bo = NULL;
    pthread_mutex_unlock(&st->lock);
 
+   if (sizes_bo)
+      mtl_release(sizes_bo);
    if (cur)
       mtl_release(cur);
    for (uint32_t i = 0; i < count; i++)
@@ -1259,10 +1291,26 @@ get_as(VkAccelerationStructureKHR handle)
    return (struct kk_as *)vk_acceleration_structure_from_handle(handle);
 }
 
+static bool
+kk_as_ensure_host_locked(struct kk_device *dev, struct kk_as *as, uint32_t role,
+                         uint64_t bytes);
+
 uint64_t
 kk_as_resource_id(VkAccelerationStructureKHR handle)
 {
-   return handle ? get_as(handle)->resource : 0;
+   if (!handle)
+      return 0;
+
+   /* A descriptor keeps the ID, so the storage has to stay what it is now. */
+   struct kk_as *as = get_as(handle);
+   simple_mtx_lock(&as->lock);
+   if (as->placed && !as->host)
+      kk_as_ensure_host_locked(
+         container_of(as->vk.base.device, struct kk_device, vk), as,
+         KOSM_AS2_GENERIC, as->vk.size);
+   uint64_t resource = as->resource;
+   simple_mtx_unlock(&as->lock);
+   return resource;
 }
 
 /* ------------------------------------------------------------------------
@@ -1439,6 +1487,122 @@ kk_as_begin_compute_barriers(struct kk_cmd_buffer *cmd,
  * Create / Destroy / DeviceAddress
  * ------------------------------------------------------------------------ */
 
+/* D3D12 names an acceleration structure by its address alone. vkd3d-proton
+ * makes a generic structure there over all the rest of the buffer and keeps
+ * it for whatever the program builds at that address later, of either level.
+ * Storage of that size for each would be many times the memory of the Mac,
+ * and a copy to a higher address would have too little room.
+ */
+static bool
+kk_as_is_placed(struct kk_device *dev,
+                const VkAccelerationStructureCreateInfoKHR *info)
+{
+   const char *engine = dev->vk.physical->instance->app_info.engine_name;
+   return info->type == VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR && engine &&
+          strcmp(engine, "vkd3d") == 0;
+}
+
+/* Storage of at least `bytes` for contents of `role`. What the structure had
+ * stays until the structure goes, with its place in the directory.
+ */
+static bool
+kk_as_ensure_host_locked(struct kk_device *dev, struct kk_as *as, uint32_t role,
+                         uint64_t bytes)
+{
+   struct kosm_device *bridge = dev->mtl_handle;
+   const struct kosm_rt_caps *rt = kosm_device_rt_caps(bridge);
+
+   bytes = MAX2(bytes, (uint64_t)sizeof(struct kosm_as_header));
+   if (as->host && as->host_bytes >= bytes &&
+       (as->host_role == role || as->host_role == KOSM_AS2_GENERIC)) {
+      as->host_role = role;
+      return true;
+   }
+   if (!as->placed || bytes > rt->max_as_bytes)
+      return false;
+
+   /* Something rebuilt with a little more each time grows in steps. */
+   if (as->host && as->host_role == role)
+      bytes = MIN3(MAX2(bytes, as->host_bytes + as->host_bytes / 2),
+                   MAX2(bytes, as->vk.size), rt->max_as_bytes);
+
+   uint64_t resource = 0, token = 0;
+   uint32_t status = 0;
+   struct kosm_named *host =
+      kosm_create_as2(bridge, role, bytes, &resource, &token, &status);
+   if (!host || !resource || !token) {
+      mtl_release(host);
+      return false;
+   }
+
+   if (as->host) {
+      struct kk_as_outgrown old = {.host = as->host, .resource = as->resource};
+      util_dynarray_append(&as->outgrown, old);
+   }
+   as->host = host;
+   as->resource = resource;
+   as->token = token;
+   as->host_bytes = bytes;
+   as->host_role = role;
+   return !as->sbt_bo || kk_as_sbt_upsert(dev, resource, as->sbt_bo);
+}
+
+/* A place for the compacted size, or 0 when there is none left. A slot is not
+ * used again before its structure goes: an earlier write may still come. */
+static uint64_t
+kk_as_new_size_slot_locked(struct kk_device *dev, struct kk_as *as)
+{
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (!st)
+      return 0;
+
+   as->size_slot = 0;
+   if (!p_atomic_read(&st->sizes_bo)) {
+      struct kk_as_bo_ref *ref =
+         kk_as_bo_ref_new(st, KK_AS_SIZE_SLOTS * sizeof(uint64_t), 8);
+      if (ref && p_atomic_cmpxchg(&st->sizes_bo, NULL, ref) != NULL)
+         mtl_release(ref);
+   }
+
+   uint64_t addr = 0;
+   pthread_mutex_lock(&st->lock);
+   if (!st->finished && st->sizes_bo && st->sizes_bo->bo) {
+      uint32_t slot = UINT32_MAX;
+      if (util_dynarray_num_elements(&st->sizes_free, uint32_t))
+         slot = util_dynarray_pop(&st->sizes_free, uint32_t);
+      else if (st->sizes_used < KK_AS_SIZE_SLOTS)
+         slot = st->sizes_used++;
+      if (slot != UINT32_MAX) {
+         p_atomic_set(&((uint64_t *)st->sizes_bo->bo->cpu)[slot], 0);
+         util_dynarray_append(&as->size_slots, slot);
+         as->size_slot = slot + 1;
+         addr = st->sizes_bo->bo->gpu + slot * sizeof(uint64_t);
+      }
+   }
+   pthread_mutex_unlock(&st->lock);
+   kk_as_dev_state_unref(st);
+   return addr;
+}
+
+/* The compacted size of the present contents if the GPU has written it. */
+static uint64_t
+kk_as_known_compact_size_locked(struct kk_device *dev, const struct kk_as *as)
+{
+   if (!as->size_slot)
+      return 0;
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
+   if (!st)
+      return 0;
+   pthread_mutex_lock(&st->lock);
+   uint64_t size = 0;
+   if (!st->finished && st->sizes_bo && st->sizes_bo->bo)
+      size = p_atomic_read(
+         &((uint64_t *)st->sizes_bo->bo->cpu)[as->size_slot - 1]);
+   pthread_mutex_unlock(&st->lock);
+   kk_as_dev_state_unref(st);
+   return size;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_CreateAccelerationStructureKHR(VkDevice device,
                                   const VkAccelerationStructureCreateInfoKHR *info,
@@ -1489,6 +1653,15 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
    as->vk.size = info->size;
    as->v2 = use_v2;
    as->role = role;
+   util_dynarray_init(&as->outgrown, NULL);
+   util_dynarray_init(&as->size_slots, NULL);
+   as->placed = use_v2 && kk_as_is_placed(dev, info);
+   if (as->placed) {
+      *out = vk_acceleration_structure_to_handle(&as->vk);
+      return VK_SUCCESS;
+   }
+   as->host_bytes = info->size;
+   as->host_role = role;
 
    if (use_v2) {
       uint32_t status = 0;
@@ -1581,6 +1754,21 @@ kk_DestroyAccelerationStructureKHR(VkDevice device,
       mtl_release(as->blas_addrs_bo);
       as->blas_addrs_bo = NULL;
    }
+   util_dynarray_foreach(&as->outgrown, struct kk_as_outgrown, old) {
+      kk_as_sbt_remove(dev, old->resource);
+      mtl_release(old->host);
+   }
+   util_dynarray_fini(&as->outgrown);
+   if (util_dynarray_num_elements(&as->size_slots, uint32_t)) {
+      struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
+      if (st) {
+         pthread_mutex_lock(&st->lock);
+         util_dynarray_append_dynarray(&st->sizes_free, &as->size_slots);
+         pthread_mutex_unlock(&st->lock);
+         kk_as_dev_state_unref(st);
+      }
+   }
+   util_dynarray_fini(&as->size_slots);
    free(as->converted_geoms);
    mtl_release(as->host);
    simple_mtx_destroy(&as->lock);
@@ -1981,7 +2169,7 @@ kk_cmd_build_as_v1(struct kk_cmd_buffer *cmd, uint32_t count,
          cmd, kk_grid_1d(1u), false, header, as->token, as->resource,
          as->vk.size,
          shape == KOSM_AS_INSTANCES ? KOSM_AS2_TOP : KOSM_AS2_BOTTOM,
-         KOSM_AS_HEADER_VERSION);
+         KOSM_AS_HEADER_VERSION, 0ull);
       if (shape == KOSM_AS_INSTANCES) {
          simple_mtx_lock(&as->lock);
          bool sbt_ok = kk_as_ensure_sbt_bo_locked(dev, as, n);
@@ -2114,7 +2302,7 @@ kk_CmdBuildAccelerationStructuresKHR(
          src_role = src->role;
          simple_mtx_unlock(&src->lock);
       }
-      if ((dst_role != KOSM_AS2_GENERIC && dst_role != type) ||
+      if ((!dst->placed && dst_role != KOSM_AS2_GENERIC && dst_role != type) ||
           (update && src_role != KOSM_AS2_GENERIC && src_role != type)) {
          err = VK_ERROR_FEATURE_NOT_PRESENT;
          break;
@@ -2162,8 +2350,12 @@ kk_CmdBuildAccelerationStructuresKHR(
             err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
             break;
          }
+         if (update)
+            as_sz = MAX2(as_sz, src->host_bytes);
          simple_mtx_lock(&dst->lock);
-         bool sbt_ok = kk_as_ensure_sbt_bo_locked(dev, dst, n);
+         bool sbt_ok =
+            (!dst->placed || kk_as_ensure_host_locked(dev, dst, type, as_sz)) &&
+            kk_as_ensure_sbt_bo_locked(dev, dst, n);
          bool addrs_ok =
             sbt_ok && kk_as_ensure_blas_addrs_bo_locked(dev, dst, n);
          if (addrs_ok) {
@@ -2326,12 +2518,12 @@ kk_CmdBuildAccelerationStructuresKHR(
          break;
 
       /* Query exact Metal scratch size (reuse cached update scratch on refits). */
-      uint64_t metal_sc = 0, update_sc = 0;
+      uint64_t metal_sc = 0, update_sc = 0, as_sz = 0;
       if (src_reuse_update) {
          metal_sc = src_update_sc;
          update_sc = src_update_sc;
       } else {
-         uint64_t as_sz = 0, build_sc = 0;
+         uint64_t build_sc = 0;
          uint32_t status = 0;
          if (!kosm_query_as_sizes2(bridge, KOSM_AS2_BOTTOM, build_flags,
                                    geom_count, geom_count ? plan->geoms : NULL,
@@ -2340,6 +2532,17 @@ kk_CmdBuildAccelerationStructuresKHR(
             break;
          }
          metal_sc = update ? update_sc : build_sc;
+      }
+      if (dst->placed) {
+         if (update)
+            as_sz = MAX2(as_sz, src->host_bytes);
+         simple_mtx_lock(&dst->lock);
+         const bool host_ok = kk_as_ensure_host_locked(dev, dst, type, as_sz);
+         simple_mtx_unlock(&dst->lock);
+         if (!host_ok) {
+            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            break;
+         }
       }
 
       plan->metal_scratch_addr = metal_sc ? info->scratchData.deviceAddress : 0;
@@ -2500,8 +2703,8 @@ kk_CmdBuildAccelerationStructuresKHR(
       struct kk_as *dst = plan->dst;
       const uint64_t header_va = vk_acceleration_structure_get_va(&dst->vk);
       libkk_as_write_header(cmd, kk_grid_1d(1u), false, header_va, dst->token,
-                            dst->resource, dst->vk.size, plan->type,
-                            KOSM_AS_HEADER_VERSION);
+                            dst->resource, dst->host_bytes, plan->type,
+                            KOSM_AS_HEADER_VERSION, plan->sbt_gpu);
       if (plan->type == KOSM_AS2_TOP && plan->as_count > 0) {
          libkk_as_instances(cmd, kk_grid_1d(plan->as_count), false,
                             plan->inst_scratch_addr, plan->inst_input_addr,
@@ -2546,6 +2749,7 @@ kk_CmdBuildAccelerationStructuresKHR(
       simple_mtx_lock(&dst->lock);
       dst->built = true;
       dst->role = plan->type;
+      dst->size_slot = 0;
       dst->build_flags = plan->build_flags;
       dst->update_scratch_bytes = plan->update_scratch_bytes;
       if (plan->type == KOSM_AS2_BOTTOM) {
@@ -2618,6 +2822,23 @@ kk_CmdCopyAccelerationStructureKHR(
    kk_as_lock_pair(src, dst);
    const uint32_t role =
       src->role != KOSM_AS2_GENERIC ? src->role : dst->role;
+   if (!src->host) {
+      /* Nothing was ever built there. */
+      kk_as_unlock_pair(src, dst);
+      return;
+   }
+   if (dst->placed) {
+      uint64_t bytes = src->host_bytes;
+      if (pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR) {
+         const uint64_t compact = kk_as_known_compact_size_locked(dev, src);
+         bytes = compact ? MIN2(compact, bytes) : bytes;
+      }
+      if (!kk_as_ensure_host_locked(dev, dst, role, bytes)) {
+         kk_as_unlock_pair(src, dst);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+   }
    struct kk_as_bo_ref *src_sbt = NULL;
    struct kk_as_bo_ref *dst_sbt = NULL;
    uint32_t copy_elems = 0;
@@ -2656,6 +2877,7 @@ kk_CmdCopyAccelerationStructureKHR(
    struct kk_as_bo_ref *drop_addrs = NULL;
    dst->built = src->built;
    dst->role = role;
+   dst->size_slot = 0;
    if (role == KOSM_AS2_BOTTOM) {
       if (dst->sbt_bo) {
          drop_sbt = dst->sbt_bo;
@@ -2692,8 +2914,8 @@ kk_CmdCopyAccelerationStructureKHR(
 
    const uint64_t dst_va = vk_acceleration_structure_get_va(&dst->vk);
    libkk_as_write_header(cmd, kk_grid_1d(1u), false, dst_va, dst->token,
-                         dst->resource, dst->vk.size, role,
-                         KOSM_AS_HEADER_VERSION);
+                         dst->resource, dst->host_bytes, role,
+                         KOSM_AS_HEADER_VERSION, dst_sbt ? dst_sbt->bo->gpu : 0);
 
    enc = cs_get_compute(cmd);
    if (src_sbt && dst_sbt && copy_elems > 0) {
@@ -2808,7 +3030,7 @@ kk_CmdCopyAccelerationStructureToMemoryKHR(
    }
 
    const uint64_t snap_size =
-      MAX2(src->vk.size, (uint64_t)sizeof(struct kosm_as_header));
+      MAX2(src->host_bytes, (uint64_t)sizeof(struct kosm_as_header));
    uint64_t snap_res = 0, snap_tok = 0;
    uint32_t status = 0;
    struct kosm_named *snap_host =
@@ -3060,10 +3282,14 @@ kk_CmdCopyMemoryToAccelerationStructureKHR(
    VkResult err = VK_SUCCESS;
 
    simple_mtx_lock(&dst->lock);
-   if (dst->vk.size < snap->size ||
-       (dst->role != KOSM_AS2_GENERIC && dst->role != snap->role)) {
+   if (dst->placed) {
+      if (!kk_as_ensure_host_locked(dev, dst, snap->role, snap->size))
+         err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   } else if (dst->vk.size < snap->size ||
+              (dst->role != KOSM_AS2_GENERIC && dst->role != snap->role)) {
       err = VK_ERROR_FEATURE_NOT_PRESENT;
-   } else {
+   }
+   if (err == VK_SUCCESS) {
       if (snap->role == KOSM_AS2_TOP) {
          const uint32_t need_sbt =
             MAX2(snap->sbt_copy_elems, MAX2(snap->instance_count, 1u));
@@ -3093,6 +3319,7 @@ kk_CmdCopyMemoryToAccelerationStructureKHR(
       if (err == VK_SUCCESS) {
          dst->built = true;
          dst->role = snap->role;
+         dst->size_slot = 0;
          dst->build_flags = snap->build_flags;
          dst->update_scratch_bytes = snap->update_scratch_bytes;
          dst->geom_count = snap->geom_count;
@@ -3135,8 +3362,8 @@ kk_CmdCopyMemoryToAccelerationStructureKHR(
 
    const uint64_t dst_va = vk_acceleration_structure_get_va(&dst->vk);
    libkk_as_write_header(cmd, kk_grid_1d(1u), false, dst_va, dst->token,
-                         dst->resource, dst->vk.size, snap->role,
-                         KOSM_AS_HEADER_VERSION);
+                         dst->resource, dst->host_bytes, snap->role,
+                         KOSM_AS_HEADER_VERSION, dst_sbt ? dst_sbt->bo->gpu : 0);
 
    if (snap->role == KOSM_AS2_TOP && dst_addrs && snap->instance_count > 0) {
       /* Copy BLAS addresses from serialized header (+56) so host-patched
@@ -3235,7 +3462,16 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
          }
          const uint64_t report_addr =
             reports_base + (uint64_t)(firstQuery + i) * pool->query_stride;
+         /* Never built: the kernel below writes the least size. */
+         if (!as->host)
+            continue;
          kosm_s_write_as_size(enc, as->host, report_addr);
+
+         simple_mtx_lock(&as->lock);
+         const uint64_t slot_addr = kk_as_new_size_slot_locked(dev, as);
+         simple_mtx_unlock(&as->lock);
+         if (slot_addr)
+            kosm_s_write_as_size(enc, as->host, slot_addr);
       }
 
       /* Order S_WRITE_AS_SIZE (AS + BLIT copy) before the finalize dispatch
@@ -3287,7 +3523,7 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
             (as->role == KOSM_AS2_TOP) ? as->sbt_count : 0u;
          simple_mtx_unlock(&as->lock);
          if (queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR)
-            sizes[i] = as->vk.size;
+            sizes[i] = as->host_bytes;
          else if (queryType ==
                   VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)
             sizes[i] = kk_as_serialized_size_for(handles);

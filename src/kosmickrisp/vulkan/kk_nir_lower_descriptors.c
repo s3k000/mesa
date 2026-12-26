@@ -1311,6 +1311,27 @@ load_as_resource_id_from_va(nir_builder *b, nir_def *va)
    return nir_if_phi(b, id, zero);
 }
 
+/* Of a structure known by its address, its resource ID and the address of its
+ * instances' shader binding table offsets, in one vector. */
+static nir_def *
+load_as_id_and_sbt_offsets_from_va(nir_builder *b, nir_def *va)
+{
+   nir_push_if(b, nir_ine_imm(b, va, 0));
+   nir_def *id = nir_load_global(
+      b, 1, 64,
+      nir_iadd_imm(b, va, offsetof(struct kosm_as_header, resource_id)),
+      .align_mul = 8);
+   nir_def *offsets = nir_load_global(
+      b, 1, 64,
+      nir_iadd_imm(b, va, offsetof(struct kosm_as_header, sbt_offsets)),
+      .align_mul = 8);
+   nir_def *both = nir_vec2(b, id, offsets);
+   nir_push_else(b, NULL);
+   nir_def *none = nir_imm_zero(b, 2, 64);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, both, none);
+}
+
 static nir_def *
 resolve_as_src(nir_builder *b, nir_def *def, unsigned depth)
 {
@@ -1355,12 +1376,19 @@ lower_rq_initialize_as(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
    else
       return false;
 
+   /* Resolved before: an ID and a table's address */
    nir_def *as = intrin->src[as_src].ssa;
-   if (classify_as_def(as, 0) == AS_SRC_DESCRIPTOR)
+   if (as->num_components == 2)
+      return false;
+
+   const enum as_src_kind kind = classify_as_def(as, 0);
+   if (kind == AS_SRC_DESCRIPTOR)
       return false;
 
    b->cursor = nir_before_instr(&intrin->instr);
-   nir_def *resolved = resolve_as_src(b, as, 0);
+   nir_def *resolved = as_src == 0 && kind == AS_SRC_ADDRESS
+                          ? load_as_id_and_sbt_offsets_from_va(b, as)
+                          : resolve_as_src(b, as, 0);
    nir_src_rewrite(&intrin->src[as_src], resolved);
    return true;
 }

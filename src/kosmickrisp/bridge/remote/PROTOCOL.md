@@ -415,7 +415,8 @@ Vulkan buffer range:
 | 16 | `size` | `CREATE_AS2`'s |
 | 24 | `type` | `KOSM_AS2_BOTTOM` or `KOSM_AS2_TOP`, as built |
 | 28 | `version` | `KOSM_AS_HEADER_VERSION` (2) |
-| 32 | | 0, to 64 |
+| 32 | `sbt_offsets` | the guest's own: of a top structure, the address of its instances' offsets into the shader binding table, a word each |
+| 40 | | 0, to 64 |
 
 The guest writes it, by a dispatch ahead of each build of and copy into the structure (the buffer may
 be private memory), from the values the helper returned. It is the guest's note to its own

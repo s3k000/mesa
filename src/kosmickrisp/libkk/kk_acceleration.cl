@@ -100,10 +100,11 @@ as_unpack_vertex(global const uchar *p, uint format)
 }
 
 /* Write the 64-byte kosm_as_header at an acceleration structure's device
- * address (token@0, resource_id@8, size@16, type@24, version@28, zero@32..63). */
+ * address (token@0, resource_id@8, size@16, type@24, version@28, the table of
+ * its instances' shader binding table offsets@32, zero@40..63). */
 KERNEL(1)
 libkk_as_write_header(global uint *header, ulong token, ulong resource_id,
-                      ulong size, uint type, uint version)
+                      ulong size, uint type, uint version, ulong sbt_offsets)
 {
    if (cl_global_id.x != 0)
       return;
@@ -115,7 +116,9 @@ libkk_as_write_header(global uint *header, ulong token, ulong resource_id,
    header[5] = (uint)(size >> 32);
    header[6] = type;
    header[7] = version;
-   for (uint i = 8; i < 16; i++)
+   header[8] = (uint)sbt_offsets;
+   header[9] = (uint)(sbt_offsets >> 32);
+   for (uint i = 10; i < 16; i++)
       header[i] = 0u;
 }
 

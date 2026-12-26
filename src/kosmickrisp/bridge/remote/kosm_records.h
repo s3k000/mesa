@@ -990,10 +990,14 @@ struct kosm_as_header {
    struct kosm_u64 resource_id; /* MTLResourceID, for OpConvertUToAccelerationStructureKHR */
    struct kosm_u64 size;      /* CREATE_AS2's */
    uint32_t type, version;    /* KOSM_AS2_BOTTOM or _TOP; KOSM_AS_HEADER_VERSION */
-   uint32_t pad[8];
+   /* The guest's own: of a top structure, its instances' offsets into the
+    * shader binding table, one word each */
+   struct kosm_u64 sbt_offsets;
+   uint32_t pad[6];
 };
 KOSM_RT_LAYOUT(kosm_as_header, 64);
 KOSM_RT_AT(kosm_as_header, resource_id, 8);
 KOSM_RT_AT(kosm_as_header, version, 28);
+KOSM_RT_AT(kosm_as_header, sbt_offsets, 32);
 
 #endif /* KOSM_RECORDS_H */
