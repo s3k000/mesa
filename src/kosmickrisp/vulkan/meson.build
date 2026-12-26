@@ -19,7 +19,7 @@ kk_c_args += ['-DKK_PVG=@0@'.format(kk_air ? 1 : 0)]
 # Windows consumes the Darwin stubs build of libkk.spv, including the AS
 # kernels. Older Linux SPIR-V caches may lack these entry points.
 kk_ray_query = kk_remote and (
-  host_machine.system() == 'windows' or
+  host_machine.system() in ['windows', 'darwin'] or
   (host_machine.system() == 'linux' and not with_kosmickrisp_kept_spirv)
 )
 kk_c_args += ['-DKK_RAY_QUERY=@0@'.format(kk_ray_query ? 1 : 0)]

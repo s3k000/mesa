@@ -49,7 +49,9 @@
 #if KK_PVG && !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/stat.h>
+#if DETECT_OS_LINUX
 #include <sys/sysmacros.h>
+#endif
 #include <unistd.h>
 #include <xf86drm.h>
 #endif

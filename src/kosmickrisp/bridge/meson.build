@@ -58,9 +58,15 @@ elif kk_bridge == 'kosm'
     'remote/kosm_device.c',
     'remote/kosm_pvg_hooks.c',
     'remote/kosm_resource.c',
-    host_machine.system() == 'windows' ? 'remote/kosm_guest_kernel_win.c' : 'remote/kosm_guest_kernel.c',
-    host_machine.system() == 'windows' ? 'remote/kosm_wsi_win.c' : 'remote/kosm_wsi.c',
   )
+  if host_machine.system() == 'windows'
+    mtl_bridge_files += files('remote/kosm_guest_kernel_win.c', 'remote/kosm_wsi_win.c')
+  elif host_machine.system() == 'darwin'
+    # tests only: both halves in one process
+    mtl_bridge_files += files('remote/host/tests/kosm_in_process.c')
+  else
+    mtl_bridge_files += files('remote/kosm_guest_kernel.c', 'remote/kosm_wsi.c')
+  endif
 else
   mtl_bridge_files += files(
     'stubs/mtl_argument_table.c',

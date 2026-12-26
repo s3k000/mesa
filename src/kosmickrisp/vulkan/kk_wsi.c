@@ -14,7 +14,7 @@
 #include "kk_image.h"
 #include "kk_instance.h"
 #include "wsi_common.h"
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
 #include "wsi_common_drm.h"
 #endif
 
@@ -159,7 +159,7 @@ kk_wsi_format_properties(VkPhysicalDevice physicalDevice, VkFormat format,
 }
 #endif
 
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
 /* Whether a DRM file of the window system's is the device the bridge draws
  * through. The common code's own answer compares the file's PCI address with
  * VK_EXT_pci_bus_info's, which this driver has not, so with zeros, and X11's
@@ -419,14 +419,14 @@ kk_init_wsi(struct kk_physical_device *pdev)
    kk_wsi_format_properties_next = wsi->GetPhysicalDeviceFormatProperties;
    wsi->GetPhysicalDeviceFormatProperties = kk_wsi_format_properties;
    wsi->force_bgra8_unorm_first = true;
-#ifndef _WIN32
+#if !defined(_WIN32) && !DETECT_OS_APPLE
    /* Swapchain images of the LINEAR modifier, which are surfaces, and which
     * a compositor takes in as LINEAR; with no modifier they went out as
     * DRM_FORMAT_MOD_INVALID, which Zink in weston takes in as linear tiling,
     * which there is none of. */
    wsi->supports_modifiers = true;
    wsi->can_present_on_device = kk_wsi_can_present_on_device;
-#else
+#elif defined(_WIN32)
    wsi->win32.get_d3d11_device = kk_wsi_get_d3d11_device;
    wsi->win32.create_d3d11_swapchain_tokens =
       kk_wsi_create_d3d11_swapchain_tokens;

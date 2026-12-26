@@ -1022,7 +1022,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       image->vk.usage == (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
    /* An image of the LINEAR modifier, or one that goes out as a dma-buf,
     * has a surface as its memory when it has a surface's form. */
    bool surface_form = kk_is_surface_form(
