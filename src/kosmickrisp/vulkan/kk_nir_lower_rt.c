@@ -1445,6 +1445,19 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
    nir_store_var(b, v->ahit_terminate, nir_imm_false(b), 0x1);
    nir_store_var(b, v->isec_terminated, nir_imm_false(b), 0x1);
 
+   /* The last hit on an edge that an any-hit shader ignored: its distance, its
+    * place in the hit table plus one, or 0, and the side of its triangle. */
+   nir_variable *ignored_t = NULL, *ignored_sbt = NULL, *ignored_front = NULL;
+   if (ctx->uses_anyhit) {
+      ignored_t = nir_local_variable_create(impl, glsl_float_type(), "rt.ign_t");
+      ignored_sbt = nir_local_variable_create(impl, glsl_uint_type(), "rt.ign_sbt");
+      ignored_front =
+         nir_local_variable_create(impl, glsl_bool_type(), "rt.ign_front");
+      nir_store_var(b, ignored_t, nir_imm_float(b, 0.0f), 0x1);
+      nir_store_var(b, ignored_sbt, nir_imm_int(b, 0), 0x1);
+      nir_store_var(b, ignored_front, nir_imm_false(b), 0x1);
+   }
+
    nir_def *as_handle = nir_load_var(b, v->accel_struct);
    nir_push_if(b, nir_ine_imm(b, as_handle, 0));
    {
@@ -1512,9 +1525,9 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                    * hit SBT record and facing on a shared edge was already
                    * committed at comm_t >= cand_t within 4 ULPs, skip
                    * re-invoking AnyHit on the edge duplicate. Interior hits,
-                   * different hit groups/facing, ignoreIntersectionEXT
-                   * (comm_type == 0), opaque triangles, and AABBs are
-                   * unaffected. */
+                   * different hit groups/facing, opaque triangles, and AABBs
+                   * are unaffected. The same goes for a neighbour of a hit
+                   * the AnyHit shader has just ignored on such an edge. */
                   nir_def *cur_comm_type = nir_rq_load(
                      b, 1, 32, &rq_c->def, .committed = true,
                      .ray_query_value = nir_ray_query_value_intersection_type);
@@ -1571,6 +1584,17 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                   nir_pop_if(b, NULL);
                   nir_def *skip_edge_dup = nir_if_phi(b, dup_hit, no_dup);
 
+                  nir_def *ignored_ulps = nir_iabs(
+                     b, nir_isub(b, nir_load_var(b, ignored_t), cand_t));
+                  nir_def *ignored_dup = nir_iand(
+                     b,
+                     nir_iand(b, cand_on_edge,
+                              nir_ieq(b, nir_load_var(b, ignored_sbt),
+                                      nir_iadd_imm(b, sbt_idx, 1))),
+                     nir_iand(b, nir_ule_imm(b, ignored_ulps, 4u),
+                              nir_ieq(b, nir_load_var(b, ignored_front), front)));
+                  skip_edge_dup = nir_ior(b, skip_edge_dup, ignored_dup);
+
                   nir_push_if(b, nir_inot(b, skip_edge_dup));
                   {
                      store_stack(b, v, bary,
@@ -1606,6 +1630,15 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                         nir_rq_confirm_intersection(b, &rq_c->def);
                         nir_push_if(b, nir_load_var(b, v->ahit_terminate));
                         nir_rq_terminate(b, &rq_c->def);
+                        nir_pop_if(b, NULL);
+                     }
+                     nir_push_else(b, NULL);
+                     {
+                        nir_push_if(b, cand_on_edge);
+                        nir_store_var(b, ignored_t, cand_t, 0x1);
+                        nir_store_var(b, ignored_sbt,
+                                      nir_iadd_imm(b, sbt_idx, 1), 0x1);
+                        nir_store_var(b, ignored_front, front, 0x1);
                         nir_pop_if(b, NULL);
                      }
                      nir_pop_if(b, NULL);
