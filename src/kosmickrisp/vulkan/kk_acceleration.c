@@ -171,6 +171,7 @@ struct kk_as_dev_state {
    uint32_t sizes_used;
 
    struct rb_tree inputs; /* struct kk_buffer.as_input, under lock */
+   uint64_t max_input_bytes; /* of all there ever were */
    struct util_dynarray sizes_free; /* uint32_t */
 };
 
@@ -1498,14 +1499,16 @@ kk_is_vkd3d(const struct kk_device *dev)
    return engine && strcmp(engine, "vkd3d") == 0;
 }
 
+/* rb_tree puts what compares as less after the node: turned round, so that the
+ * tree is in the order of the addresses. */
 static int
 cmp_input_address(const struct rb_node *node, const void *key)
 {
    const struct kk_buffer *buffer =
       rb_node_data(struct kk_buffer, node, as_input);
    const uint64_t address = *(const uint64_t *)key;
-   return buffer->vk.device_address < address   ? -1
-          : buffer->vk.device_address > address ? 1
+   return buffer->vk.device_address < address   ? 1
+          : buffer->vk.device_address > address ? -1
                                                 : 0;
 }
 
@@ -1530,6 +1533,7 @@ kk_as_note_input(struct kk_device *dev, struct kk_buffer *buffer)
       return;
    pthread_mutex_lock(&st->lock);
    rb_tree_insert(&st->inputs, &buffer->as_input, cmp_input);
+   st->max_input_bytes = MAX2(st->max_input_bytes, buffer->vk.size);
    buffer->is_as_input = true;
    pthread_mutex_unlock(&st->lock);
    kk_as_dev_state_unref(st);
@@ -1553,7 +1557,8 @@ kk_as_forget_input(struct kk_device *dev, struct kk_buffer *buffer)
 /* Many programs give maxVertex as the number of their vertices, which is one
  * more than the last one's index. Other drivers never look past the indices,
  * the helper refuses a range that leaves the buffer and gives up the context.
- * So take that one vertex off where it is not there.
+ * So take that one vertex off where no buffer has it. Buffers may overlap: one
+ * that has it all settles the matter whatever else ends inside the range.
  */
 static uint64_t
 kk_as_trim_vertices(struct kk_device *dev, uint64_t address, uint64_t bytes,
@@ -1565,22 +1570,34 @@ kk_as_trim_vertices(struct kk_device *dev, uint64_t address, uint64_t bytes,
    if (!st)
       return bytes;
 
+   bool all = false, all_but_one = false;
    pthread_mutex_lock(&st->lock);
-   struct rb_node *node =
-      rb_tree_search_sloppy(&st->inputs, &address, cmp_input_address);
-   if (node && cmp_input_address(node, &address) > 0)
-      node = rb_node_prev(node);
-   if (node) {
+   /* The last buffer that starts at or before the address, then down to where
+    * even the largest would end before it. */
+   struct rb_node *node = NULL;
+   for (struct rb_node *x = st->inputs.root; x;) {
+      if (cmp_input_address(x, &address) >= 0) {
+         node = x;
+         x = x->right;
+      } else {
+         x = x->left;
+      }
+   }
+   for (; node && !all; node = rb_node_prev(node)) {
       const struct kk_buffer *buffer =
          rb_node_data(struct kk_buffer, node, as_input);
-      const uint64_t end = buffer->vk.device_address + buffer->vk.size;
-      if (address < end && address + bytes > end &&
-          address + bytes - stride <= end)
-         bytes -= stride;
+      const uint64_t skipped = address - buffer->vk.device_address;
+      if (skipped >= st->max_input_bytes)
+         break;
+      if (skipped >= buffer->vk.size)
+         continue;
+      const uint64_t left = buffer->vk.size - skipped;
+      all = left >= bytes;
+      all_but_one |= left >= bytes - stride;
    }
    pthread_mutex_unlock(&st->lock);
    kk_as_dev_state_unref(st);
-   return bytes;
+   return !all && all_but_one ? bytes - stride : bytes;
 }
 
 /* D3D12 names an acceleration structure by its address alone. vkd3d-proton
