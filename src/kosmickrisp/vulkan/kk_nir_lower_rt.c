@@ -1638,6 +1638,79 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
    return fn;
 }
 
+/* The order in which a launch's invocations are handed out. The 32 threads of
+ * a SIMD group get a tile of 8x4 neighbours, whose rays go much the same way,
+ * or 32 in a row when the launch is less than four high. Slots of a tile that
+ * lie outside of the launch run nothing.
+ */
+struct launch_grid {
+   nir_def *size;
+   nir_def *tile_w_log2, *tile_h_log2;
+   nir_def *tiles_x, *tiles_per_layer;
+   nir_def *slots;
+};
+
+#define KK_RT_TILE_LOG2 5
+
+static struct launch_grid
+build_launch_grid(nir_builder *b, nir_def *size)
+{
+   struct launch_grid g = {.size = size};
+   nir_def *w = nir_channel(b, size, 0);
+   nir_def *h = nir_channel(b, size, 1);
+   nir_def *d = nir_channel(b, size, 2);
+
+   nir_def *flat = nir_ult_imm(b, h, 4);
+   g.tile_w_log2 = nir_bcsel(b, flat, nir_imm_int(b, 5), nir_imm_int(b, 3));
+   g.tile_h_log2 = nir_isub_imm(b, KK_RT_TILE_LOG2, g.tile_w_log2);
+
+   /* A launch has at most 2^30 invocations (maxRayDispatchInvocationCount), so
+    * each of the products below fits with the up to 31 more a tile adds. What
+    * asks for more than that is cut off here instead of running for ever. */
+   nir_def *one = nir_imm_int(b, 1);
+   g.tiles_x = nir_ushr(
+      b, nir_iadd(b, w, nir_iadd_imm(b, nir_ishl(b, one, g.tile_w_log2), -1)),
+      g.tile_w_log2);
+   nir_def *tiles_y = nir_ushr(
+      b, nir_iadd(b, h, nir_iadd_imm(b, nir_ishl(b, one, g.tile_h_log2), -1)),
+      g.tile_h_log2);
+   nir_def *layer64 =
+      nir_imul(b, nir_u2u64(b, g.tiles_x), nir_u2u64(b, tiles_y));
+   nir_def *most = nir_imm_int64(b, 1ull << (31 - KK_RT_TILE_LOG2));
+   layer64 = nir_umin(b, layer64, most);
+   nir_def *tiles64 = nir_umin(b, nir_imul(b, layer64, nir_u2u64(b, d)), most);
+   g.tiles_per_layer = nir_umax(b, nir_u2u32(b, layer64), one);
+   g.tiles_x = nir_umax(b, g.tiles_x, one);
+   g.slots = nir_ishl_imm(b, nir_u2u32(b, tiles64), KK_RT_TILE_LOG2);
+   return g;
+}
+
+static nir_def *
+launch_grid_id(nir_builder *b, const struct launch_grid *g, nir_def *slot)
+{
+   nir_def *tile = nir_ushr_imm(b, slot, KK_RT_TILE_LOG2);
+   nir_def *lane = nir_iand_imm(b, slot, (1u << KK_RT_TILE_LOG2) - 1u);
+
+   nir_def *z = nir_udiv(b, tile, g->tiles_per_layer);
+   nir_def *in_layer = nir_isub(b, tile, nir_imul(b, z, g->tiles_per_layer));
+   nir_def *tile_y = nir_udiv(b, in_layer, g->tiles_x);
+   nir_def *tile_x = nir_isub(b, in_layer, nir_imul(b, tile_y, g->tiles_x));
+
+   nir_def *lane_y = nir_ushr(b, lane, g->tile_w_log2);
+   nir_def *lane_x = nir_isub(b, lane, nir_ishl(b, lane_y, g->tile_w_log2));
+   return nir_vec3(b,
+                   nir_iadd(b, nir_ishl(b, tile_x, g->tile_w_log2), lane_x),
+                   nir_iadd(b, nir_ishl(b, tile_y, g->tile_h_log2), lane_y), z);
+}
+
+static nir_def *
+launch_grid_holds(nir_builder *b, const struct launch_grid *g, nir_def *id)
+{
+   return nir_iand(
+      b, nir_ult(b, nir_channel(b, id, 0), nir_channel(b, g->size, 0)),
+      nir_ult(b, nir_channel(b, id, 1), nir_channel(b, g->size, 1)));
+}
+
 static uint32_t
 measure_max_call_stack(nir_shader *nir)
 {
@@ -2132,17 +2205,12 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       nir_def *dims = nir_if_phi(&ub, dims_ind, dims_inline);
       nir_store_var(&ub, v->launch_size, dims, 0x7);
 
-      nir_def *w64 = nir_u2u64(&ub, nir_channel(&ub, dims, 0));
-      nir_def *h64 = nir_u2u64(&ub, nir_channel(&ub, dims, 1));
-      nir_def *d64 = nir_u2u64(&ub, nir_channel(&ub, dims, 2));
-      nir_def *wh64 = nir_imul(&ub, w64, h64);
-      nir_def *total64 = nir_imul(&ub, wh64, d64);
+      const struct launch_grid grid = build_launch_grid(&ub, dims);
 
       nir_def *num_wg_x = nir_channel(&ub, nir_load_num_workgroups(&ub), 0);
       nir_def *active_workers =
          nir_umin(&ub, nir_imul_imm(&ub, num_wg_x, KK_RT_LOCAL_SIZE), max_workers);
-      nir_def *stride64 =
-         nir_u2u64(&ub, nir_umax(&ub, active_workers, nir_imm_int(&ub, 1)));
+      nir_def *stride = nir_umax(&ub, active_workers, nir_imm_int(&ub, 1));
 
       struct sbt_lookup_result rg_sbt = emit_sbt_lookup(
          &ub, offsetof(struct kk_rt_dispatch_params, raygen), NULL, false);
@@ -2155,19 +2223,17 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       nir_push_if(&ub, can_run);
       {
          nir_variable *flat_var =
-            nir_local_variable_create(ub.impl, glsl_uint64_t_type(), "rt.flat");
-         nir_store_var(&ub, flat_var, nir_u2u64(&ub, worker_id), 0x1);
+            nir_local_variable_create(ub.impl, glsl_uint_type(), "rt.flat");
+         nir_store_var(&ub, flat_var, worker_id, 0x1);
 
          nir_loop *grid_loop = nir_push_loop(&ub);
          {
             nir_def *flat = nir_load_var(&ub, flat_var);
-            nir_break_if(&ub, nir_uge(&ub, flat, total64));
+            nir_break_if(&ub, nir_uge(&ub, flat, grid.slots));
 
-            nir_def *z = nir_u2u32(&ub, nir_udiv(&ub, flat, wh64));
-            nir_def *rem = nir_umod(&ub, flat, wh64);
-            nir_def *y = nir_u2u32(&ub, nir_udiv(&ub, rem, w64));
-            nir_def *x = nir_u2u32(&ub, nir_umod(&ub, rem, w64));
-            nir_store_var(&ub, v->launch_id, nir_vec3(&ub, x, y, z), 0x7);
+            nir_def *launch_id = launch_grid_id(&ub, &grid, flat);
+            nir_store_var(&ub, v->launch_id, launch_id, 0x7);
+            nir_push_if(&ub, launch_grid_holds(&ub, &grid, launch_id));
 
             /* Initialize RayGen root frame at stack_ptr = KK_RT_WORKER_HEADER_SIZE
              * and clear per-iteration state so no dispatch_loop PHI starts undef. */
@@ -2234,8 +2300,9 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                emit_switch_dispatch(&ub, sid, &ctx.main_cases, true, v);
             }
             nir_pop_loop(&ub, dispatch_loop);
+            nir_pop_if(&ub, NULL);
 
-            nir_store_var(&ub, flat_var, nir_iadd(&ub, flat, stride64), 0x1);
+            nir_store_var(&ub, flat_var, nir_iadd(&ub, flat, stride), 0x1);
          }
          nir_pop_loop(&ub, grid_loop);
       }
