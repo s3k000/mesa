@@ -132,7 +132,13 @@ struct wsi_win32_swapchain {
       uint32_t image_index;
       uint32_t rect_count;
       RECT *rects;
+      uint64_t present_id;
    } present_queue[8];
+   /* The last present DXGI has taken, for VK_KHR_present_wait(2) */
+   mtx_t                      present_id_mutex;
+   struct u_cnd_monotonic     present_id_cond;
+   uint64_t                   present_id;
+   VkResult                   present_id_error;
    VkResult                   present_status;
    struct wsi_win32_image     images[0];
 };
@@ -765,11 +771,61 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
 
    wsi_swapchain_finish(&chain->base);
 
+   u_cnd_monotonic_destroy(&chain->present_id_cond);
+   mtx_destroy(&chain->present_id_mutex);
    u_cnd_monotonic_destroy(&chain->acquire_cond);
    mtx_destroy(&chain->acquire_mutex);
 
    vk_free(allocator, chain);
    return VK_SUCCESS;
+}
+
+/* Every present up to present_id has been handed to DXGI, or, with an error,
+ * none will be any more. The picture may still be up to DXGI's frame latency
+ * away from the screen.
+ */
+static void
+wsi_win32_signal_present_id(struct wsi_win32_swapchain *chain,
+                            uint64_t present_id, VkResult result)
+{
+   if (!present_id && result == VK_SUCCESS)
+      return;
+
+   mtx_lock(&chain->present_id_mutex);
+   if (result != VK_SUCCESS) {
+      chain->present_id = UINT64_MAX;
+      chain->present_id_error = result;
+   } else if (present_id > chain->present_id) {
+      chain->present_id = present_id;
+   }
+   u_cnd_monotonic_broadcast(&chain->present_id_cond);
+   mtx_unlock(&chain->present_id_mutex);
+}
+
+static VkResult
+wsi_win32_wait_for_present(struct wsi_swapchain *drv_chain, uint64_t present_id,
+                           uint64_t timeout)
+{
+   struct wsi_win32_swapchain *chain =
+      (struct wsi_win32_swapchain *)drv_chain;
+   struct timespec abs_timespec;
+   timespec_from_nsec(&abs_timespec, os_time_get_absolute_timeout(timeout));
+
+   VkResult result = VK_SUCCESS;
+   mtx_lock(&chain->present_id_mutex);
+   while (chain->present_id < present_id) {
+      int ret = u_cnd_monotonic_timedwait(&chain->present_id_cond,
+                                          &chain->present_id_mutex,
+                                          &abs_timespec);
+      if (ret == thrd_success)
+         continue;
+      result = ret == thrd_timedout ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+      break;
+   }
+   if (result == VK_SUCCESS)
+      result = chain->present_id_error;
+   mtx_unlock(&chain->present_id_mutex);
+   return result;
 }
 
 /* The DXGI path's waits, timed when the driver asks (wsi->win32.wait_end). */
@@ -1054,6 +1110,8 @@ wsi_win32_present_thread(void *arg)
       uint32_t image_idx = chain->present_queue[chain->present_head].image_index;
       uint32_t rect_count = chain->present_queue[chain->present_head].rect_count;
       RECT *rects = chain->present_queue[chain->present_head].rects;
+      uint64_t present_id =
+         chain->present_queue[chain->present_head].present_id;
       chain->present_head =
          (chain->present_head + 1) % ARRAY_SIZE(chain->present_queue);
       chain->present_count--;
@@ -1063,6 +1121,7 @@ wsi_win32_present_thread(void *arg)
       VkResult res = wsi_win32_dxgi_present_one(chain, &chain->images[image_idx],
                                                 image_idx, rect_count, rects);
       free(rects);
+      wsi_win32_signal_present_id(chain, present_id, res);
       if (res != VK_SUCCESS) {
          mtx_lock(&chain->present_mutex);
          if (chain->present_status == VK_SUCCESS)
@@ -1076,6 +1135,7 @@ wsi_win32_present_thread(void *arg)
 static VkResult
 wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
                              struct wsi_win32_image *image,
+                             uint64_t present_id,
                              const VkPresentRegionKHR *damage)
 {
    uint32_t image_idx =
@@ -1117,6 +1177,7 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
          chain->present_queue[chain->present_tail].image_index = image_idx;
          chain->present_queue[chain->present_tail].rect_count = rect_count;
          chain->present_queue[chain->present_tail].rects = rects;
+         chain->present_queue[chain->present_tail].present_id = present_id;
          chain->present_tail =
             (chain->present_tail + 1) % ARRAY_SIZE(chain->present_queue);
          chain->present_count++;
@@ -1143,6 +1204,7 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       image->state = WSI_IMAGE_QUEUED;
    VkResult res =
       wsi_win32_dxgi_present_one(chain, image, image_idx, rect_count, rects);
+   wsi_win32_signal_present_id(chain, present_id, res);
    if (res != VK_SUCCESS)
       return res;
 
@@ -1164,7 +1226,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    assert(image->state == WSI_IMAGE_DRAWING);
 
    if (chain->dxgi)
-      return wsi_win32_queue_present_dxgi(chain, image, damage);
+      return wsi_win32_queue_present_dxgi(chain, image, present_id, damage);
 
    char *ptr = (char *)image->base.cpu_map;
    char *dptr = (char *)image->sw.ppvBits;
@@ -1187,6 +1249,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
       chain->status = VK_ERROR_MEMORY_MAP_FAILED;
 
    wsi_win32_set_image_idle(chain, image);
+   wsi_win32_signal_present_id(chain, present_id, chain->status);
 
    return chain->status;
 }
@@ -1336,8 +1399,25 @@ wsi_win32_surface_create_swapchain(
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
+   ret = mtx_init(&chain->present_id_mutex, mtx_plain);
+   if (ret != thrd_success) {
+      mtx_destroy(&chain->acquire_mutex);
+      vk_free(allocator, chain);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   ret = u_cnd_monotonic_init(&chain->present_id_cond);
+   if (ret != thrd_success) {
+      mtx_destroy(&chain->present_id_mutex);
+      mtx_destroy(&chain->acquire_mutex);
+      vk_free(allocator, chain);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
    ret = u_cnd_monotonic_init(&chain->acquire_cond);
    if (ret != thrd_success) {
+      u_cnd_monotonic_destroy(&chain->present_id_cond);
+      mtx_destroy(&chain->present_id_mutex);
       mtx_destroy(&chain->acquire_mutex);
       vk_free(allocator, chain);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1363,6 +1443,8 @@ wsi_win32_surface_create_swapchain(
                                         create_info, image_params,
                                         allocator);
    if (result != VK_SUCCESS) {
+      u_cnd_monotonic_destroy(&chain->present_id_cond);
+      mtx_destroy(&chain->present_id_mutex);
       u_cnd_monotonic_destroy(&chain->acquire_cond);
       mtx_destroy(&chain->acquire_mutex);
       vk_free(allocator, chain);
@@ -1374,6 +1456,8 @@ wsi_win32_surface_create_swapchain(
    chain->base.acquire_next_image = wsi_win32_acquire_next_image;
    chain->base.release_images = wsi_win32_release_images;
    chain->base.queue_present = wsi_win32_queue_present;
+   chain->base.wait_for_present = wsi_win32_wait_for_present;
+   chain->base.wait_for_present2 = wsi_win32_wait_for_present;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
    chain->extent = create_info->imageExtent;
 
