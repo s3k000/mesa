@@ -20,20 +20,44 @@ flush_f32(nir_builder *b, nir_def *x)
    return nir_bcsel(b, denorm_or_zero, nir_iand_imm(b, x, 0x80000000), x);
 }
 
-/* Whether the operation only moves or picks its values, or changes their
- * sign: these keep a denormal in either mode. */
+/* Whether the operation only moves or picks its values: Vulkan has these keep
+ * a denormal in either mode. */
 static bool
 moves_bits(nir_op op)
 {
-   switch (op) {
-   case nir_op_mov:
-   case nir_op_fneg:
-   case nir_op_fabs:
-   case nir_op_bcsel:
-      return true;
-   default:
-      return nir_op_is_vec_or_mov(op);
+   return op == nir_op_mov || op == nir_op_bcsel || nir_op_is_vec_or_mov(op);
+}
+
+/* Vulkan names OpFNegate and FAbs among those that flush */
+static bool
+changes_sign(nir_op op)
+{
+   return op == nir_op_fneg || op == nir_op_fabs;
+}
+
+static bool
+takes_float(const nir_alu_instr *alu, unsigned src)
+{
+   return nir_alu_type_get_base_type(nir_op_infos[alu->op].input_types[src]) ==
+          nir_type_float;
+}
+
+/* Whether all that reads the value flushes it anyway, as arithmetic does with
+ * a sign that belongs to its operand. */
+static bool
+only_feeds_arithmetic(nir_def *def)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use) ||
+          nir_src_use_instr(use)->type != nir_instr_type_alu)
+         return false;
+
+      const nir_alu_instr *user = nir_instr_as_alu(nir_src_use_instr(use));
+      const unsigned src = container_of(use, nir_alu_src, src) - user->src;
+      if (moves_bits(user->op) || !takes_float(user, src))
+         return false;
    }
+   return true;
 }
 
 static bool
@@ -43,13 +67,16 @@ lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       return false;
 
    const nir_op_info *info = &nir_op_infos[alu->op];
+   const bool sign_only = changes_sign(alu->op);
    bool progress = false;
 
+   if (sign_only && only_feeds_arithmetic(&alu->def))
+      return false;
+
    b->cursor = nir_before_instr(&alu->instr);
-   for (unsigned i = 0; i < info->num_inputs; i++) {
+   for (unsigned i = 0; !sign_only && i < info->num_inputs; i++) {
       nir_def *src = alu->src[i].src.ssa;
-      if (nir_alu_type_get_base_type(info->input_types[i]) != nir_type_float ||
-          src->bit_size != 32)
+      if (!takes_float(alu, i) || src->bit_size != 32)
          continue;
       nir_src_rewrite(&alu->src[i].src, flush_f32(b, src));
       progress = true;
