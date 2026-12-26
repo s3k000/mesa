@@ -409,6 +409,11 @@ kh_range_unref(void *range)
 static void as2_free(struct kh_obj *o);
 static void as2_destroy(struct kh_ctx *c, struct kh_obj *o);
 static void as2_grave_release(struct kh_ctx *c, struct kh_as2_grave *g, bool closing);
+static void tiles_free(struct kh_obj *o);
+static uint32_t tiled_texture_check(struct kh_ctx *c, const struct kosm_create_texture *t);
+static uint32_t tiled_texture_new(struct kh_ctx *c, const struct kosm_create_texture *t, struct kh_obj *o);
+static uint32_t create_tile_heap(struct kh_ctx *c, const struct kosm_create_heap *r);
+static uint32_t create_tiled_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b);
 static void as2_taken_end(struct kh_ctx *c);
 static void as2_ctx_end(struct kh_ctx *c);
 static uint32_t as2_query(struct kh_ctx *c, const struct kosm_query_as_sizes2 *r, uint32_t arg);
@@ -446,7 +451,7 @@ kh_obj_release(struct kh_obj *o)
    if (o->as_bytes) /* ring thread or closer; other kinds may end elsewhere */
       o->ctx->as_bytes -= o->as_bytes;
    if (o->sparse_heap_refs && --o->sparse_heap_refs)
-      return;
+      return; /* a sparse buffer, or a tile of a tiled resource, still has it */
    if (o->kind == KH_BUFFER && o->gpu && o->ctx)
       buf_range_remove(o->ctx, o);
    if (o->listener_ctx)
@@ -459,6 +464,8 @@ kh_obj_release(struct kh_obj *o)
    }
    if (o->mtl)
       mtl_release(o->mtl);
+   if (o->tiles)
+      tiles_free(o);
    if (o->sparse_heap) {
       free(o->sparse_pages);
       kh_obj_release(o->sparse_heap);
@@ -627,6 +634,8 @@ kh_reap_budget(struct kh_ctx *c, uint32_t max_graves, uint32_t max_regions)
       ready = g->next;
       release_as_children(g->as_children);
       as2_grave_release(c, g->as2, false);
+      if (g->obj_refs > 1)
+         g->obj->sparse_heap_refs -= g->obj_refs - 1;
       kh_obj_release(g->obj);
       if (g->region)
          kh_region_release(c, g->region);
@@ -981,12 +990,10 @@ kh_why(struct kh_ctx *c, const char *fmt, ...)
       }                                                                      \
    } while (0)
 
+/* Metal's rules for a texture of these fields, whatever its memory. */
 static uint32_t
-create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
+texture_shape_check(struct kh_ctx *c, const struct kosm_create_texture *t)
 {
-   struct kosm_host *h = c->host;
-   CHECK(t->id >= c->values_count, KOSM_ERR_ID);
-   CHECK(t->pad, KOSM_ERR_OP);
    const struct kh_format *f = kh_format(t->pixel_format);
    const uint32_t md = max_dim(c);
    /* a texel buffer view: kk_buffer_view.c makes it linear over
@@ -1014,10 +1021,11 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
    CHECK(t->levels == 0 || t->levels > 16, KOSM_ERR_RANGE);
    if (!samples_offered(c, t->samples)) {
       kh_why(c, "samples %u not in the caps' sample counts 0x%x", t->samples,
-             h->dp->caps.sample_counts);
+             c->host->dp->caps.sample_counts);
       return KOSM_ERR_RANGE;
    }
-   CHECK(t->flags & ~(KOSM_TEXTURE_LINEAR | KOSM_TEXTURE_OPTIMIZED | KOSM_TEXTURE_HEAP), KOSM_ERR_RANGE);
+   CHECK(t->flags & ~(KOSM_TEXTURE_LINEAR | KOSM_TEXTURE_OPTIMIZED | KOSM_TEXTURE_HEAP |
+                      KOSM_TEXTURE_TILED), KOSM_ERR_RANGE);
    CHECK((t->flags & KOSM_TEXTURE_LINEAR) && (t->flags & KOSM_TEXTURE_HEAP), KOSM_ERR_RANGE);
    CHECK(t->usage & ~0x37u, KOSM_ERR_RANGE);
    CHECK((t->usage & KH_USAGE_ATOMIC) && !atomic_format(t->pixel_format),
@@ -1070,9 +1078,25 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          return KOSM_ERR_RANGE;
       }
    }
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
+{
+   struct kosm_host *h = c->host;
+   CHECK(t->id >= c->values_count, KOSM_ERR_ID);
+   CHECK(t->pad, KOSM_ERR_OP);
+   uint32_t err = texture_shape_check(c, t);
+   if (!err && (t->flags & KOSM_TEXTURE_TILED))
+      err = tiled_texture_check(c, t);
+   if (err)
+      return err;
+   const struct kh_format *f = kh_format(t->pixel_format);
+   const bool tb = t->type == MTL_TEXTURE_TYPE_TEXTURE_BUFFER;
 
    struct kh_obj *o;
-   uint32_t err = new_obj(c, t->id, KH_TEXTURE, &o);
+   err = new_obj(c, t->id, KH_TEXTURE, &o);
    if (err)
       return err;
    o->width = t->width;
@@ -1121,6 +1145,12 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       o->resident = 1;
       mtl_residency_set_add_allocation(c->residency, o->mtl);
       c->residency_dirty = true;
+   } else if (t->flags & KOSM_TEXTURE_TILED) {
+      err = tiled_texture_new(c, t, o);
+      if (err) {
+         kh_obj_release(o);
+         return err;
+      }
    } else if (t->flags & KOSM_TEXTURE_HEAP) {
       if (t->linear_stride) {
          kh_why(c, "heap texture with linear_stride");
@@ -2215,8 +2245,10 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
 {
    const bool sparse = hp->kind == KOSM_HEAP_SPARSE_BACKING;
    if ((sparse && !(c->host->dp->caps.features & KOSM_FEATURE_SPARSE_BUFFER_BIND)) ||
-       arg || hp->kind > KOSM_HEAP_SPARSE_BACKING || hp->pad[0] || hp->pad[1])
+       arg || hp->kind > KOSM_HEAP_TILES || hp->pad[0] || hp->pad[1])
       return KOSM_ERR_OP;
+   if (hp->kind == KOSM_HEAP_TILES)
+      return create_tile_heap(c, hp);
    uint64_t size = kosm_u64_get(hp->size);
    if (hp->kind == KOSM_HEAP_RANGE) {
       if (size == 0 || size > c->host->dp->caps.max_buffer_length ||
@@ -2303,6 +2335,8 @@ create_as(struct kh_ctx *c, const struct kosm_create_as_storage *r)
 static uint32_t
 create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg)
 {
+   if (arg == KOSM_BUFFER_TILED)
+      return create_tiled_buffer(c, b);
    const bool sparse = arg == KOSM_BUFFER_SPARSE;
    if (arg && (!sparse || !(c->host->dp->caps.features &
                            KOSM_FEATURE_SPARSE_BUFFER_BIND)))
@@ -2318,13 +2352,13 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    bool over_range = false;
    if (sparse) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp || !hp->sparse_heap_refs)
+      if (!hp || !hp->sparse_heap_refs || hp->tile_heap)
          return KOSM_ERR_ID;
       if (offset || b->options != 0x20 || size % KOSM_SPARSE_PAGE)
          return KOSM_ERR_RANGE;
    } else if (b->heap_id) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp || hp->sparse_heap_refs)
+      if (!hp || (hp->sparse_heap_refs && !hp->tile_heap))
          return KOSM_ERR_ID;
       over_range = !hp->mtl;
       if (offset > hp->size || size > hp->size - offset)
@@ -2339,6 +2373,12 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    if (err)
       return err;
    if (sparse) {
+      void *own[2];
+      if (!c->tiles_ready && kh_x_tiles_own(c->host->device, own)) {
+         mtl_residency_set_add_allocation(c->residency, own[0]);
+         mtl_residency_set_add_allocation(c->residency, own[1]);
+         c->tiles_ready = true;
+      }
       o->sparse_pages = calloc(size / KOSM_SPARSE_PAGE, sizeof(*o->sparse_pages));
       if (o->sparse_pages)
          o->mtl = kh_x_new_sparse_buffer(c->host->device, size);
@@ -2530,7 +2570,7 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
    if (!kh_queue_start(c, queue)) {
       if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event)
          mtl_release(w->wait_event);
-      free(w);
+      kh_work_free(w);
       return KOSM_ERR_NO_MEMORY;
    }
    w->t_handed = mach_absolute_time();
@@ -2550,6 +2590,8 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
    return KOSM_ERR_NONE;
 }
 
+#include "kosm_host_tiles_decode.h"
+
 static uint32_t
 commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
        uint64_t end)
@@ -2557,6 +2599,8 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
    const struct kosm_commit *cm = (const void *)rec;
    uint32_t queue = arg & 0xf, count = ((arg >> 4) & 0xf) + 1;
    uint32_t flags = arg >> 8;
+   if (flags & KOSM_COMMIT_TILES)
+      return commit_tiles(c, rec, words, arg, end);
    const bool sparse = flags & KOSM_COMMIT_SPARSE_BUFFER;
    const uint32_t payload_words = sparse ? KOSM_WORDS(struct kosm_sparse_buffer_range)
                                          : 2 * count;
@@ -2873,6 +2917,9 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    case KOSM_OP_VDEC_IMPORT:
       FIXED(struct kosm_vdec_import);
       return vdec_import_texture(c, (const void *)rec, arg);
+   case KOSM_OP_QUERY_TILED_TEXTURE:
+      FIXED(struct kosm_query_tiled_texture);
+      return query_tiled_texture(c, (const void *)rec, arg);
    case KOSM_OP_DESTROY:
       return destroy(c, rec, words, arg);
    case KOSM_OP_COMMIT:
@@ -6690,11 +6737,12 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       kh_commit_skipped(q, w);
       return;
    }
-   if (w->flags & KOSM_COMMIT_SPARSE_BUFFER) {
+   if (w->flags & KH_COMMIT_BINDS) {
       /* Linux submits sparse updates and blits on the same Vulkan queue.
        * Record these mappings here, in encode order, not while the ring
        * reads ahead of earlier copies. A failed submission loses the context. */
-      for (uint32_t i = 0; i < w->bind.page_count; ++i)
+      const bool tiles = w->flags & KOSM_COMMIT_TILES;
+      for (uint32_t i = 0; !tiles && i < w->bind.page_count; ++i)
          atomic_store_explicit(&w->sparse_buffer->sparse_pages[w->bind.first_page + i],
                                w->bind.heap_page != KOSM_SPARSE_UNMAP, memory_order_relaxed);
       if (kh_no_gpu) {
@@ -6707,9 +6755,9 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
                q->show_cpu_signaled = w->commit_no;
          }
          kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
-      } else if (!kh_x_sparse_bind(q, w)) {
+      } else if (!(tiles ? kh_x_tiles_commit(q, w) : kh_x_sparse_bind(q, w))) {
          kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
-                        "sparse buffer mapping submission");
+                        "mapping submission");
          kh_commit_skipped(q, w);
       } else {
          if (w->commit_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
@@ -6847,6 +6895,8 @@ kh_ctx_release_all(struct kh_ctx *c)
       c->graves = g->next;
       release_as_children(g->as_children);
       as2_grave_release(c, g->as2, true);
+      if (g->obj_refs > 1)
+         g->obj->sparse_heap_refs -= g->obj_refs - 1;
       kh_obj_release(g->obj);
       kh_region_release(c, g->region);
       free(g);

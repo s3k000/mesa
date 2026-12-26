@@ -28,6 +28,10 @@
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
  *                                                     multi draws against single ones, refusals
  *                                                     (both without an argument), and their cost
+ *        kosm_host_fuzz tiles [storm [ROUNDS]|lives|queues|refuse]
+ *                                                     tiled resources: what the GPU reads against a
+ *                                                     model, their heaps' lives, two queues, refusals
+ *                                                     (all without an argument)
  *        kosm_host_fuzz parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|
  *                              multi|multi-late|multi-long|late-metal]
  *                                                     long commits submitted in parts (all but
@@ -830,7 +834,7 @@ static const uint8_t stream_ops[] = {
    0x49, 0x64, 0x79, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e,
 };
 /* beside 0x00 to 0x1f */
-static const uint8_t ring_ops[] = {0x80, 0x81, 0x88, 0x97, 0x0c, 0x0d, 0x0e, 0x0f};
+static const uint8_t ring_ops[] = {0x80, 0x81, 0x88, 0x97, 0x98, 0x0c, 0x0d, 0x0e, 0x0f};
 
 /* One record at p (words of it): a field, its header, or bits. */
 static void
@@ -1291,7 +1295,7 @@ cmd_child(int argc, char **argv)
 static int
 cmd_seeds(const char *dir)
 {
-   static const char *const names[SEEDS_MADE] = {"mesh", "as-v1", "as-v2-a", "as-v2-b"};
+   static const char *const names[SEEDS_MADE] = {"mesh", "as-v1", "as-v2-a", "as-v2-b", "tiles"};
    struct input *seeds;
    uint32_t n;
    load_seeds(0, NULL, &seeds, &n);
@@ -2747,6 +2751,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 }
 
 #include "kosm_host_multi_tests.h"
+#include "kosm_host_tiles_tests.h"
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
@@ -3756,6 +3761,8 @@ main(int argc, char **argv)
       return test_coalesce();
    if (!strcmp(argv[1], "multi"))
       return test_multi(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "tiles"))
+      return test_tiles(argc - 2, argv + 2);
    if (!strcmp(argv[1], "parts"))
       return test_parts(argc - 2, argv + 2);
    if (!strcmp(argv[1], "view-formats"))

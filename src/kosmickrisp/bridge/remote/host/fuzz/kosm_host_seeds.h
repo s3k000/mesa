@@ -189,12 +189,12 @@ sb_texture(struct sb *b, uint32_t id, uint32_t format, uint32_t samples, uint32_
 
 /* ------------------------------------------------------------------------
  * The seeds every fuzz run has beside those it is given: mesh draws and ranges,
- * and acceleration structures of both versions, on two queues. Not for run
+ * acceleration structures of both versions and tiled resources, on two queues. Not for run
  * --gpu: their builds share scratch and leave barriers out, and the GPU may
  * hang on that. The rt-v2 test "churn" is the one for the GPU.
  * ------------------------------------------------------------------------ */
 
-#define SEEDS_MADE 4u
+#define SEEDS_MADE 5u
 
 /* where the data region of each has what */
 #define SD_GEOMETRY  0u
@@ -530,10 +530,12 @@ seed_v1(void)
    return b;
 }
 
+#include "kosm_host_tiles_seeds.h"
+
 static struct sb *
 seed_made(uint32_t i)
 {
-   return i == 0 ? seed_mesh() : i == 1 ? seed_v1() : seed_rt(i);
+   return i == 4 ? seed_tiles() : i == 0 ? seed_mesh() : i == 1 ? seed_v1() : seed_rt(i);
 }
 
 /* A record of the mesh, acceleration structure or dispatch kind, near one that

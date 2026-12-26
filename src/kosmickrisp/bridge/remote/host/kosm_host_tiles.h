@@ -1,0 +1,272 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * Tiled resources: Metal's half (placement sparse). Part of kosm_host_extra.m.
+ */
+
+#define KH_TILE MTLSparsePageSize64
+
+/* Whether the GPU has tiles of 64 KiB in the shapes every API that names
+ * "standard" tiles means (Direct3D 12's and Vulkan's for 2D textures of one
+ * sample), which the guest offers them as. */
+bool
+kh_x_tiles_supported(void *device)
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260400
+   const char *off = getenv("GUESTHOUSE_KOSM_TILES");
+   if (off && off[0] == '0')
+      return false;
+   if (@available(macOS 26.4, *)) {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      if (!dev.supportsPlacementSparse ||
+          [dev sparseTileSizeInBytesForSparsePageSize:KH_TILE] != KOSM_TILE_BYTES)
+         return false;
+      static const struct { MTLPixelFormat format; uint16_t width, height; } want[] = {
+         {MTLPixelFormatR8Unorm, 256, 256},      {MTLPixelFormatRG8Unorm, 256, 128},
+         {MTLPixelFormatRGBA8Unorm, 128, 128},   {MTLPixelFormatRGBA16Float, 128, 64},
+         {MTLPixelFormatRGBA32Float, 64, 64},    {MTLPixelFormatBC1_RGBA, 512, 256},
+         {MTLPixelFormatBC7_RGBAUnorm, 256, 256}, {MTLPixelFormatDepth16Unorm, 256, 128},
+         {MTLPixelFormatDepth32Float, 128, 128},
+      };
+      for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+         const MTLSize s = [dev sparseTileSizeWithTextureType:MTLTextureType2DArray
+                                                  pixelFormat:want[i].format
+                                                  sampleCount:1
+                                               sparsePageSize:KH_TILE];
+         if (s.width != want[i].width || s.height != want[i].height || s.depth != 1)
+            return false;
+      }
+      return true;
+   }
+#endif
+   return false;
+}
+
+void *
+kh_x_new_tile_heap(void *device, uint64_t size)
+{
+   @autoreleasepool {
+      MTLHeapDescriptor *d = [[MTLHeapDescriptor new] autorelease];
+      d.type = MTLHeapTypePlacement;
+      d.storageMode = MTLStorageModePrivate;
+      d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+      d.maxCompatiblePlacementSparsePageSize = KH_TILE;
+      d.size = size;
+      return [(id<MTLDevice>)device newHeapWithDescriptor:d];
+   }
+}
+
+void *
+kh_x_new_tiled_buffer(void *device, uint64_t size)
+{
+   @autoreleasepool {
+      id<MTLBuffer> b = [(id<MTLDevice>)device
+              newBufferWithLength:size
+                          options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked
+          placementSparsePageSize:KH_TILE];
+      if (b.sparseBufferTier == MTLBufferSparseTierNone) {
+         [b release];
+         return NULL;
+      }
+      return b;
+   }
+}
+
+/* The texture, and what kosm_tiled_pack() says of it. The usage always has
+ * PixelFormatView: without it Metal compresses a render target, and keeps a
+ * part of the compressed data beside the tiles. Such a tile read through
+ * another texture, or mapped to another place, is garbage (every pixel, M6). */
+void *
+kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64_t *layout)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      const MTLSize tile = [dev sparseTileSizeWithTextureType:(MTLTextureType)t->type
+                                                  pixelFormat:(MTLPixelFormat)t->pixel_format
+                                                  sampleCount:1
+                                               sparsePageSize:KH_TILE];
+      if (!tile.width || !tile.height || tile.depth != 1 || (tile.width & (tile.width - 1)) ||
+          (tile.height & (tile.height - 1)))
+         return NULL;
+      MTLTextureDescriptor *d = [[MTLTextureDescriptor new] autorelease];
+      d.textureType = (MTLTextureType)t->type;
+      d.pixelFormat = (MTLPixelFormat)t->pixel_format;
+      d.width = t->width;
+      d.height = t->height;
+      d.arrayLength = t->layers;
+      d.mipmapLevelCount = t->levels;
+      d.usage = (MTLTextureUsage)t->usage | MTLTextureUsagePixelFormatView;
+      d.storageMode = MTLStorageModePrivate;
+      d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+      d.placementSparsePageSize = KH_TILE;
+      id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
+      if (tex.sparseTextureTier == MTLTextureSparseTierNone) {
+         [tex release];
+         return NULL;
+      }
+      const NSUInteger first = MIN(tex.firstMipmapInTail, (NSUInteger)t->levels);
+      const NSUInteger tail = first < t->levels
+                                 ? (tex.tailSizeInBytes + KOSM_TILE_BYTES - 1) / KOSM_TILE_BYTES : 0;
+      if (first < t->levels && (!tail || tail > KOSM_MAX_RESOURCE_TILES)) {
+         [tex release];
+         return NULL;
+      }
+      *layout = kosm_tiled_pack((uint32_t)first, (uint32_t)__builtin_ctzll(tile.width),
+                                (uint32_t)__builtin_ctzll(tile.height), (uint32_t)tail);
+      return tex;
+   }
+}
+
+/* macOS 27.3 on an M6: taking tiles away does not reach the GPU's address
+ * cache. It goes on reading and writing the old page, for as long as the GPU
+ * stays awake, also behind barriers, events and a wait on the CPU. A tile
+ * given to a resident resource, any one and from any queue, clears it (300 of
+ * 300 reads stale without, and with one that is not resident; 0 of 300
+ * with). A tile the guest gave to a hole after the unmap was not enough;
+ * giving again where a tile is already always was. So a tile of the helper's
+ * own is given again after each unmap. It is made once for the process, holds
+ * 64 KiB, and is in the residency set of every context that has tiled resources. */
+bool
+kh_x_tiles_own(void *device, void *own[2])
+{
+   static id<MTLBuffer> buffer;
+   static id<MTLHeap> heap;
+   static dispatch_once_t once;
+   dispatch_once(&once, ^{
+      heap = kh_x_new_tile_heap(device, KOSM_TILE_BYTES);
+      buffer = kh_x_new_tiled_buffer(device, KOSM_TILE_BYTES);
+   });
+   own[0] = buffer;
+   own[1] = heap;
+   return buffer && heap;
+}
+
+static void
+tiles_forget(id<MTL4CommandQueue> queue)
+{
+   void *own[2];
+   if (!kh_x_tiles_own(queue.device, own))
+      return;
+   const MTL4UpdateSparseBufferMappingOperation op = {
+      .mode = MTLSparseTextureMappingModeMap, .bufferRange = NSMakeRange(0, 1), .heapOffset = 0,
+   };
+   [queue updateBufferMappings:(id<MTLBuffer>)own[0] heap:(id<MTLHeap>)own[1] operations:&op count:1];
+}
+
+/* Queue-level updates, each between two event dependencies: without an event
+ * Metal keeps no order between one call and the next (a tile taken from one
+ * texture and given to a buffer ended up with neither). The block does step n
+ * and says whether there are more. A command buffer behind them gives them an
+ * ordinary completion number. Everything is
+ * prepared before the first operation is submitted. The Metal objects the
+ * completion block names stay alive until feedback. */
+static bool
+tiles_submit(struct kh_queue *q, const struct kh_work *w, bool (^update)(id<MTL4CommandQueue>, uint32_t n))
+{
+   id<MTL4CommandQueue> queue = q->mtl_queue;
+   id<MTLDevice> dev = queue.device;
+   id<MTLEvent> event = [[dev newEvent] autorelease];
+   id<MTL4CommandAllocator> alloc = [[dev newCommandAllocator] autorelease];
+   id<MTL4CommandBuffer> cb = [[dev newCommandBuffer] autorelease];
+   MTL4CommitOptions *opts = [[MTL4CommitOptions new] autorelease];
+   if (!event || !alloc || !cb || !opts)
+      return false;
+   [cb beginCommandBufferWithAllocator:alloc];
+   id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+   if (!enc) {
+      [cb endCommandBuffer];
+      return false;
+   }
+   [enc barrierAfterQueueStages:MTLStageResourceState beforeStages:MTLStageBlit
+              visibilityOptions:MTL4VisibilityOptionResourceAlias];
+   [enc endEncoding];
+   [cb endCommandBuffer];
+
+   struct kh_ctx *ctx = q->ctx;
+   uint32_t index = q->index, flags = w->flags;
+   uint64_t no = w->commit_no;
+   [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
+      (void)cb; (void)alloc; (void)event;
+      kh_commit_gpu_time(ctx, result.GPUStartTime, result.GPUEndTime);
+      kh_commit_done(ctx, index, no, flags, (uint32_t)result.error.code,
+                     result.GPUStartTime, result.GPUEndTime);
+   }];
+
+   uint64_t passed = 0;
+   bool more = true;
+   for (uint32_t n = 0; more; n++) {
+      [queue signalEvent:event value:++passed];
+      [queue waitForEvent:event value:passed];
+      more = update(queue, n);
+   }
+   [queue signalEvent:event value:++passed];
+   [queue waitForEvent:event value:passed];
+   [queue commit:&cb count:1 options:opts];
+   if (q->show_event) {
+      [queue signalEvent:(id<MTLEvent>)q->show_event value:w->commit_no];
+      q->show_signaled = w->commit_no;
+   }
+   return true;
+}
+
+bool
+kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w)
+{
+   @autoreleasepool {
+      const struct kh_tile_batch *b = w->tiles;
+      __block bool taken = false;
+      return tiles_submit(q, w, ^bool(id<MTL4CommandQueue> queue, uint32_t n) {
+         if (n == b->count) { /* only after an unmap */
+            tiles_forget(queue);
+            return false;
+         }
+         const struct kosm_tile_op *op = &b->ops[n].op;
+         const bool map = b->ops[n].heap != NULL;
+         const MTLSparseTextureMappingMode mode = map ? MTLSparseTextureMappingModeMap
+                                                      : MTLSparseTextureMappingModeUnmap;
+         id<MTLHeap> heap = map ? (id<MTLHeap>)b->ops[n].heap->mtl : nil;
+         if (b->ops[n].resource->kind == KH_BUFFER) {
+            const MTL4UpdateSparseBufferMappingOperation u = {
+               .mode = mode, .bufferRange = NSMakeRange(op->x, op->width), .heapOffset = op->heap_tile,
+            };
+            [queue updateBufferMappings:(id<MTLBuffer>)b->ops[n].resource->mtl
+                                   heap:heap operations:&u count:1];
+         } else {
+            const MTL4UpdateSparseTextureMappingOperation u = {
+               .mode = mode,
+               .textureRegion = MTLRegionMake3D(op->x, op->y, 0, op->width, op->height, 1),
+               .textureLevel = op->level, .textureSlice = op->slice, .heapOffset = op->heap_tile,
+            };
+            [queue updateTextureMappings:(id<MTLTexture>)b->ops[n].resource->mtl
+                                    heap:heap operations:&u count:1];
+         }
+         taken |= !map;
+         return n + 1 < b->count || taken;
+      });
+   }
+}
+
+/* The experimental sparse buffers' (KOSM_COMMIT_SPARSE_BUFFER). */
+bool
+kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w)
+{
+   @autoreleasepool {
+      const bool map = w->bind.heap_page != KOSM_SPARSE_UNMAP;
+      return tiles_submit(q, w, ^bool(id<MTL4CommandQueue> queue, uint32_t n) {
+         if (n) {
+            tiles_forget(queue);
+            return false;
+         }
+         const MTL4UpdateSparseBufferMappingOperation op = {
+            .mode = map ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
+            .bufferRange = NSMakeRange(w->bind.first_page, w->bind.page_count),
+            .heapOffset = map ? w->bind.heap_page : 0,
+         };
+         [queue updateBufferMappings:(id<MTLBuffer>)w->sparse_buffer->mtl
+                                heap:map ? (id<MTLHeap>)w->sparse_buffer->sparse_heap->mtl : nil
+                          operations:&op count:1];
+         return !map;
+      });
+   }
+}

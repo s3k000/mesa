@@ -306,6 +306,7 @@ enum kosm_op {
 
    /* Zero-copy decoded video IOSurface texture import (KOSM_FEATURE_VDEC_IOSURFACE). */
    KOSM_OP_VDEC_IMPORT = 0x97,
+   KOSM_OP_QUERY_TILED_TEXTURE = 0x98, /* KOSM_FEATURE2_TILES: kosm_tiles.h */
 
    /* Variable-geometry ray queries (KOSM_FEATURE_RAY_QUERY). */
    KOSM_OP_QUERY_AS_SIZES = 0x0c,
@@ -411,6 +412,7 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * functions may run ray queries. Without it only kernels may. Only together
  * with KOSM_FEATURE_RAY_QUERY or KOSM_FEATURE2_RT_V2. */
 #define KOSM_FEATURE2_RT_RENDER        (1u << 1)
+#define KOSM_FEATURE2_TILES            (1u << 2) /* kosm_tiles.h; sparse_tile_bytes is 65536 */
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */

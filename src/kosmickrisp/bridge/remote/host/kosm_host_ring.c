@@ -892,7 +892,7 @@ encode_main(void *arg)
       struct kh_work *w = q->head;
       if (w && q->coalesce.commit_count > 0) {
          const bool is_normal_commit =
-            w->op == KOSM_OP_COMMIT && !(w->flags & KOSM_COMMIT_SPARSE_BUFFER);
+            w->op == KOSM_OP_COMMIT && !(w->flags & KH_COMMIT_BINDS);
          const bool drop = atomic_load_explicit(&c->refused, memory_order_acquire) || q->stop;
          if (!is_normal_commit || drop ||
              q->coalesce.cb_cursor + w->count > KH_COALESCE_MAX_CMDS) {
@@ -954,11 +954,11 @@ encode_main(void *arg)
             w->wait_event = NULL;
          }
          kh_mark_encoded(c, q, w->ring_end);
-         free(w);
+         kh_work_free(w);
          continue;
       }
 
-      if (w->op == KOSM_OP_COMMIT && !(w->flags & KOSM_COMMIT_SPARSE_BUFFER)) {
+      if (w->op == KOSM_OP_COMMIT && !(w->flags & KH_COMMIT_BINDS)) {
          kh_encode_commit_coalesced(q, w);
          free(w);
          if (q->coalesce.commit_count > 0) {
@@ -1019,7 +1019,7 @@ encode_main(void *arg)
       }
       }
       kh_mark_encoded(c, q, w->ring_end);
-      free(w);
+      kh_work_free(w);
    }
    if (q->coalesce.commit_count > 0)
       kh_coalesce_skip_all(q);

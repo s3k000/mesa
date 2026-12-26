@@ -193,6 +193,10 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
       }
 #endif
       caps->sparse_tile_bytes = 0;
+      if (kh_x_tiles_supported(dev)) {
+         caps->features2 |= KOSM_FEATURE2_TILES;
+         caps->sparse_tile_bytes = KOSM_TILE_BYTES;
+      }
       caps->buffer_align = 256;
       caps->region_align = KOSM_HOST_PAGE;
       caps->max_region_size = 0xffffffffu - KOSM_HOST_PAGE + 1;
@@ -337,6 +341,8 @@ kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
       }
       id<MTLBuffer> b = (id<MTLBuffer>)buffer;
       d.resourceOptions = b.resourceOptions;
+      if (b.sparseBufferTier != MTLBufferSparseTierNone) /* a tiled buffer: nil without it */
+         d.placementSparsePageSize = MTLSparsePageSize64;
       return [b newTextureWithDescriptor:d offset:offset bytesPerRow:stride];
    }
 }
@@ -636,65 +642,6 @@ kh_x_new_sparse_buffer(void *device, uint64_t size)
       return NULL;
    }
    return buffer;
-}
-
-/* A queue-level update between two full event dependencies. A following
- * command buffer gives it an ordinary completion number. Prepare everything
- * before submitting the first operation. All Metal objects referenced by the
- * completion block stay alive until feedback. */
-bool
-kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w)
-{
-   @autoreleasepool {
-      id<MTL4CommandQueue> queue = q->mtl_queue;
-      id<MTLDevice> dev = queue.device;
-      id<MTLEvent> event = [[dev newEvent] autorelease];
-      id<MTL4CommandAllocator> alloc = [[dev newCommandAllocator] autorelease];
-      id<MTL4CommandBuffer> cb = [[dev newCommandBuffer] autorelease];
-      MTL4CommitOptions *opts = [[MTL4CommitOptions new] autorelease];
-      if (!event || !alloc || !cb || !opts)
-         return false;
-      [cb beginCommandBufferWithAllocator:alloc];
-      id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      if (!enc) {
-         [cb endCommandBuffer];
-         return false;
-      }
-      [enc barrierAfterQueueStages:MTLStageResourceState beforeStages:MTLStageBlit
-                 visibilityOptions:MTL4VisibilityOptionResourceAlias];
-      [enc endEncoding];
-      [cb endCommandBuffer];
-
-      struct kh_ctx *ctx = q->ctx;
-      uint32_t index = q->index, flags = w->flags;
-      uint64_t no = w->commit_no;
-      [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
-         (void)cb; (void)alloc; (void)event;
-         kh_commit_gpu_time(ctx, result.GPUStartTime, result.GPUEndTime);
-         kh_commit_done(ctx, index, no, flags, (uint32_t)result.error.code,
-                        result.GPUStartTime, result.GPUEndTime);
-      }];
-
-      bool map = w->bind.heap_page != KOSM_SPARSE_UNMAP;
-      id<MTLHeap> heap = map ? w->sparse_buffer->sparse_heap->mtl : nil;
-      MTL4UpdateSparseBufferMappingOperation op = {
-         .mode = map ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
-         .bufferRange = NSMakeRange(w->bind.first_page, w->bind.page_count),
-         .heapOffset = map ? w->bind.heap_page : 0,
-      };
-      [queue signalEvent:event value:1];
-      [queue waitForEvent:event value:1];
-      [queue updateBufferMappings:(id<MTLBuffer>)w->sparse_buffer->mtl
-                            heap:heap operations:&op count:1];
-      [queue signalEvent:event value:2];
-      [queue waitForEvent:event value:2];
-      [queue commit:&cb count:1 options:opts];
-      if (q->show_event) {
-         [queue signalEvent:(id<MTLEvent>)q->show_event value:w->commit_no];
-         q->show_signaled = w->commit_no;
-      }
-      return true;
-   }
 }
 
 void *
@@ -1493,3 +1440,4 @@ kh_imp_class_counts(uint32_t *arg, uint32_t *render, uint32_t *compute,
 
 #include "kosm_host_multi.h"
 #include "kosm_host_as2.h"
+#include "kosm_host_tiles.h"

@@ -28,6 +28,7 @@
 #include "kosm_host_vk.h"
 #include "kosm_host_imp.h"
 #include "../kosm_protocol.h"
+#include "../kosm_tiles.h"
 #include "../../mtl_types.h"
 
 struct kosm_host_pipelines;
@@ -269,6 +270,9 @@ struct kh_obj {
    uint32_t sparse_heap_refs;         /* sparse backing only: table + buffers */
    struct kh_obj *sparse_heap;        /* sparse buffer's permanent backing heap */
    _Atomic uint8_t *sparse_pages;      /* allocation owned by this sparse buffer */
+   struct kh_tiles *tiles;            /* a tiled buffer or texture: what is behind it */
+   bool tile_heap;                    /* a heap of kind KOSM_HEAP_TILES; sparse_heap_refs
+                                         counts the table and the tiles mapped */
    struct kh_range *range;            /* a heap of kind KOSM_HEAP_RANGE */
    /* shared events */
    uint32_t slot;
@@ -309,6 +313,7 @@ struct kh_grave {
                                          handed work (a queue signal or wait
                                          holds its event until encoded) */
    struct kh_obj *obj;
+   uint32_t obj_refs;                  /* a tile heap: so many tiles left it; else 0 */
    struct kh_region *region;
    struct kh_as_children *as_children;                 /* displaced by a completed TLAS rebuild */
    struct kh_as2_grave *as2;
@@ -338,8 +343,29 @@ struct kh_work {
    union {
       struct kosm_ref chunk[16];
       struct kosm_sparse_buffer_range bind;
+      struct kh_tile_batch *tiles;     /* KOSM_COMMIT_TILES, the work's own */
    };
 };
+
+/* What a KOSM_COMMIT_TILES asks for, checked. The objects outlive the commit. */
+struct kh_tile_batch {
+   uint32_t count;
+   struct {
+      const struct kh_obj *resource, *heap;
+      struct kosm_tile_op op;
+   } ops[KOSM_TILE_OPS_MAX];
+};
+
+/* Commits that are not made of streams. */
+#define KH_COMMIT_BINDS (KOSM_COMMIT_SPARSE_BUFFER | KOSM_COMMIT_TILES)
+
+static inline void
+kh_work_free(struct kh_work *w)
+{
+   if (w->op == KOSM_OP_COMMIT && (w->flags & KOSM_COMMIT_TILES))
+      free(w->tiles);
+   free(w);
+}
 
 #define KH_SHOW_BGRA8 80u             /* MTLPixelFormatBGRA8Unorm */
 #define KH_SHOW_RGB10 90u
@@ -556,6 +582,8 @@ struct kh_ctx {
    uint32_t ranges_made;              /* heaps of kind KOSM_HEAP_RANGE, so far */
    uint64_t range_bytes_made;         /* their sizes */
    uint32_t range_buffers_made;       /* buffers_made's part over such heaps */
+   uint32_t tiles_total;              /* of its live tiled resources */
+   bool tiles_ready;                  /* kh_x_tiles_own() is in the residency set */
    uint64_t range_buffer_bytes_made;
    /* kh_ensure_nothing(): from the first queue or argument table on */
    void *no_table, *nothing;
@@ -986,6 +1014,13 @@ void *kh_x_buffer_over(void *device, void *ptr, uint64_t size,
 void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode, bool sparse);
 void *kh_x_new_sparse_buffer(void *device, uint64_t size);
 bool kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w);
+/* tiled resources (kosm_host_tiles.h) */
+bool kh_x_tiles_supported(void *device);
+void *kh_x_new_tile_heap(void *device, uint64_t size);
+void *kh_x_new_tiled_buffer(void *device, uint64_t size);
+void *kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64_t *layout);
+bool kh_x_tiles_own(void *device, void *own[2]);
+bool kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w);
 void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);
