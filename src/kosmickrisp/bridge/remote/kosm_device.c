@@ -1287,7 +1287,7 @@ mtl_device_create(void)
               (dev->k.page->version & 0xffff) >= 4;
    dev->v16 = (dev->k.page->version >> 16) == KOSM_VERSION_MAJOR &&
               (dev->k.page->version & 0xffff) >= 6;
-#if defined(__linux__) && defined(__aarch64__)
+#if (defined(__linux__) && defined(__aarch64__)) || defined(_WIN64)
    const char *hw_ts = getenv("KOSM_HW_TIMESTAMPS");
    dev->hw_timestamps = (dev->caps->features & KOSM_FEATURE_TIMESTAMPS) != 0 &&
                         !(hw_ts && strcmp(hw_ts, "0") == 0);
