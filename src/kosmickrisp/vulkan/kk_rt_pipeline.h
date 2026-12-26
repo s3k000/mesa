@@ -119,8 +119,11 @@ struct kk_rt_indirect_prep_args {
     * VkTraceRaysIndirectCommand2KHR at tables_addr; else both zero. */
    uint64_t tables_addr;
    uint64_t params_out_addr;
+   /* Of an inlined pipeline: max_groups is no limit of the stack's then */
+   uint32_t thread_per_slot;
+   uint32_t pad;
 };
-static_assert(sizeof(struct kk_rt_indirect_prep_args) == 56,
+static_assert(sizeof(struct kk_rt_indirect_prep_args) == 64,
               "kk_rt_indirect_prep_args layout");
 
 struct kk_rt_stage {
@@ -144,6 +147,8 @@ struct kk_rt_pipeline {
 
    bool is_library;
    bool dynamic_stack_size;
+   /* No stack in memory, and a thread for each slot of the launch's grid */
+   bool inline_calls;
    uint32_t pipeline_cookie;
    uint32_t max_recursion_depth;
    uint32_t default_stack_size;
@@ -178,6 +183,9 @@ VkResult kk_rt_build_uber_shader(struct kk_device *dev,
                                  const struct vk_pipeline_layout *layout,
                                  VkPipelineCreateFlags2KHR create_flags,
                                  struct nir_shader **uber_out);
+
+/* The slots of a launch's grid of tiles, launch_grid in kk_nir_lower_rt.c */
+uint32_t kk_rt_launch_slots(uint32_t width, uint32_t height, uint32_t depth);
 
 struct nir_shader *kk_rt_build_indirect_prep_nir(void);
 #else

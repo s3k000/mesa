@@ -709,13 +709,17 @@ kk_CmdTraceRaysKHR(
       if (total < (uint64_t)max_workers)
          active_workers = (uint32_t)total;
    }
+   if (pipeline->inline_calls)
+      active_workers = kk_rt_launch_slots(width, height, depth);
    const uint32_t groups_x = DIV_ROUND_UP(active_workers, KK_RT_LOCAL_SIZE);
    const uint32_t dispatched_workers = groups_x * KK_RT_LOCAL_SIZE;
-   const uint32_t scratch_bytes = dispatched_workers * stack_stride;
 
-   const uint64_t stack_base = kk_rt_ensure_scratch(cmd, scratch_bytes);
-   if (unlikely(!stack_base))
-      return;
+   uint64_t stack_base = 0;
+   if (!pipeline->inline_calls) {
+      stack_base = kk_rt_ensure_scratch(cmd, dispatched_workers * stack_stride);
+      if (unlikely(!stack_base))
+         return;
+   }
 
    struct kk_rt_dispatch_params params = {
       .raygen = kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
@@ -798,12 +802,15 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    uint32_t max_workers = 0;
    kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers);
 
+   uint64_t stack_base = 0;
+   if (pipeline->inline_calls) {
+      max_workers = 1u << 31;
+   } else {
+      stack_base = kk_rt_ensure_scratch(cmd, max_workers * stack_stride);
+      if (unlikely(!stack_base))
+         return;
+   }
    const uint32_t max_groups = max_workers / KK_RT_LOCAL_SIZE;
-   const uint32_t scratch_bytes = max_workers * stack_stride;
-
-   const uint64_t stack_base = kk_rt_ensure_scratch(cmd, scratch_bytes);
-   if (unlikely(!stack_base))
-      return;
 
    struct kk_ptr dispatch_out =
       kk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 16u);
@@ -838,6 +845,7 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .cond_inverted = cmd->state.cond_render.inverted ? 1u : 0u,
       .tables_addr = tables_addr,
       .params_out_addr = tables_addr ? params_ptr.gpu : 0u,
+      .thread_per_slot = pipeline->inline_calls ? 1u : 0u,
    };
    struct kk_ptr prep_ptr =
       kk_pool_upload(cmd, &prep_args, sizeof(prep_args), 16u);
