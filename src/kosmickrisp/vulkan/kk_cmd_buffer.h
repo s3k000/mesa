@@ -91,6 +91,10 @@ static_assert((offsetof(struct kk_root_descriptor_table, cs.rt_params) % 8) == 0
 
 struct kk_descriptor_state {
    bool root_dirty;
+   /* While a sequence of device generated commands runs: the root table a
+    * kernel wrote for it. It is used instead of a new upload, which would not
+    * have the values the GPU put in. */
+   uint64_t root_override;
    struct kk_root_descriptor_table root;
 
    uint32_t set_sizes[KK_MAX_SETS];
@@ -636,6 +640,13 @@ void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store);
 bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
                                          bool rendering_to_whole_framebuffer,
                                          VkImageAspectFlags aspect);
+
+void kk_flush_compute_state(struct kk_cmd_buffer *cmd);
+void kk_flush_gfx_state(struct kk_cmd_buffer *cmd);
+
+/* The heap kernels allocate from, and the index buffer it is to a draw */
+uint64_t kk_heap(struct kk_cmd_buffer *cmd);
+struct kk_addr_range kk_heap_indices(struct kk_cmd_buffer *cmd);
 
 enum kk_grid_mode {
    KK_GRID_DIRECT = 0u,

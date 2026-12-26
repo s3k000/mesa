@@ -297,6 +297,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_fault = KK_REMOTE,
+#if KK_REMOTE
+      .EXT_device_generated_commands =
+         debug_get_bool_option("KK_KOSM_DGC", true),
+#endif
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_metal = true,
       /* Neither bridge of the guest can make a buffer over a program's own
@@ -632,6 +636,12 @@ kk_get_device_features(
 
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,
+
+      /* VK_EXT_device_generated_commands */
+      .deviceGeneratedCommands =
+         supported_extensions->EXT_device_generated_commands,
+      .dynamicGeneratedPipelineLayout =
+         supported_extensions->EXT_device_generated_commands,
 
       /* VK_EXT_device_fault */
       .deviceFaultEXT = supported_extensions->EXT_device_fault,
@@ -1049,6 +1059,27 @@ kk_get_device_properties(
 
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers = max_samplers,
+
+      /* VK_EXT_device_generated_commands. No execution sets: no stage binds
+       * one, and their limits are 0. */
+      .maxIndirectPipelineCount = 0,
+      .maxIndirectShaderObjectCount = 0,
+      .maxIndirectSequenceCount = 1u << 20,
+      .maxIndirectCommandsTokenCount = 128,
+      .maxIndirectCommandsTokenOffset = 2047,
+      .maxIndirectCommandsIndirectStride = 2048,
+      .supportedIndirectCommandsInputModes =
+         VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
+         VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT,
+      .supportedIndirectCommandsShaderStages =
+         VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT |
+         (supported_extensions->EXT_mesh_shader
+             ? VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
+             : 0),
+      .supportedIndirectCommandsShaderStagesPipelineBinding = 0,
+      .supportedIndirectCommandsShaderStagesShaderBinding = 0,
+      .deviceGeneratedCommandsTransformFeedback = true,
+      .deviceGeneratedCommandsMultiDrawIndirectCount = false,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = false,

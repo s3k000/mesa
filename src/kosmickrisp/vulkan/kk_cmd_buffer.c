@@ -1551,6 +1551,12 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 {
    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
    struct kk_root_descriptor_table *root = &desc->root;
+   if (desc->root_override) {
+      root->addr = desc->root_override;
+      desc->root_dirty = false;
+      return root->addr;
+   }
+
    struct kk_ptr root_ptr = kk_pool_alloc(cmd, sizeof(*root), 8u);
    if (unlikely(!root_ptr.gpu))
       return 0u;
