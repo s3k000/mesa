@@ -58,6 +58,7 @@ elif kk_bridge == 'kosm'
     'remote/kosm_device.c',
     'remote/kosm_pvg_hooks.c',
     'remote/kosm_resource.c',
+    'remote/kosm_tiles.c',
   )
   if host_machine.system() == 'windows'
     mtl_bridge_files += files('remote/kosm_guest_kernel_win.c', 'remote/kosm_wsi_win.c')

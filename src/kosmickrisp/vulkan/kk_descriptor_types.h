@@ -26,12 +26,15 @@ struct kk_sampled_image_descriptor {
    uint16_t image_min_lod_fp16;
    uint16_t image_min_lod_uint16;
 
-   uint16_t pad_to_64_bits;
+   /* Of a view that Metal gives wrong residency codes for (kk_image_view.c):
+    * its first level, and above in 8 bits its last, both in the image. Else 0. */
+   uint16_t residency_levels;
    uint32_t border[4];
    /* Zero for unsupported views and samplers. These can be bound separately. */
    uint32_t bilinear_size[2];
    uint32_t bilinear_sampler;
-   uint32_t pad_to_power_2[3];
+   uint32_t pad_to_64_bits;
+   uint64_t residency_gpu_resource_id; /* the same view with every level */
 };
 
 static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
@@ -52,14 +55,21 @@ struct kk_storage_image_descriptor {
    uint32_t slice_plus_one;
    /* Nonzero for a sparse R64 VA in place of a texture ID. */
    uint32_t sparse_extent;
+#endif
+#if KK_REMOTE
+   /* As in the sampled image's: the view's level, or 0, and the texture. */
+   uint64_t residency_gpu_resource_id;
+   uint32_t residency_level;
+   uint32_t pad_to_32[KK_SHADER_2D_VIEW_OF_3D ? 1 : 3];
 #if KK_SPARSE_R64
    struct kk_sparse_descriptor sparse;
+   uint64_t pad_to_64[2];
 #endif
 #endif
 };
 
 static_assert(sizeof(struct kk_storage_image_descriptor) ==
-                 (KK_SPARSE_R64 ? 32 : KK_SHADER_2D_VIEW_OF_3D ? 16 : 8),
+                 (KK_SPARSE_R64 ? 64 : KK_REMOTE ? 32 : KK_SHADER_2D_VIEW_OF_3D ? 16 : 8),
               "kk_storage_image_descriptor has no holes");
 
 #define KK_TEXEL_BUFFER_THREE_COMPONENT 0x1u

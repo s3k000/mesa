@@ -157,6 +157,9 @@ endif
 if kk_air
   kk_files += files('kk_air.c', 'kk_air.h')
 endif
+if kk_remote
+  kk_files += files('kk_tiled.c', 'kk_tiled.h')
+endif
 if kk_metal
   kk_files += files('kk_mtl_archive.h', 'kk_mtl_archive.m')
 endif

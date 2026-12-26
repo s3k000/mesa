@@ -2589,6 +2589,22 @@ sparse_publish_pages(struct kosm_queue *q, struct kosm_buffer *table,
    return ok;
 }
 
+void
+kosm_queue_commit_record(struct kosm_queue *q, struct kosm_commit *rec, uint32_t bytes)
+{
+   struct kosm_device *dev = q->dev;
+   pthread_mutex_lock(&dev->ring_lock);
+   rec->commit_no = kosm_u64_make(++q->commit_no);
+   memcpy(kosm_ring_reserve(dev, bytes), rec, bytes);
+   kosm_ring_commit(dev, q->batch_depth == 0);
+   pthread_mutex_lock(&dev->queue_lock);
+   dev->last_commit_no[q->index] = q->commit_no;
+   dev->last_queue = q->index;
+   q->uncovered_wait = false;
+   pthread_mutex_unlock(&dev->queue_lock);
+   pthread_mutex_unlock(&dev->ring_lock);
+}
+
 bool
 kosm_sparse_bind(mtl_command_queue *queue, mtl_buffer *buffer,
                  uint32_t first_page, uint32_t page_count, uint32_t heap_page)
@@ -2609,16 +2625,7 @@ kosm_sparse_bind(mtl_command_queue *queue, mtl_buffer *buffer,
                  .page_count = page_count, .heap_page = heap_page },
    };
 
-   pthread_mutex_lock(&dev->ring_lock);
-   rec.commit.commit_no = kosm_u64_make(++q->commit_no);
-   memcpy(kosm_ring_reserve(dev, sizeof(rec)), &rec, sizeof(rec));
-   kosm_ring_commit(dev, q->batch_depth == 0);
-   pthread_mutex_lock(&dev->queue_lock);
-   dev->last_commit_no[q->index] = q->commit_no;
-   dev->last_queue = q->index;
-   q->uncovered_wait = false;
-   pthread_mutex_unlock(&dev->queue_lock);
-   pthread_mutex_unlock(&dev->ring_lock);
+   kosm_queue_commit_record(q, &rec.commit, sizeof(rec));
    if (b->page_map && !sparse_publish_pages(q, b->page_map, first_page, page_count,
                                              heap_page != KOSM_SPARSE_UNMAP))
       return false;

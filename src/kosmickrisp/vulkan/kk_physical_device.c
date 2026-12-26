@@ -24,6 +24,7 @@
 #include "kk_instance.h"
 #include "kk_nir_lower_vbo.h"
 #include "kk_sync.h"
+#include "kk_tiled.h"
 #include "kk_wsi.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -1831,8 +1832,18 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    struct vk_properties properties;
    kk_get_device_properties(pdev, instance, &supported_extensions, &properties);
 
+#if KK_REMOTE
+#if !defined(_WIN32)
+   const bool pages = kosm_sparse_supported(pdev->mtl_dev_handle);
+#else
+   const bool pages = false;
+#endif
+   /* Its memory is that without pages. */
+   pdev->tiled = !pages && mtl_device_has_pageless_heaps(pdev->mtl_dev_handle) &&
+                 kk_tiled_offer(pdev, &supported_features, &properties);
+#endif
 #if KK_REMOTE && !defined(_WIN32)
-   if (kosm_sparse_supported(pdev->mtl_dev_handle)) {
+   if (pages) {
       supported_features.sparseBinding = true;
       supported_features.sparseResidencyBuffer = true;
 #if KK_SPARSE_R64
@@ -1922,7 +1933,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
 #endif
 
 #if KK_REMOTE && !defined(_WIN32)
-   if (supported_features.sparseBinding) {
+   if (supported_features.sparseBinding && !pdev->tiled) {
       uint32_t idx = pdev->mem_heap_count++;
       pdev->mem_heaps[idx] = (struct kk_memory_heap){
          .size = KOSM_SPARSE_HEAP_BYTES,

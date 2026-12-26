@@ -33,6 +33,9 @@
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_device.h"
+#if KK_REMOTE
+#include "kosmickrisp/bridge/remote/kosm_tiles_guest.h"
+#endif
 #include "kosmickrisp/bridge/ns_process_info.h"
 #if KK_REMOTE
 #include "kosmickrisp/bridge/remote/kosm_protocol.h"
@@ -505,6 +508,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 #if KK_PVG && defined(_WIN32)
    simple_mtx_init(&dev->d3d11_lock, mtx_plain);
+#endif
+#if KK_REMOTE
+   if (pdev->tiled && dev->vk.enabled_features.sparseBinding)
+      kosm_tiles_enable(dev->mtl_handle);
 #endif
    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;

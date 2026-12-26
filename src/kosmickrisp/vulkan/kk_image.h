@@ -92,6 +92,8 @@ struct kk_image {
    uint32_t sparse_tail_lod;
 #endif
 
+   struct kk_image_tiles *tiles; /* a sparse image of kk_tiled.h */
+
    /* Before internal transfer support adds SAMPLED to vk.usage. */
    bool color_transfer_only;
    bool app_sampled, app_storage;

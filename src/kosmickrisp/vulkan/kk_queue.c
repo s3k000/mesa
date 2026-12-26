@@ -12,6 +12,9 @@
 #include "kk_entrypoints.h"
 #include "kk_image.h"
 #include "kk_physical_device.h"
+#if KK_REMOTE
+#include "kk_tiled.h"
+#endif
 #include "kk_sync.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -498,7 +501,16 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * Otherwise, users are playing with fire. */
    kk_device_make_resources_resident(dev);
 
+#if KK_REMOTE
+   const bool tiled = kk_device_physical(dev)->tiled;
+   if (tiled) {
+      result = kk_tiled_queue_bind(queue, submit, &emitted_commit);
+      if (result != VK_SUCCESS)
+         goto out;
+   }
+#endif
 #if KK_REMOTE && !defined(_WIN32)
+   if (!tiled) {
 #if !KK_SPARSE_R64
    if (submit->image_bind_count || submit->image_opaque_bind_count) {
       result = vk_queue_set_lost(vk_queue, "unsupported sparse image bind");
@@ -540,6 +552,7 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          emitted_commit = true;
    }
 #endif
+   }
 #endif
 
    mtl_command_buffer *batch[128];

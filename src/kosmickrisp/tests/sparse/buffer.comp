@@ -1,0 +1,17 @@
+#version 460
+// One word of each tile of a sparse buffer, through every way there is to a buffer.
+layout(local_size_x = 8) in;
+layout(push_constant) uniform P { uint count, word, write; };
+layout(set = 0, binding = 0, std430) buffer Out { uvec4 o[]; };
+layout(set = 0, binding = 1, std430) buffer Buf { uint b[]; };
+layout(set = 0, binding = 2) uniform usamplerBuffer t;
+layout(set = 0, binding = 3, r32ui) uniform uimageBuffer s;
+void main() {
+   uint i = gl_GlobalInvocationID.x;
+   if (i >= count) return;
+   uint at = i * 16384 + word;
+   if (write == 1) b[at] = 1000 + i;
+   else if (write == 2) imageStore(s, int(at), uvec4(2000 + i));
+   else if (write == 3) o[i].x = imageAtomicAdd(s, int(at), 1);
+   else o[i] = uvec4(b[at], texelFetch(t, int(at)).x, imageLoad(s, int(at)).x, texelFetch(t, int(at)).w);
+}

@@ -2512,6 +2512,48 @@ lower_per_primitive_input(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* A sparse read's def has the residency code behind its value: up to five
+ * components, of two kinds. nir_to_air keeps the two apart and takes them from
+ * ALU instructions that name one or the other. */
+static bool
+is_sparse_read(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex)
+      return nir_instr_as_tex(instr)->is_sparse;
+   return instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+}
+
+static uint8_t
+one_component(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return 1; /* every phi of the shader */
+   const nir_alu_instr *alu = nir_instr_as_alu((nir_instr *)instr);
+   if (alu->def.num_components > 4)
+      return 1;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      if (is_sparse_read(nir_def_instr(alu->src[i].src.ssa)))
+         return 1;
+   return 0;
+}
+
+static void
+split_sparse_reads(nir_shader *nir)
+{
+   bool any = false;
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            any |= is_sparse_read(instr);
+   if (!any)
+      return;
+   NIR_PASS(_, nir, nir_lower_phis_to_scalar, one_component, NULL);
+   NIR_PASS(_, nir, nir_lower_alu_width, one_component, NULL);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -2831,6 +2873,7 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
                nir_metadata_control_flow, NULL);
 
    optimize(nir);
+   split_sparse_reads(nir);
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_float_class,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_dce);

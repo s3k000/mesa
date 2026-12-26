@@ -44,6 +44,11 @@ struct kk_image_view {
       /* Used if view has to create its own alias of a specific subresource */
       mtl_texture *mtl_handle_subres;
 
+      /* The sampled and the storage view from the image's first to its last
+       * level, for residency codes, only where Metal needs it */
+      mtl_texture *mtl_handle_sampled_all;
+      mtl_texture *mtl_handle_storage_all;
+
       uint64_t sampled_gpu_resource_id;
       uint64_t storage_gpu_resource_id;
       uint64_t input_gpu_resource_id;

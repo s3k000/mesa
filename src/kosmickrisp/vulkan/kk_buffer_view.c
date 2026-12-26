@@ -139,7 +139,7 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       *pBufferView = kk_buffer_view_to_handle(view);
       return VK_SUCCESS;
    }
-   if (view->vk.buffer->create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+   if (!pdev->tiled && (view->vk.buffer->create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
       vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
       return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }

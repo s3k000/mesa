@@ -13,6 +13,9 @@
 #include "kk_entrypoints.h"
 #include "kk_format.h"
 #include "kk_physical_device.h"
+#if KK_REMOTE
+#include "kk_tiled.h"
+#endif
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #if KK_SPARSE_R64
@@ -543,6 +546,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
           sizeof(pImageFormatProperties->imageFormatProperties));
 
    const bool r64 = kk_format_is_r64_integer(pImageFormatInfo->format);
+   bool tiled = false;
    if (r64 && (!kk_r64_image_supported(pdev, pImageFormatInfo->type,
                                        pImageFormatInfo->tiling, all_usage,
                                        vk_image_format_info_2_flags(pImageFormatInfo)) ||
@@ -553,7 +557,15 @@ kk_GetPhysicalDeviceImageFormatProperties2(
    if (vk_image_format_info_2_flags(pImageFormatInfo) &
        (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) {
+#if KK_REMOTE
+      tiled = kk_tiled_image_supported(
+         pdev, pImageFormatInfo->format, pImageFormatInfo->type, pImageFormatInfo->tiling,
+         VK_SAMPLE_COUNT_1_BIT, all_usage, vk_image_format_info_2_flags(pImageFormatInfo));
+      if (tiled && external_info && external_info->handleType)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+#endif
 #if KK_SPARSE_R64
+      if (!tiled) {
       if (!r64)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
       const bool d3 = pImageFormatInfo->type == VK_IMAGE_TYPE_3D;
@@ -567,8 +579,10 @@ kk_GetPhysicalDeviceImageFormatProperties2(
          .maxResourceSize = KOSM_SPARSE_HEAP_BYTES,
       };
       return VK_SUCCESS;
+      }
 #else
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if (!tiled)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
 #endif
    }
 
@@ -849,7 +863,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       .maxExtent = maxExtent,
       .maxMipLevels = maxMipLevels,
       .maxArrayLayers = maxArraySize,
-      .sampleCounts = r64 ? VK_SAMPLE_COUNT_1_BIT : sampleCounts,
+      .sampleCounts = r64 || tiled ? VK_SAMPLE_COUNT_1_BIT : sampleCounts,
       .maxResourceSize = UINT32_MAX, /* TODO */
    };
 
@@ -951,8 +965,16 @@ kk_GetPhysicalDeviceSparseImageFormatProperties2(
    uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
 {
    VK_OUTARRAY_MAKE_TYPED(VkSparseImageFormatProperties2, out, pProperties, pPropertyCount);
-#if KK_SPARSE_R64
    VK_FROM_HANDLE(kk_physical_device, pdev, physicalDevice);
+#if KK_REMOTE
+   if (kk_tiled_image_supported(pdev, pFormatInfo->format, pFormatInfo->type, pFormatInfo->tiling,
+                                pFormatInfo->samples, pFormatInfo->usage, 0)) {
+      vk_outarray_append_typed(VkSparseImageFormatProperties2, &out, props) {
+         props->properties = kk_tiled_format_properties(pFormatInfo->format);
+      }
+   }
+#endif
+#if KK_SPARSE_R64
    if (kk_format_is_r64_integer(pFormatInfo->format) &&
        pFormatInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
        kk_r64_image_supported(pdev, pFormatInfo->type, pFormatInfo->tiling, pFormatInfo->usage,
@@ -982,8 +1004,20 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 
+#if KK_REMOTE
+   const bool tiled =
+      (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+      kk_tiled_image_supported(kk_device_physical(dev), pCreateInfo->format, pCreateInfo->imageType,
+                               pCreateInfo->tiling, pCreateInfo->samples, image->vk.usage,
+                               image->vk.create_flags);
+   if (tiled ? image->vk.external_handle_types != 0
+             : !KK_SPARSE_R64 && (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
+      vk_image_finish(&image->vk);
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+#endif
 #if KK_SPARSE_R64
-   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
+   if (!tiled && (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
       VkExtent3D e = image->vk.extent;
       const bool d3 = image->vk.image_type == VK_IMAGE_TYPE_3D;
       const unsigned dim = d3 ? 2048 : 16384;
@@ -1191,6 +1225,16 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
    }
 #endif
 
+#if KK_REMOTE
+   if (tiled) {
+      const VkResult result = kk_tiled_image_init(dev, image);
+      if (result != VK_SUCCESS) {
+         vk_image_finish(&image->vk);
+         return result;
+      }
+   }
+#endif
+
    return VK_SUCCESS;
 }
 
@@ -1222,6 +1266,7 @@ kk_image_finish(struct kk_device *dev, struct kk_image *image,
    if (image->sparse_buffer)
       mtl_release(image->sparse_buffer);
 #endif
+   vk_free(&dev->vk.alloc, image->tiles);
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       kk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,
                             pAllocator);
@@ -1255,6 +1300,16 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       return result;
    }
 
+#if KK_REMOTE
+   if (image->tiles) {
+      result = kk_tiled_image_create(dev, image);
+      if (result != VK_SUCCESS) {
+         kk_image_finish(dev, image, pAllocator);
+         vk_free2(&dev->vk.alloc, pAllocator, image);
+         return result;
+      }
+   }
+#endif
 #if KK_SPARSE_R64
    if (image->sparse_size) {
       image->sparse_buffer = kosm_sparse_buffer(dev->mtl_handle, image->sparse_size,
@@ -1350,6 +1405,12 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
 
    uint64_t size_B = 0;
    uint32_t align_B = 0;
+#if KK_REMOTE
+   if (image->tiles) {
+      size_B = kk_tiled_image_size(image);
+      align_B = KK_TILE_B;
+   } else
+#endif
 #if KK_SPARSE_R64
    if (image->sparse_size) {
       memory_types = pdev->sparse_types;
@@ -1434,6 +1495,13 @@ sparse_requirements(const struct kk_image *image, uint32_t *count,
                     VkSparseImageMemoryRequirements2 *requirements)
 {
    VK_OUTARRAY_MAKE_TYPED(VkSparseImageMemoryRequirements2, out, requirements, count);
+#if KK_REMOTE
+   if (image->tiles && (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
+      vk_outarray_append_typed(VkSparseImageMemoryRequirements2, &out, req) {
+         req->memoryRequirements = kk_tiled_image_requirements(image);
+      }
+   }
+#endif
 #if KK_SPARSE_R64
    if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
       const uint64_t tail = kk_sparse_r64_offset(image, image->sparse_tail_lod, 0);
@@ -1466,14 +1534,15 @@ kk_GetDeviceImageSparseMemoryRequirements(
    uint32_t *pSparseMemoryRequirementCount,
    VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
 {
-#if KK_SPARSE_R64
+#if KK_REMOTE
    VK_FROM_HANDLE(kk_device, dev, device);
    const VkImageCreateInfo *ci = pInfo->pCreateInfo;
    VkImageCreateFlags2KHR flags = vk_image_create_flags(ci);
    if ((flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
-       kk_format_is_r64_integer(ci->format) &&
-       kk_r64_image_supported(kk_device_physical(dev), ci->imageType, ci->tiling,
-                               vk_image_usage_flags(ci), flags)) {
+       (kk_device_physical(dev)->tiled ||
+        (kk_format_is_r64_integer(ci->format) &&
+         kk_r64_image_supported(kk_device_physical(dev), ci->imageType, ci->tiling,
+                                vk_image_usage_flags(ci), flags)))) {
       /* Apply the same extent, mip and external-memory checks as creation.
        * Initialization alone does not reserve a sparse virtual address. */
       struct kk_image image = {0};
