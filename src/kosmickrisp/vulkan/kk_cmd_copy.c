@@ -49,6 +49,27 @@ kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    }
 }
 
+/* A copy, not the dispatch of the common code: programs that follow it with a
+ * barrier of the copy stage alone, as vkd3d-proton does, read it in time. */
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
+                   VkDeviceSize dstOffset, VkDeviceSize dataSize,
+                   const void *pData)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(kk_buffer, dst, dstBuffer);
+
+   struct kk_ptr data = kk_pool_upload(cmd, pData, dataSize, 16u);
+   if (unlikely(!data.gpu))
+      return;
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
+   mtl_copy_from_buffer_to_buffer(cs_get_compute(cmd), data.buffer, data.offset,
+                                  dst->metal.handle,
+                                  kk_buffer_mtl_offset(dst, dstOffset),
+                                  dataSize);
+}
+
 struct kk_buffer_image_copy_info {
    struct mtl_buffer_image_copy mtl_data;
    size_t buffer_slice_size_B;
