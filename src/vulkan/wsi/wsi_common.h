@@ -54,6 +54,11 @@ struct driOptionCache;
 
 #define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
 
+#ifdef _WIN32
+/* An HMODULE of Windows' own copy of a library, by its path (wsi_common_win32.cpp). */
+void *wsi_win32_load_system_library(const char *name);
+#endif
+
 /* The waits of the Win32 DXGI path, in this order (wsi->win32.wait_end). */
 enum wsi_win32_wait {
    WSI_WIN32_WAIT_ACQUIRE,       /* acquire, all of it */

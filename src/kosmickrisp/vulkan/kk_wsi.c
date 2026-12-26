@@ -225,8 +225,8 @@ kk_wsi_get_d3d11_device(VkDevice _device)
    LUID target_luid;
    memcpy(&target_luid, luid_bytes, sizeof(target_luid));
 
-   HMODULE dxgi_mod = LoadLibraryA("dxgi.dll");
-   HMODULE d3d11_mod = LoadLibraryA("d3d11.dll");
+   HMODULE dxgi_mod = wsi_win32_load_system_library("dxgi.dll");
+   HMODULE d3d11_mod = wsi_win32_load_system_library("d3d11.dll");
    PFN_CREATE_DXGI_FACTORY1 create_factory =
       dxgi_mod ? (PFN_CREATE_DXGI_FACTORY1)(void *)GetProcAddress(
                     dxgi_mod, "CreateDXGIFactory1")

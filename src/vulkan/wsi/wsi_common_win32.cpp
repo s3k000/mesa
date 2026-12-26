@@ -59,7 +59,9 @@ struct wsi_win32 {
 
    const VkAllocationCallbacks *alloc;
    VkPhysicalDevice physical_device;
+   mtx_t dxgi_mutex;
    struct {
+      /* Made with the first swapchain, see wsi_win32_init_dxgi. */
       IDXGIFactory4 *factory;
       IDCompositionDevice *dcomp;
    } dxgi;
@@ -1300,6 +1302,9 @@ wsi_win32_surface_create_swapchain_dxgi(
    return VK_SUCCESS;
 }
 
+static bool
+wsi_win32_init_dxgi(struct wsi_win32 *wsi);
+
 static VkResult
 wsi_win32_surface_create_swapchain(
    VkIcdSurfaceBase *icd_surface,
@@ -1349,10 +1354,8 @@ wsi_win32_surface_create_swapchain(
       { WSI_IMAGE_TYPE_CPU },
    };
 
-   bool supports_dxgi = wsi->dxgi.factory &&
-                        wsi->dxgi.dcomp &&
-                        (wsi->wsi->win32.get_d3d12_command_queue ||
-                         wsi->wsi->win32.get_d3d11_device);
+   bool supports_dxgi = wsi_win32_has_dxgi(wsi->wsi) &&
+                        wsi_win32_init_dxgi(wsi);
    struct wsi_base_image_params *image_params = supports_dxgi ?
       &dxgi_image_params.base : &cpu_image_params.base;
 
@@ -1429,10 +1432,27 @@ fail:
    return result;
 }
 
+/* Windows' own copy of a library, by its path. By its name alone a program
+ * that brings a replacement (DXVK's dxgi.dll, over this very driver) would
+ * have us use that one.
+ */
+extern "C" void *
+wsi_win32_load_system_library(const char *name)
+{
+   char path[MAX_PATH];
+   UINT len = GetSystemDirectoryA(path, sizeof(path));
+   if (!len || len + 1 + strlen(name) >= sizeof(path))
+      return NULL;
+
+   path[len] = '\\';
+   strcpy(&path[len + 1], name);
+   return LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+
 static IDXGIFactory4 *
 dxgi_get_factory(bool debug)
 {
-   HMODULE dxgi_mod = LoadLibraryA("DXGI.DLL");
+   HMODULE dxgi_mod = (HMODULE)wsi_win32_load_system_library("dxgi.dll");
    if (!dxgi_mod) {
       return NULL;
    }
@@ -1461,7 +1481,7 @@ dxgi_get_factory(bool debug)
 static IDCompositionDevice *
 dcomp_get_device()
 {
-   HMODULE dcomp_mod = LoadLibraryA("DComp.DLL");
+   HMODULE dcomp_mod = (HMODULE)wsi_win32_load_system_library("dcomp.dll");
    if (!dcomp_mod) {
       return NULL;
    }
@@ -1483,6 +1503,22 @@ dcomp_get_device()
    return device;
 }
 
+/* Not at instance creation: programs that never show a window need neither,
+ * and loading them there runs their start-up inside vkCreateInstance.
+ */
+static bool
+wsi_win32_init_dxgi(struct wsi_win32 *wsi)
+{
+   mtx_lock(&wsi->dxgi_mutex);
+   if (!wsi->dxgi.factory)
+      wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
+   if (wsi->dxgi.factory && !wsi->dxgi.dcomp)
+      wsi->dxgi.dcomp = dcomp_get_device();
+   bool ok = wsi->dxgi.factory && wsi->dxgi.dcomp;
+   mtx_unlock(&wsi->dxgi_mutex);
+   return ok;
+}
+
 VkResult
 wsi_win32_init_wsi(struct wsi_device *wsi_device,
                    const VkAllocationCallbacks *alloc,
@@ -1502,20 +1538,10 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
    wsi->alloc = alloc;
    wsi->wsi = wsi_device;
 
-   if (!wsi_device->sw) {
-      wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
-      if (!wsi->dxgi.factory) {
-         vk_free(alloc, wsi);
-         result = VK_ERROR_INITIALIZATION_FAILED;
-         goto fail;
-      }
-      wsi->dxgi.dcomp = dcomp_get_device();
-      if (!wsi->dxgi.dcomp) {
-         wsi->dxgi.factory->Release();
-         vk_free(alloc, wsi);
-         result = VK_ERROR_INITIALIZATION_FAILED;
-         goto fail;
-      }
+   if (mtx_init(&wsi->dxgi_mutex, mtx_plain) != thrd_success) {
+      vk_free(alloc, wsi);
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto fail;
    }
 
    wsi->base.get_support = wsi_win32_surface_get_support;
@@ -1549,6 +1575,7 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
       wsi->dxgi.factory->Release();
    if (wsi->dxgi.dcomp)
       wsi->dxgi.dcomp->Release();
+   mtx_destroy(&wsi->dxgi_mutex);
 
    vk_free(alloc, wsi);
 }
