@@ -394,7 +394,10 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
          result |= MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_DISPATCH;
       } else if (stage ==
                  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR) {
-         result |= MTL_STAGE_ACCELERATION_STRUCTURE;
+         /* The driver's part of a structure is copied by blits, serialized and
+          * measured by dispatches. */
+         result |= MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_BLIT |
+                   MTL_STAGE_DISPATCH;
       } else if (stage ==
                     VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT ||
                  stage == VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT ||

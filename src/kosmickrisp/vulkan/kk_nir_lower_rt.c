@@ -2274,6 +2274,55 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    return VK_SUCCESS;
 }
 
+static nir_def *
+load_u64_align4(nir_builder *b, nir_def *addr, unsigned offset)
+{
+   return nir_pack_64_2x32(b, nir_load_global(b, 2, 32,
+                                              nir_iadd_imm(b, addr, offset),
+                                              .align_mul = 4));
+}
+
+/* Copies the shader binding tables a VkTraceRaysIndirectCommand2KHR names to
+ * the parameters of the dispatch. */
+static void
+copy_indirect_tables(nir_builder *b, nir_def *tables_addr, nir_def *params_addr)
+{
+   static const struct {
+      uint16_t addr, size, stride, region;
+   } tables[] = {
+#define TABLE(name, NAME, STRIDE)                                              \
+   {offsetof(VkTraceRaysIndirectCommand2KHR, name##Address),                   \
+    offsetof(VkTraceRaysIndirectCommand2KHR, name##Size),                      \
+    offsetof(VkTraceRaysIndirectCommand2KHR, name##STRIDE),                    \
+    offsetof(struct kk_rt_dispatch_params, NAME)}
+      /* One record: its stride is its size. */
+      TABLE(raygenShaderRecord, raygen, Size),
+      TABLE(missShaderBindingTable, miss, Stride),
+      TABLE(hitShaderBindingTable, hit, Stride),
+      TABLE(callableShaderBindingTable, callable, Stride),
+#undef TABLE
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(tables); i++) {
+      nir_def *addr = load_u64_align4(b, tables_addr, tables[i].addr);
+      nir_def *size = load_u64_align4(b, tables_addr, tables[i].size);
+      nir_def *stride = load_u64_align4(b, tables_addr, tables[i].stride);
+      nir_def *region = nir_iadd_imm(b, params_addr, tables[i].region);
+      nir_store_global(
+         b, addr,
+         nir_iadd_imm(b, region, offsetof(struct kk_rt_sbt_region, addr)),
+         .align_mul = 8);
+      nir_store_global(
+         b, stride,
+         nir_iadd_imm(b, region, offsetof(struct kk_rt_sbt_region, stride)),
+         .align_mul = 8);
+      nir_store_global(
+         b, size,
+         nir_iadd_imm(b, region, offsetof(struct kk_rt_sbt_region, size)),
+         .align_mul = 8);
+   }
+}
+
 /* 1-thread compute kernel that converts VkTraceRaysIndirectCommandKHR
  * {width, height, depth} (plus optional conditional rendering predicate) into
  * a bounded Metal indirect threadgroup count {groups_x, 1, 1} or {0, 0, 0}. */
@@ -2359,6 +2408,21 @@ kk_rt_build_indirect_prep_nir(void)
 
    nir_store_global(b, nir_vec3(b, groups_x, yz, yz), out_addr,
                     .align_mul = 4, .write_mask = 0x7);
+
+   nir_def *tables_addr = nir_load_global_constant(
+      b, 1, 64,
+      nir_iadd_imm(b, root, offsetof(struct kk_rt_indirect_prep_args, tables_addr)),
+      .align_mul = 8);
+   nir_push_if(b, nir_ine_imm(b, tables_addr, 0));
+   {
+      nir_def *params_addr = nir_load_global_constant(
+         b, 1, 64,
+         nir_iadd_imm(b, root,
+                      offsetof(struct kk_rt_indirect_prep_args, params_out_addr)),
+         .align_mul = 8);
+      copy_indirect_tables(b, tables_addr, params_addr);
+   }
+   nir_pop_if(b, NULL);
 
    NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
    nir_shader_gather_info(b->shader, nir_shader_get_entrypoint(b->shader));

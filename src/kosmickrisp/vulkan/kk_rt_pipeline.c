@@ -774,19 +774,13 @@ kk_CmdTraceRaysKHR(
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-kk_CmdTraceRaysIndirectKHR(
-   VkCommandBuffer commandBuffer,
-   const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
-   const VkStridedDeviceAddressRegionKHR *pMissShaderBindingTable,
-   const VkStridedDeviceAddressRegionKHR *pHitShaderBindingTable,
-   const VkStridedDeviceAddressRegionKHR *pCallableShaderBindingTable,
-   VkDeviceAddress indirectDeviceAddress)
+/* The launch size is at dims_addr. The shader binding tables come from
+ * tables, or from a VkTraceRaysIndirectCommand2KHR at tables_addr. */
+static void
+kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
+                     const struct kk_rt_sbt_region tables[4],
+                     uint64_t tables_addr, uint64_t dims_addr)
 {
-   if (indirectDeviceAddress == 0)
-      return;
-
-   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
    if (unlikely(!pipeline || !pipeline->uber_pso))
@@ -816,25 +810,11 @@ kk_CmdTraceRaysIndirectKHR(
    if (unlikely(!dispatch_out.gpu))
       return;
 
-   struct kk_rt_indirect_prep_args prep_args = {
-      .indirect_dims_addr = indirectDeviceAddress,
-      .dispatch_out_addr = dispatch_out.gpu,
-      .cond_addr = cmd->state.cond_render.address,
-      .max_groups = max_groups,
-      .local_size = KK_RT_LOCAL_SIZE,
-      .cond_enabled = cmd->state.cond_render.enabled ? 1u : 0u,
-      .cond_inverted = cmd->state.cond_render.inverted ? 1u : 0u,
-   };
-   struct kk_ptr prep_ptr =
-      kk_pool_upload(cmd, &prep_args, sizeof(prep_args), 16u);
-   if (unlikely(!prep_ptr.gpu))
-      return;
-
    struct kk_rt_dispatch_params params = {
-      .raygen = kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
-      .miss = kk_rt_copy_sbt_region(pMissShaderBindingTable),
-      .hit = kk_rt_copy_sbt_region(pHitShaderBindingTable),
-      .callable = kk_rt_copy_sbt_region(pCallableShaderBindingTable),
+      .raygen = tables ? tables[0] : (struct kk_rt_sbt_region){0},
+      .miss = tables ? tables[1] : (struct kk_rt_sbt_region){0},
+      .hit = tables ? tables[2] : (struct kk_rt_sbt_region){0},
+      .callable = tables ? tables[3] : (struct kk_rt_sbt_region){0},
       .stack_base = stack_base,
       .stack_stride = stack_stride,
       .max_workers = max_workers,
@@ -842,10 +822,26 @@ kk_CmdTraceRaysIndirectKHR(
       .launch_height = 0,
       .launch_depth = 0,
       .max_recursion_depth = pipeline->max_recursion_depth,
-      .indirect_dims_addr = indirectDeviceAddress,
+      .indirect_dims_addr = dims_addr,
    };
    struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
    if (unlikely(!params_ptr.gpu))
+      return;
+
+   struct kk_rt_indirect_prep_args prep_args = {
+      .indirect_dims_addr = dims_addr,
+      .dispatch_out_addr = dispatch_out.gpu,
+      .cond_addr = cmd->state.cond_render.address,
+      .max_groups = max_groups,
+      .local_size = KK_RT_LOCAL_SIZE,
+      .cond_enabled = cmd->state.cond_render.enabled ? 1u : 0u,
+      .cond_inverted = cmd->state.cond_render.inverted ? 1u : 0u,
+      .tables_addr = tables_addr,
+      .params_out_addr = tables_addr ? params_ptr.gpu : 0u,
+   };
+   struct kk_ptr prep_ptr =
+      kk_pool_upload(cmd, &prep_args, sizeof(prep_args), 16u);
+   if (unlikely(!prep_ptr.gpu))
       return;
 
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
@@ -870,4 +866,41 @@ kk_CmdTraceRaysIndirectKHR(
                                                   local_size);
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdTraceRaysIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pMissShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pHitShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pCallableShaderBindingTable,
+   VkDeviceAddress indirectDeviceAddress)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   if (indirectDeviceAddress == 0)
+      return;
+
+   const struct kk_rt_sbt_region tables[4] = {
+      kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
+      kk_rt_copy_sbt_region(pMissShaderBindingTable),
+      kk_rt_copy_sbt_region(pHitShaderBindingTable),
+      kk_rt_copy_sbt_region(pCallableShaderBindingTable),
+   };
+   kk_rt_trace_indirect(cmd, tables, 0u, indirectDeviceAddress);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
+                            VkDeviceAddress indirectDeviceAddress)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   if (indirectDeviceAddress == 0)
+      return;
+
+   kk_rt_trace_indirect(
+      cmd, NULL, indirectDeviceAddress,
+      indirectDeviceAddress + offsetof(VkTraceRaysIndirectCommand2KHR, width));
 }

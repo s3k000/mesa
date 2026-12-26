@@ -112,8 +112,12 @@ struct kk_rt_indirect_prep_args {
    uint32_t local_size;
    uint32_t cond_enabled;
    uint32_t cond_inverted;
+   /* The dispatch's kk_rt_dispatch_params, for the tables of a
+    * VkTraceRaysIndirectCommand2KHR at tables_addr; else both zero. */
+   uint64_t tables_addr;
+   uint64_t params_out_addr;
 };
-static_assert(sizeof(struct kk_rt_indirect_prep_args) == 40,
+static_assert(sizeof(struct kk_rt_indirect_prep_args) == 56,
               "kk_rt_indirect_prep_args layout");
 
 struct kk_rt_stage {

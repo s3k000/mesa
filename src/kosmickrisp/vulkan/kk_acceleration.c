@@ -3249,7 +3249,10 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
                             accelerationStructureCount,
                             sizeof(struct kosm_as_header), 0u);
    } else if (queryType ==
-              VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR) {
+                 VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ||
+              queryType ==
+                 VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR ||
+              queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR) {
       if (!kk_has_rt_v2(bridge)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
@@ -3283,7 +3286,13 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
          const uint32_t handles =
             (as->role == KOSM_AS2_TOP) ? as->sbt_count : 0u;
          simple_mtx_unlock(&as->lock);
-         sizes[i] = kk_as_serialized_size_for(handles);
+         if (queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR)
+            sizes[i] = as->vk.size;
+         else if (queryType ==
+                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)
+            sizes[i] = kk_as_serialized_size_for(handles);
+         else
+            sizes[i] = handles;
       }
 
       struct kk_ptr sizes_ptr = kk_pool_upload(
