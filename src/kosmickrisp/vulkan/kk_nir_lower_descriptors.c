@@ -616,6 +616,17 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
       type = nir_type_uint32;
    }
 
+   /* The texels of the texture before a storage texel buffer's first. */
+   nir_def *first_texel = NULL;
+   if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+      nir_def *layout = load_speculatable(
+         b, 1, 32,
+         nir_iadd_imm(b, resource_addr,
+                      offsetof(struct kk_texel_buffer_descriptor, layout)),
+         4);
+      first_texel = nir_ushr_imm(b, layout, KK_TEXEL_BUFFER_FIRST_SHIFT);
+   }
+
    nir_variable *var = nir_deref_instr_get_variable(deref);
 #if KK_SPARSE_R64
    /* One shader may receive dense and sparse descriptors in the same
@@ -666,6 +677,20 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
    }
 #endif
    nir_rewrite_image_intrinsic(intr, handle, nir_image_intrinsic_type_bindless);
+   if (first_texel && intr->intrinsic == nir_intrinsic_bindless_image_size) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *size = nir_isub(
+         b, &intr->def, nir_u2uN(b, first_texel, intr->def.bit_size));
+      nir_def_rewrite_uses_after(&intr->def, size);
+   } else if (first_texel) {
+      /* Saturating: an index past the end must not come around to a texel. */
+      nir_def *coord = intr->src[1].ssa;
+      nir_def *x = nir_uadd_sat(b, nir_u2u32(b, nir_channel(b, coord, 0)),
+                                first_texel);
+      nir_src_rewrite(&intr->src[1],
+                      nir_vector_insert_imm(
+                         b, coord, nir_u2uN(b, x, coord->bit_size), 0));
+   }
 #if KK_SHADER_2D_VIEW_OF_3D
    if (ctx->lower_2d_views_of_3d &&
        nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
@@ -762,33 +787,35 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    }
 }
 
-/* A texel buffer fetch or size whose view may be RGB32 held as R32 (see
- * kk_texel_buffer_descriptor): the descriptor says which, at run time. The
- * fetch reads three texels and sets alpha to one, the size is divided by
- * three. Called with tex already lowered to a texture handle.
+/* A texel buffer fetch or size. The descriptor says at run time where in the
+ * texture the view starts and whether an element is three texels of it (see
+ * kk_texel_buffer_descriptor). Such a fetch reads three texels and sets alpha
+ * to one, the size is divided by three. Called with tex already lowered to a
+ * texture handle.
  */
 static void
-lower_rgb32_texel_buffer(nir_builder *b, nir_tex_instr *tex,
-                         nir_deref_instr *deref,
-                         struct lower_descriptors_ctx *ctx)
+lower_texel_buffer_layout(nir_builder *b, nir_tex_instr *tex,
+                          nir_deref_instr *deref,
+                          struct lower_descriptors_ctx *ctx)
 {
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF ||
        (tex->op != nir_texop_txf && tex->op != nir_texop_txs))
       return;
 
    b->cursor = nir_before_instr(&tex->instr);
-   nir_def *rgb32 = nir_ine_imm(
-      b,
-      load_resource_deref_desc(
-         b, 1, 32, deref, offsetof(struct kk_texel_buffer_descriptor, rgb32),
-         ctx),
-      0);
+   nir_def *layout = load_resource_deref_desc(
+      b, 1, 32, deref, offsetof(struct kk_texel_buffer_descriptor, layout), ctx);
+   nir_def *three =
+      nir_test_mask(b, layout, KK_TEXEL_BUFFER_THREE_COMPONENT);
+   nir_def *first_texel =
+      nir_ushr_imm(b, layout, KK_TEXEL_BUFFER_FIRST_SHIFT);
 
    if (tex->op == nir_texop_txs) {
       b->cursor = nir_after_instr(&tex->instr);
-      nir_def *size = &tex->def;
-      nir_def *res = nir_bcsel(b, rgb32, nir_udiv_imm(b, size, 3), size);
-      nir_def_rewrite_uses_after(size, res);
+      nir_def *size = nir_isub(b, &tex->def,
+                               nir_u2uN(b, first_texel, tex->def.bit_size));
+      nir_def *res = nir_bcsel(b, three, nir_udiv_imm(b, size, 3), size);
+      nir_def_rewrite_uses_after(&tex->def, res);
       return;
    }
 
@@ -798,12 +825,15 @@ lower_rgb32_texel_buffer(nir_builder *b, nir_tex_instr *tex,
    unsigned n = tex->def.num_components, bits = tex->def.bit_size;
 
    ctx->added_control_flow = true;
-   nir_push_if(b, rgb32);
+   nir_push_if(b, three);
    nir_def *comps[4];
    {
-      /* An index past the last element stays past it after the multiply. */
+      /* An index past the last element stays past it after the multiply and
+       * the at most KK_MIN_TEXEL_BUFFER_ALIGNMENT + 2 added to it. */
+      nir_def *element = nir_umin_imm(
+         b, coord, (UINT32_MAX - KK_MIN_TEXEL_BUFFER_ALIGNMENT) / 3 - 1);
       nir_def *first =
-         nir_imul_imm(b, nir_umin_imm(b, coord, UINT32_MAX / 3 - 1), 3);
+         nir_iadd(b, nir_imul_imm(b, element, 3), first_texel);
       for (unsigned c = 0; c < 3; c++) {
          nir_def *index = nir_iadd_imm(b, first, c);
          nir_tex_instr *part =
@@ -819,8 +849,10 @@ lower_rgb32_texel_buffer(nir_builder *b, nir_tex_instr *tex,
    }
    nir_def *rgb = nir_vec(b, comps, n);
    nir_push_else(b, NULL);
+   nir_def *index = nir_uadd_sat(b, coord, first_texel);
    nir_tex_instr *whole =
       nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   whole->src[coord_idx].src = nir_src_for_ssa(index);
    nir_builder_instr_insert(b, &whole->instr);
    nir_pop_if(b, NULL);
 
@@ -1041,7 +1073,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
       lower_precise_bilinear(b, tex, nir_src_as_deref(nir_src_for_ssa(texture)),
                               nir_src_as_deref(nir_src_for_ssa(sampler)), ctx);
    } else {
-      lower_rgb32_texel_buffer(b, tex, nir_src_as_deref(nir_src_for_ssa(texture)),
+      lower_texel_buffer_layout(b, tex, nir_src_as_deref(nir_src_for_ssa(texture)),
                                ctx);
    }
 

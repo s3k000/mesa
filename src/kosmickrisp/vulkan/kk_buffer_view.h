@@ -23,8 +23,10 @@ struct kk_buffer_view {
    struct vk_buffer_view vk;
    mtl_texture *mtl_texel_buffer_handle;
    uint64_t texel_buffer_gpu_id;
-   /* An RGB32 view held as R32, see kk_texel_buffer_descriptor. */
-   bool rgb32;
+   /* A three component view held as one component, and the texels of the
+    * texture before the view's first: see kk_texel_buffer_descriptor. */
+   bool three_component;
+   uint8_t first_texel;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer_view, vk.base, VkBufferView,

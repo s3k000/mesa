@@ -20,18 +20,31 @@
 
 #include "vk_format.h"
 
-/* The R32 format an RGB32 texel buffer is held in on a GPU without the 96-bit
- * texel buffer formats, or PIPE_FORMAT_NONE.
+/* The format of one component of a three component texel buffer format, or
+ * PIPE_FORMAT_NONE. A view can be held in it, three texels an element.
  */
 static enum pipe_format
-kk_rgb32_texel_buffer_format(const struct kk_physical_device *pdev,
-                             enum pipe_format p_format)
+kk_texel_buffer_component_format(enum pipe_format p_format)
 {
-   const struct kk_va_format *format = kk_get_va_format(p_format);
-   if (!format || pdev->info.gpu_apple_family >= format->gpu_family)
-      return PIPE_FORMAT_NONE;
-
    switch (p_format) {
+   case PIPE_FORMAT_R8G8B8_UNORM:
+      return PIPE_FORMAT_R8_UNORM;
+   case PIPE_FORMAT_R8G8B8_SNORM:
+      return PIPE_FORMAT_R8_SNORM;
+   case PIPE_FORMAT_R8G8B8_UINT:
+      return PIPE_FORMAT_R8_UINT;
+   case PIPE_FORMAT_R8G8B8_SINT:
+      return PIPE_FORMAT_R8_SINT;
+   case PIPE_FORMAT_R16G16B16_UNORM:
+      return PIPE_FORMAT_R16_UNORM;
+   case PIPE_FORMAT_R16G16B16_SNORM:
+      return PIPE_FORMAT_R16_SNORM;
+   case PIPE_FORMAT_R16G16B16_UINT:
+      return PIPE_FORMAT_R16_UINT;
+   case PIPE_FORMAT_R16G16B16_SINT:
+      return PIPE_FORMAT_R16_SINT;
+   case PIPE_FORMAT_R16G16B16_FLOAT:
+      return PIPE_FORMAT_R16_FLOAT;
    case PIPE_FORMAT_R32G32B32_FLOAT:
       return PIPE_FORMAT_R32_FLOAT;
    case PIPE_FORMAT_R32G32B32_UINT:
@@ -41,6 +54,21 @@ kk_rgb32_texel_buffer_format(const struct kk_physical_device *pdev,
    default:
       return PIPE_FORMAT_NONE;
    }
+}
+
+/* The R32 format an RGB32 texel buffer is held in on a GPU without the 96-bit
+ * texel buffer formats, or PIPE_FORMAT_NONE.
+ */
+static enum pipe_format
+kk_rgb32_texel_buffer_format(const struct kk_physical_device *pdev,
+                             enum pipe_format p_format)
+{
+   const struct kk_va_format *format = kk_get_va_format(p_format);
+   if (!format || pdev->info.gpu_apple_family >= format->gpu_family ||
+       util_format_get_blocksize(p_format) != 12)
+      return PIPE_FORMAT_NONE;
+
+   return kk_texel_buffer_component_format(p_format);
 }
 
 VkFormatFeatureFlags2
@@ -114,14 +142,30 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
 
+   struct kk_buffer *buffer =
+      container_of(view->vk.buffer, struct kk_buffer, vk);
+
+   /* Metal takes a texel buffer at KK_MIN_TEXEL_BUFFER_ALIGNMENT only, Vulkan
+    * programs may place one at any texel. The texture starts at the aligned
+    * offset below, the shader adds the texels in between. */
+   uint64_t mtl_offset_B = kk_buffer_mtl_offset(buffer, view->vk.offset);
+   const uint32_t skip_B = mtl_offset_B % KK_MIN_TEXEL_BUFFER_ALIGNMENT;
+   mtl_offset_B -= skip_B;
+
    enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
    uint32_t width_px = view->vk.elements;
-   enum pipe_format rgb32_as = kk_rgb32_texel_buffer_format(pdev, p_format);
-   if (rgb32_as != PIPE_FORMAT_NONE) {
-      p_format = rgb32_as;
+   enum pipe_format component = kk_rgb32_texel_buffer_format(pdev, p_format);
+   /* The aligned offset need not be a multiple of three components away. */
+   if (skip_B)
+      component = kk_texel_buffer_component_format(p_format);
+   if (component != PIPE_FORMAT_NONE) {
+      p_format = component;
       width_px *= 3u;
-      view->rgb32 = true;
+      view->three_component = true;
    }
+   assert(skip_B % util_format_get_blocksize(p_format) == 0);
+   view->first_texel = skip_B / util_format_get_blocksize(p_format);
+   width_px += view->first_texel;
    const struct kk_va_format *supported_format = kk_get_va_format(p_format);
 
    /* If we reached here, we support reading at least */
@@ -153,13 +197,10 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
             .blue = supported_format->unswizzle.blue,
             .alpha = supported_format->unswizzle.alpha,
          },
-      .linear_stride_B = view->vk.range,
+      .linear_stride_B = view->vk.range + skip_B,
    };
-   struct kk_buffer *buffer =
-      container_of(view->vk.buffer, struct kk_buffer, vk);
    view->mtl_texel_buffer_handle = mtl_new_texture_with_descriptor_linear(
-      buffer->metal.handle, &layout,
-      kk_buffer_mtl_offset(buffer, view->vk.offset));
+      buffer->metal.handle, &layout, mtl_offset_B);
    if (!view->mtl_texel_buffer_handle) {
       vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);

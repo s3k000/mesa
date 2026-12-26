@@ -735,7 +735,9 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
 #endif
       } else {
          assert(view->mtl_texel_buffer_handle);
-         desc.rgb32 = view->rgb32;
+         desc.layout =
+            (view->three_component ? KK_TEXEL_BUFFER_THREE_COMPONENT : 0u) |
+            ((uint32_t)view->first_texel << KK_TEXEL_BUFFER_FIRST_SHIFT);
 #if KK_PVG
          uint64_t gpu_id = pvg_get_or_place_tex_id(&view->texel_buffer_gpu_id,
                                                    view->mtl_texel_buffer_handle);

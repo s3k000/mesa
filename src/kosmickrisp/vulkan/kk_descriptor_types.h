@@ -62,6 +62,9 @@ static_assert(sizeof(struct kk_storage_image_descriptor) ==
                  (KK_SPARSE_R64 ? 32 : KK_SHADER_2D_VIEW_OF_3D ? 16 : 8),
               "kk_storage_image_descriptor has no holes");
 
+#define KK_TEXEL_BUFFER_THREE_COMPONENT 0x1u
+#define KK_TEXEL_BUFFER_FIRST_SHIFT     8u
+
 /* Uniform and storage texel buffers. The texture comes first, as in the
  * image descriptors.
  */
@@ -71,11 +74,14 @@ struct kk_texel_buffer_descriptor {
       uint64_t r64_address;
    };
 
-   /* Non-zero for an RGB32 view on a GPU without the 96-bit texel buffer
-    * formats (before Apple 11): the texture is the R32 format of the same
-    * type, three texels an element. See kk_nir_lower_descriptors.c.
+   /* KK_TEXEL_BUFFER_THREE_COMPONENT for a three component view held in the
+    * format of one component, three texels an element: RGB32 on a GPU without
+    * the 96-bit texel buffer formats (before Apple 11), and any such format at
+    * an offset Metal does not take. From KK_TEXEL_BUFFER_FIRST_SHIFT up, the
+    * texels of the texture that lie before the view, whose offset Metal needs
+    * more aligned than Vulkan's users have it. See kk_nir_lower_descriptors.c.
     */
-   uint32_t rgb32;
+   uint32_t layout;
    uint32_t r64_elements;
 #if KK_SPARSE_R64
    struct kk_sparse_descriptor sparse;
