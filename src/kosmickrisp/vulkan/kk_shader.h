@@ -263,6 +263,9 @@ uint32_t kk_nir_spill_mesh_outputs(nir_shader *task, nir_shader *mesh, nir_shade
 bool kk_nir_lower_poly(struct nir_shader *nir);
 bool kk_nir_lower_null_images(nir_shader *nir);
 
+/* DenormFlushToZero of 32-bit floats, to run before any optimization. */
+bool kk_nir_lower_denorm_flush(nir_shader *nir);
+
 bool kk_nir_lower_textures(nir_shader *nir);
 
 bool kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask);

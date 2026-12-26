@@ -183,6 +183,8 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
       container_of(vk_pdev, struct kk_physical_device, vk);
    struct kk_instance *instance = kk_physical_device_instance(pdev);
 
+   NIR_PASS(_, nir, kk_nir_lower_denorm_flush);
+
    /* Gather info before preprocess_nir but after some general lowering, so
     * inputs_read and system_values_read are accurately set.
     */

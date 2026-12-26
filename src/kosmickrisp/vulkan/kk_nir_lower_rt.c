@@ -163,6 +163,7 @@ kk_rt_preprocess_stage(struct kk_device *dev, nir_shader *nir,
    /* Reserve [0..KK_RT_FRAME_HEADER_SIZE) before any pass allocates scratch. */
    nir->scratch_size = MAX2(nir->scratch_size, KK_RT_FRAME_HEADER_SIZE);
 
+   NIR_PASS(_, nir, kk_nir_lower_denorm_flush);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
    msl_preprocess_nir(nir);
