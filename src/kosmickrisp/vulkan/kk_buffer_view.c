@@ -56,16 +56,18 @@ kk_texel_buffer_component_format(enum pipe_format p_format)
    }
 }
 
-/* The R32 format an RGB32 texel buffer is held in on a GPU without the 96-bit
- * texel buffer formats, or PIPE_FORMAT_NONE.
+/* The format of one component if a view of p_format has to be held in it at any
+ * offset, or PIPE_FORMAT_NONE: on a GPU without the three component texel
+ * buffer formats, and with Kosmodrom, whose helper has none in its table and
+ * gives up the context that names one.
  */
 static enum pipe_format
-kk_rgb32_texel_buffer_format(const struct kk_physical_device *pdev,
-                             enum pipe_format p_format)
+kk_held_as_component_format(const struct kk_physical_device *pdev,
+                            enum pipe_format p_format)
 {
    const struct kk_va_format *format = kk_get_va_format(p_format);
-   if (!format || pdev->info.gpu_apple_family >= format->gpu_family ||
-       util_format_get_blocksize(p_format) != 12)
+   if (!format ||
+       (!KK_REMOTE && pdev->info.gpu_apple_family >= format->gpu_family))
       return PIPE_FORMAT_NONE;
 
    return kk_texel_buffer_component_format(p_format);
@@ -107,8 +109,8 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
    /* RGB32 for reading only, three R32 texels an element (GL's
     * ARB_texture_buffer_object_rgb32 and OES_texture_buffer ask for it).
     */
-   if (KK_PVG_TEXEL_BUFFERS &&
-       kk_rgb32_texel_buffer_format(pdev, p_format) != PIPE_FORMAT_NONE)
+   if (KK_PVG_TEXEL_BUFFERS && util_format_get_blocksize(p_format) == 12 &&
+       kk_held_as_component_format(pdev, p_format) != PIPE_FORMAT_NONE)
       features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
 
    if (kk_vbo_supports_format(p_format))
@@ -154,7 +156,7 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
 
    enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
    uint32_t width_px = view->vk.elements;
-   enum pipe_format component = kk_rgb32_texel_buffer_format(pdev, p_format);
+   enum pipe_format component = kk_held_as_component_format(pdev, p_format);
    /* The aligned offset need not be a multiple of three components away. */
    if (skip_B)
       component = kk_texel_buffer_component_format(p_format);
