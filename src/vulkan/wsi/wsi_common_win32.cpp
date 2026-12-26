@@ -114,6 +114,8 @@ struct wsi_win32_swapchain {
    uint64_t                     flip_sequence;
    VkResult                     status;
    VkExtent2D                 extent;
+   /* The window's inside when the swapchain was made */
+   VkExtent2D                 window_extent;
    HWND wnd;
    HDC chain_dc;
    bool is_d3d11;
@@ -1213,6 +1215,34 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    return VK_SUCCESS;
 }
 
+static VkExtent2D
+wsi_win32_window_extent(HWND wnd)
+{
+   RECT rect;
+   if (!GetClientRect(wnd, &rect))
+      return {0, 0};
+   return {(uint32_t)(rect.right - rect.left),
+           (uint32_t)(rect.bottom - rect.top)};
+}
+
+/* DirectComposition shows the pictures at their own size in a window that has
+ * grown or shrunk since. Programs find out from this alone, as vkd3d-proton
+ * does. One that wants another size than the window's is left in peace, and a
+ * minimized window has none.
+ */
+static VkResult
+wsi_win32_check_window(const struct wsi_win32_swapchain *chain, VkResult result)
+{
+   if (result != VK_SUCCESS)
+      return result;
+   const VkExtent2D now = wsi_win32_window_extent(chain->surface->base.hwnd);
+   if (!now.width || !now.height ||
+       (now.width == chain->window_extent.width &&
+        now.height == chain->window_extent.height))
+      return VK_SUCCESS;
+   return VK_SUBOPTIMAL_KHR;
+}
+
 static VkResult
 wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                         uint32_t image_index,
@@ -1226,7 +1256,8 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    assert(image->state == WSI_IMAGE_DRAWING);
 
    if (chain->dxgi)
-      return wsi_win32_queue_present_dxgi(chain, image, present_id, damage);
+      return wsi_win32_check_window(
+         chain, wsi_win32_queue_present_dxgi(chain, image, present_id, damage));
 
    char *ptr = (char *)image->base.cpu_map;
    char *dptr = (char *)image->sw.ppvBits;
@@ -1465,6 +1496,7 @@ wsi_win32_surface_create_swapchain(
    chain->status = VK_SUCCESS;
 
    chain->surface = surface;
+   chain->window_extent = wsi_win32_window_extent(surface->base.hwnd);
 
    if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
