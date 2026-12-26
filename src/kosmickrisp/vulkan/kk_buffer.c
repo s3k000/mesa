@@ -8,6 +8,7 @@
 #include "kk_buffer.h"
 
 #include "kk_bo.h"
+#include "kk_acceleration.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
@@ -239,6 +240,9 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    if (!buffer)
       return;
 
+#if KK_RAY_QUERY
+   kk_as_forget_input(dev, buffer);
+#endif
    if (buffer->metal.handle)
       mtl_release(buffer->metal.handle);
    kk_buffer_give_pages(dev, buffer);
@@ -396,6 +400,9 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
    buffer->vk.device_address = gpu_addr + buffer->metal.offset;
+#if KK_RAY_QUERY
+   kk_as_note_input(dev, buffer);
+#endif
 #if !KK_REMOTE
    /* We need Metal to give us a CPU mapping so it correctly captures the
     * data in the GPU debugger... */

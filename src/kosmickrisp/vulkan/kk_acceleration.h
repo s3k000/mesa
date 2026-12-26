@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+struct kk_buffer;
 struct kk_cmd_buffer;
 struct kk_device;
 struct vk_properties;
@@ -19,6 +20,9 @@ void kk_as_device_finish(struct kk_device *dev);
 uint64_t kk_as_resource_id(VkAccelerationStructureKHR handle);
 uint64_t kk_as_query_sbt_addr(struct kk_device *dev);
 uint64_t kk_as_cmd_use_sbt_dir(struct kk_cmd_buffer *cmd);
+/* A buffer that builds may read got its address, or is about to go. */
+void kk_as_note_input(struct kk_device *dev, struct kk_buffer *buffer);
+void kk_as_forget_input(struct kk_device *dev, struct kk_buffer *buffer);
 void kk_as_track_buffer_copy(struct kk_cmd_buffer *cmd, uint64_t src_va,
                              uint64_t dst_va, uint64_t size);
 #endif
