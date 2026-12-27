@@ -87,7 +87,7 @@
  * take ids below the context's values_count (K_CTX_OPEN, KOSM_VALUES_DEFAULT);
  * the low range is "values and stream-named objects": pipelines and
  * depth-stencil states take low ids too, for the 4-byte stream forms, and
- * leave their value slots unused;
+ * leave their value slots unused, but for KOSM_CP_TELL (kosm_records.h);
  * when none is left the guest fails the create with
  * VK_ERROR_OUT_OF_DEVICE_MEMORY. */
 #define KOSM_ID_NONE       0u

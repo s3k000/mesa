@@ -1157,7 +1157,8 @@ crashes the helper.
   only when read; under Kosmodrom each texture, view and sampler takes one at creation. When none is
   left, the guest fails the create with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (no record is written).
   The low range is "values and stream-named objects": pipelines and depth-stencil states take low
-  ids too, so that streams name them in the 4-byte forms; their value slots stay unused.
+  ids too, so that streams name them in the 4-byte forms; their value slots stay unused, but for a
+  compute pipeline whose guest wants to be told when it is built (section 8).
 - Objects the helper makes: textures, views, samplers, libraries, functions, render and compute
   pipelines, depth-stencil states, argument tables, fences, events, shared events, counter heaps.
   Everything else at the seam is guest-only: buffers (region + offset), heaps (ranges of regions),
@@ -1618,12 +1619,14 @@ value slot is written only after its object exists).
   `kosm_create_compute_pipeline_tell`: two words longer, a `serial` that is not 0 and a `pad` that is.
   When the build has ended, found in the archive or not, the helper writes the value slot at the
   pipeline's id: `value` 1 and `status` 0, or if Metal refused it `value` 0 and `status`
-  `KOSM_ERR_METAL`; then `serial`, with release, and bumps `values_seq`. From then on an encode
+  `KOSM_ERR_METAL`; then `serial`, with release, bumps `values_seq` and raises the interrupt for
+  `KOSM_WAIT_VALUE`. From then on an encode
   thread that takes the pipeline does not wait. After the `DESTROY` of the id nothing is written:
   the id may be a texture's by then, whose resource id lies in that slot. Until then the slot is the
   pipeline's: a guest that names it for a size or a token as well gets one of the two or a mix. With `arg` 0 the record is
-  the short one and nothing is written. `arg` 2 is reserved for a build that nobody waits for soon;
-  the helper refuses it.
+  the short one and nothing is written. `arg` 2 is reserved for a build that nobody waits for soon.
+  Refused are an id at or above `values_count` (`KOSM_ERR_ID`), a `serial` of 0 (`KOSM_ERR_RANGE`),
+  and a `pad`, a length or another `arg` that is not as said here (`KOSM_ERR_OP`).
 - **Failed:** a pipeline or library Metal refuses is logged, its draws are skipped, `refusals` is
   counted; the context stays `OK` (Vulkan has no way back to a create call that returned).
   When one shader crashes Metal's compiler service, the builds beside it fail too and Metal keeps

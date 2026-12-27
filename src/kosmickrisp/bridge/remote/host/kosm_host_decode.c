@@ -2858,7 +2858,9 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
          FIXED(struct kosm_create_compute_pipeline_tell);
          const struct kosm_create_compute_pipeline_tell *r = (const void *)rec;
          const uint32_t serial = r->serial;
-         if (!serial || r->pad)
+         if (r->pad)
+            return KOSM_ERR_OP;
+         if (!serial)
             return KOSM_ERR_RANGE;
          return create_compute_pipeline(c, &r->base, serial, pos);
       }

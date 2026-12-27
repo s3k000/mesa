@@ -101,7 +101,7 @@ ry_one_slot(struct kh_ctx *c)
 
 /* A record the helper must not take. */
 static void
-ry_refused(const char *what, uint32_t words, uint32_t arg, uint32_t id, uint32_t serial, uint32_t pad)
+ry_refused(const char *what, uint32_t words, uint32_t arg, uint32_t id, uint32_t serial, uint32_t pad, uint32_t err)
 {
    struct kh_ctx *c = ctx_open_at(RY_CTX, RY_GPA, ++ry_serial, 256u << 10);
    ry_kernel(100, "void");
@@ -113,6 +113,8 @@ ry_refused(const char *what, uint32_t words, uint32_t arg, uint32_t id, uint32_t
    printf("ready: %s: %s\n", what, ctx_dead(c) ? "refused" : "TAKEN");
    if (!ctx_dead(c))
       fail("ready: a wrong record was taken");
+   if (c->hdr->error != err)
+      fail("ready: refused with another error");
    ctx_close_at(RY_CTX, ry_serial);
 }
 
@@ -278,11 +280,12 @@ test_ready(void)
    puts("ready: a closed context hears nothing");
 
    const uint32_t words = KOSM_WORDS(struct kosm_create_compute_pipeline_tell);
-   ry_refused("serial 0", words, KOSM_CP_TELL, 250, 0, 0);
-   ry_refused("something in pad", words, KOSM_CP_TELL, 250, 1, 1);
-   ry_refused("the short record", words - 2, KOSM_CP_TELL, 250, 1, 0);
-   ry_refused("the long record without the asking", words, 0, 250, 1, 0);
-   ry_refused("another arg", words - 2, 2, 250, 1, 0);
+   ry_refused("serial 0", words, KOSM_CP_TELL, 250, 0, 0, KOSM_ERR_RANGE);
+   ry_refused("something in pad", words, KOSM_CP_TELL, 250, 1, 1, KOSM_ERR_OP);
+   ry_refused("the short record", words - 2, KOSM_CP_TELL, 250, 1, 0, KOSM_ERR_OP);
+   ry_refused("the long record without the asking", words, 0, 250, 1, 0, KOSM_ERR_OP);
+   ry_refused("another arg", words - 2, 2, 250, 1, 0, KOSM_ERR_OP);
+   ry_refused("an id without a slot", words, KOSM_CP_TELL, 1024, 1, 0, KOSM_ERR_ID);
 
    ry_bad_function("a function that is not there", "nothing");
    ry_bad_function("a function that is no kernel", "vs");
