@@ -721,6 +721,10 @@ kk_CmdTraceRaysKHR(
 
    uint64_t stack_base = 0;
    if (!pipeline->inline_calls) {
+#if KK_REMOTE
+      if (!kk_cmd_ensure_mesh_replay_event(cmd))
+         return;
+#endif
       stack_base = kk_rt_ensure_scratch(cmd, dispatched_workers * stack_stride);
       if (unlikely(!stack_base))
          return;
@@ -802,6 +806,11 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    }
 
    cmd->rt_used = true;
+#if KK_REMOTE
+   /* The size and the tables are put into the commands' own memory. */
+   if (!kk_cmd_ensure_mesh_replay_event(cmd))
+      return;
+#endif
 
    uint32_t stack_stride = 0;
    uint32_t max_workers = 0;

@@ -51,6 +51,7 @@ static uint32_t family;
 static bool plain;
 
 #define PROCS(X)                                                               \
+   X(GetAccelerationStructureBuildSizesKHR)                                    \
    X(CreateAccelerationStructureKHR)                                           \
    X(DestroyAccelerationStructureKHR)                                          \
    X(GetAccelerationStructureDeviceAddressKHR)                                 \
@@ -715,6 +716,57 @@ case_max_vertex(void)
    buf_free(&out), buf_free(&low);
 }
 
+/* The size a program is told is that of what is there, not of the driver's
+ * storage, which grows in steps */
+static void
+case_size(void)
+{
+   const VkQueryType type = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR;
+   struct as blas = as_new(1 << 20), a = as_new(4 << 20), b = as_new(4 << 20);
+   struct input tri = triangles(1, 0);
+   VkQueryPool qa = queries(type), qb = queries(type);
+   VkCommandBuffer cmd = begin();
+   build(cmd, &tri, &blas, NULL);
+   run(cmd);
+   static const uint32_t counts[] = {1000, 1100, 10};
+   for (int i = 0; i < 3; i++) {
+      struct input in = instances(counts[i], blas.addr, 0, 1);
+      VkAccelerationStructureBuildSizesInfoKHR sizes = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+      const VkAccelerationStructureGeometryKHR g = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+         .geometry.instances.sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+      const VkAccelerationStructureBuildGeometryInfoKHR info = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+         .flags = ALL_FLAGS,
+         .geometryCount = 1,
+         .pGeometries = &g};
+      pGetAccelerationStructureBuildSizesKHR(
+         dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info,
+         &counts[i], &sizes);
+      cmd = begin();
+      build(cmd, &in, &a, NULL);
+      copy(cmd, &a, &b, false);
+      ask(cmd, &a, qa, type);
+      ask(cmd, &b, qb, type);
+      run(cmd);
+      const uint64_t built = answer(qa), cloned = answer(qb);
+      CHECK(built == sizes.accelerationStructureSize && cloned == built,
+            "%u instances: %llu bytes, its clone %llu, expected %llu", counts[i],
+            (unsigned long long)built, (unsigned long long)cloned,
+            (unsigned long long)sizes.accelerationStructureSize);
+      input_free(&in);
+   }
+   vkDestroyQueryPool(dev, qa, NULL);
+   vkDestroyQueryPool(dev, qb, NULL);
+   input_free(&tri);
+   as_free(&blas), as_free(&a), as_free(&b);
+}
+
 static void
 setup(void)
 {
@@ -739,8 +791,14 @@ setup(void)
    vkGetPhysicalDeviceQueueFamilyProperties(pdev, &families, &qp);
    family = 0;
 
+   VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR m1 = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR,
+      .rayTracingMaintenance1 = VK_TRUE,
+   };
    VkPhysicalDeviceRayQueryFeaturesKHR rq = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+      .pNext = &m1,
       .rayQuery = VK_TRUE,
    };
    VkPhysicalDeviceAccelerationStructureFeaturesKHR as = {
@@ -772,13 +830,14 @@ setup(void)
    };
    const char *exts[] = {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
                          VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-                         VK_KHR_RAY_QUERY_EXTENSION_NAME};
+                         VK_KHR_RAY_QUERY_EXTENSION_NAME,
+                         VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME};
    const VkDeviceCreateInfo di = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f2,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qi,
-      .enabledExtensionCount = 3,
+      .enabledExtensionCount = 4,
       .ppEnabledExtensionNames = exts,
    };
    VK(vkCreateDevice(pdev, &di, NULL, &dev));
@@ -828,6 +887,7 @@ main(int argc, char **argv)
       {"compact-update", case_compact_update}, {"reversed", case_reversed},
       {"again", case_again},                   {"threads", case_threads},
       {"alternate", case_alternate},           {"max-vertex", case_max_vertex},
+      {"size", case_size},
    };
    const char *name = argc > 1 ? argv[1] : "";
    setvbuf(stdout, NULL, _IONBF, 0);

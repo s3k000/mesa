@@ -696,6 +696,12 @@ kk_grid_is_indirect(struct kk_grid grid)
    return grid.mode != KK_GRID_DIRECT;
 }
 
+#if KK_REMOTE
+/* For commands with memory of their own that the GPU writes: a submission of
+ * them waits for the last one, if there may be two at once. */
+bool kk_cmd_ensure_mesh_replay_event(struct kk_cmd_buffer *cmd);
+#endif
+
 void kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
                          bool pre_gfx, enum libkk_program idx, void *data,
                          size_t data_size);
