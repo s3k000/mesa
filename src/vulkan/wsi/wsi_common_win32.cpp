@@ -114,8 +114,6 @@ struct wsi_win32_swapchain {
    uint64_t                     flip_sequence;
    VkResult                     status;
    VkExtent2D                 extent;
-   /* The window's inside when the swapchain was made */
-   VkExtent2D                 window_extent;
    HWND wnd;
    HDC chain_dc;
    bool is_d3d11;
@@ -1246,30 +1244,23 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    return VK_SUCCESS;
 }
 
-static VkExtent2D
-wsi_win32_window_extent(HWND wnd)
-{
-   RECT rect;
-   if (!GetClientRect(wnd, &rect))
-      return {0, 0};
-   return {(uint32_t)(rect.right - rect.left),
-           (uint32_t)(rect.bottom - rect.top)};
-}
-
 /* DirectComposition shows the pictures at their own size in a window that has
- * grown or shrunk since. Programs find out from this alone, as vkd3d-proton
- * does. One that wants another size than the window's is left in peace, and a
- * minimized window has none.
+ * another. Programs find out from this alone, as vkd3d-proton does, and as on
+ * X11 they are told for as long as the sizes differ. A minimized window has
+ * none.
  */
 static VkResult
 wsi_win32_check_window(const struct wsi_win32_swapchain *chain, VkResult result)
 {
    if (result != VK_SUCCESS)
       return result;
-   const VkExtent2D now = wsi_win32_window_extent(chain->surface->base.hwnd);
-   if (!now.width || !now.height ||
-       (now.width == chain->window_extent.width &&
-        now.height == chain->window_extent.height))
+   RECT rect;
+   if (!GetClientRect(chain->surface->base.hwnd, &rect))
+      return VK_ERROR_SURFACE_LOST_KHR;
+   const uint32_t width = (uint32_t)(rect.right - rect.left);
+   const uint32_t height = (uint32_t)(rect.bottom - rect.top);
+   if (!width || !height ||
+       (width == chain->extent.width && height == chain->extent.height))
       return VK_SUCCESS;
    return VK_SUBOPTIMAL_KHR;
 }
@@ -1313,7 +1304,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    wsi_win32_set_image_idle(chain, image);
    wsi_win32_signal_present_id(chain, present_id, chain->status);
 
-   return chain->status;
+   return wsi_win32_check_window(chain, chain->status);
 }
 
 /* Flip-model swapchains can't have sRGB formats, but sRGB views of their
@@ -1531,7 +1522,6 @@ wsi_win32_surface_create_swapchain(
    chain->status = VK_SUCCESS;
 
    chain->surface = surface;
-   chain->window_extent = wsi_win32_window_extent(surface->base.hwnd);
 
    if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
