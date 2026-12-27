@@ -166,13 +166,16 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    assert(skip_B % util_format_get_blocksize(p_format) == 0);
    view->first_texel = skip_B / util_format_get_blocksize(p_format);
    /* D3D12 has no limit for the elements of a view, and the helper gives up a
-    * context that asks for more than Metal takes. Whole elements are left out:
-    * the shader takes the size from the width. */
+    * context that asks for more than Metal takes, or for rows whose bytes 32
+    * bits do not count. Whole elements are left out: the shader takes the size
+    * from the width. */
+   const uint32_t texel_B = util_format_get_blocksize(p_format);
    const uint32_t texels = view->three_component ? 3u : 1u;
-   const uint32_t elements =
-      MIN2(view->vk.elements,
-           (KK_MAX_TEXEL_BUFFER_WIDTH - view->first_texel) / texels);
-   const uint32_t width_px = view->first_texel + elements * texels;
+   const uint32_t max_width_px =
+      MIN2(KK_MAX_TEXEL_BUFFER_WIDTH, UINT32_MAX / texel_B);
+   const uint64_t elements =
+      MIN2(view->vk.elements, (max_width_px - view->first_texel) / texels);
+   const uint32_t width_px = view->first_texel + (uint32_t)elements * texels;
    const struct kk_va_format *supported_format = kk_get_va_format(p_format);
 
    /* If we reached here, we support reading at least */
@@ -204,7 +207,7 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
             .blue = supported_format->unswizzle.blue,
             .alpha = supported_format->unswizzle.alpha,
          },
-      .linear_stride_B = view->vk.range + skip_B,
+      .linear_stride_B = width_px * texel_B,
    };
    view->mtl_texel_buffer_handle = mtl_new_texture_with_descriptor_linear(
       buffer->metal.handle, &layout, mtl_offset_B);
