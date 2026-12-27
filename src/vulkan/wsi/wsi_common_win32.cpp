@@ -1491,8 +1491,19 @@ wsi_win32_surface_create_swapchain(
       { WSI_IMAGE_TYPE_CPU },
    };
 
-   bool supports_dxgi = wsi_win32_has_dxgi(wsi->wsi) &&
-                        wsi_win32_init_dxgi(wsi);
+   bool supports_dxgi = wsi_win32_has_dxgi(wsi->wsi);
+   if (supports_dxgi && !wsi_win32_init_dxgi(wsi)) {
+      /* GDI will do for a program that did not ask for what only DXGI has. */
+      supports_dxgi = false;
+      if (create_info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
+         u_cnd_monotonic_destroy(&chain->present_id_cond);
+         mtx_destroy(&chain->present_id_mutex);
+         u_cnd_monotonic_destroy(&chain->acquire_cond);
+         mtx_destroy(&chain->acquire_mutex);
+         vk_free(allocator, chain);
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+   }
    struct wsi_base_image_params *image_params = supports_dxgi ?
       &dxgi_image_params.base : &cpu_image_params.base;
 
@@ -1583,14 +1594,21 @@ fail:
 extern "C" void *
 wsi_win32_load_system_library(const char *name)
 {
-   char path[MAX_PATH];
-   UINT len = GetSystemDirectoryA(path, sizeof(path));
-   if (!len || len + 1 + strlen(name) >= sizeof(path))
+   WCHAR path[MAX_PATH];
+   UINT len = GetSystemDirectoryW(path, MAX_PATH);
+   if (!len || len + 1 + strlen(name) >= MAX_PATH)
       return NULL;
 
-   path[len] = '\\';
-   strcpy(&path[len + 1], name);
-   return LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+   path[len++] = L'\\';
+   do {
+      path[len++] = (WCHAR)*name;
+   } while (*name++);
+
+   /* It stays loaded, whatever the program does with its own references. */
+   HMODULE module = NULL;
+   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, path, &module))
+      return module;
+   return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
 static IDXGIFactory4 *
