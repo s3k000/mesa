@@ -188,6 +188,9 @@ struct kosm_create_compute_pipeline_tell {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_create_compute_pipeline_tell) == 24,
                    "create compute pipeline tell");
+/* Beside KOSM_CP_TELL, with KOSM_FEATURE2_PIPELINE_LATER: nobody will wait for this
+ * pipeline soon. A large kernel without it is built at the higher priority at once. */
+#define KOSM_CP_LATER 2u
 
 struct kosm_stencil_face {
    uint8_t fail, depth_fail, pass; /* VkStencilOp */

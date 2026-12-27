@@ -2287,7 +2287,7 @@ kosm_host_start(const struct kosm_host_config *config)
    *rt = h->rt;
    if (h->rt.bytes)
       dp->caps.features2 |= KOSM_FEATURE2_RT_V2;
-   dp->caps.features2 |= KOSM_FEATURE2_PIPELINE_READY;
+   dp->caps.features2 |= KOSM_FEATURE2_PIPELINE_READY | KOSM_FEATURE2_PIPELINE_LATER;
    if (h->cfg.show_wait)
       dp->caps.features |= KOSM_FEATURE_SHOW_WAIT;
    if (h->cfg.hostmem_bytes > 0) {

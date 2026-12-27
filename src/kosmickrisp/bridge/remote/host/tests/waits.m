@@ -24,7 +24,7 @@ static int bad;
 /* A kernel that takes some tenths of a second, unlike all before. A library counts as large by the
  * bytes the guest sent, so that spaces make it one. */
 static struct kosm_host_pipeline *
-ask(bool large, unsigned length)
+ask_as(bool large, unsigned length, uint32_t arg)
 {
    static unsigned number;
    NSMutableString *s = [NSMutableString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -46,8 +46,14 @@ ask(bool large, unsigned length)
    MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
    fn.library = lib;
    fn.name = @"k";
-   struct kosm_create_compute_pipeline cp = {0};
+   struct kosm_create_compute_pipeline cp = {.hdr = arg << 16};
    return kosm_host_pipeline_compute(P, &cp, (__bridge void *)fn);
+}
+
+static struct kosm_host_pipeline *
+ask(bool large, unsigned length)
+{
+   return ask_as(large, length, 0);
 }
 
 /* A wait whose context closes after 60 ms. */
@@ -103,6 +109,35 @@ high(id<MTLDevice> device)
    printf("%s: high from the start, %llu raised of 0\n", built && !st.raised ? "PASS" : "FAIL",
           (unsigned long long)st.raised);
    return built && !st.raised;
+}
+
+/* A guest that is told waits itself. So its large kernels have the high priority from the start,
+ * unless they are for later: those are raised like the others. */
+static bool
+told(id<MTLDevice> device)
+{
+   P = kosm_host_pipelines_create((__bridge void *)device, "");
+   const struct { bool large; uint32_t arg, soon, raised; const char *what; } t[] = {
+      {true, KOSM_CP_TELL, 1, 0, "large"},
+      {true, KOSM_CP_TELL | KOSM_CP_LATER, 1, 1, "large, for later"},
+      {false, KOSM_CP_TELL, 1, 1, "small"},
+      {true, 0, 1, 2, "large, unasked"},
+   };
+   bool all = true;
+   for (unsigned i = 0; i < 4; i++) {
+      struct kosm_host_pipeline *pl = ask_as(t[i].large, 800, t[i].arg);
+      usleep(50000);
+      const bool built = kosm_host_pipeline_get(pl) != NULL;
+      struct kosm_host_pipeline_stats st;
+      kosm_host_pipelines_stats(P, &st);
+      const bool ok = built && st.soon == t[i].soon && st.raised == t[i].raised;
+      printf("%s: told of, %s: %llu high from the start, %llu raised so far\n", ok ? "PASS" : "FAIL", t[i].what,
+             (unsigned long long)st.soon, (unsigned long long)st.raised);
+      all = all && ok;
+      kosm_host_pipeline_release(pl);
+   }
+   kosm_host_pipelines_destroy(P);
+   return all;
 }
 
 /* So many large kernels at once, asked for and waited for, that a thread for each would be all
@@ -289,7 +324,7 @@ main(int argc, char **argv)
       kosm_host_pipelines_stats(P, &st);
       printf("%s: waits at any moment\n", all && !st.refused ? "PASS" : "FAIL");
       kosm_host_pipelines_destroy(P);
-      return !high(device) || !crowd(device) || !burst(device, argv[1]) ||
+      return !high(device) || !told(device) || !crowd(device) || !burst(device, argv[1]) ||
              !queue(device, argv[1], @"queue.mtl4archive", 0, 2, 3) ||
              !queue(device, argv[1], @"bytes.mtl4archive", 700 << 10, 3, 3) || bad || !all || st.refused;
    }

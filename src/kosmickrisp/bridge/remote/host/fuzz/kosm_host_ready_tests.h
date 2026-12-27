@@ -30,15 +30,37 @@ ry_kernel(uint32_t id, const char *type)
 }
 
 static uint32_t
-ry_ask(uint32_t id, uint32_t function)
+ry_ask_as(uint32_t id, uint32_t function, uint32_t arg)
 {
    const struct kosm_create_compute_pipeline_tell r = {
-      .base = {.hdr = KOSM_HDR(KOSM_OP_CREATE_COMPUTE_PIPELINE, KOSM_WORDS(r), KOSM_CP_TELL),
+      .base = {.hdr = KOSM_HDR(KOSM_OP_CREATE_COMPUTE_PIPELINE, KOSM_WORDS(r), arg),
                .id = id, .function = function, .max_threads = 64},
       .serial = ++ry_serial,
    };
    rput(RY_CTX, &r, sizeof(r));
    return r.serial;
+}
+
+static uint32_t
+ry_ask(uint32_t id, uint32_t function)
+{
+   return ry_ask_as(id, function, KOSM_CP_TELL);
+}
+
+/* What a guest that knows KOSM_CP_LATER sends, to a helper of before it, too. */
+static void
+ry_later(struct kh_ctx *c)
+{
+   const bool bit = H->dp->caps.features2 & KOSM_FEATURE2_PIPELINE_LATER;
+   for (uint32_t later = 0; later < 2; later++) {
+      const uint32_t id = 290 + later;
+      ry_kernel(160 + later * 2, "void");
+      const uint32_t s = ry_ask_as(id, 161 + later * 2, KOSM_CP_TELL | (later && bit ? KOSM_CP_LATER : 0));
+      WAIT("the word of a pipeline for later", ctx_dead(c) || ld32(&ry_slot(c, id)->serial) == s);
+      if (ctx_dead(c) || ry_slot(c, id)->value != 1 || ry_slot(c, id)->status)
+         fail("ready: a pipeline for later is not built");
+   }
+   printf("ready: also for later (%s)\n", bit ? "with its bit" : "the helper does not know it");
 }
 
 static void
@@ -260,6 +282,7 @@ test_ready(void)
    }
    puts("ready: a late build leaves the id's next owner alone");
 
+   ry_later(c);
    ry_one_slot(c);
    for (uint32_t k = 500; k < 516; k += 2)
       ry_kernel(k, "void");
@@ -284,7 +307,9 @@ test_ready(void)
    ry_refused("something in pad", words, KOSM_CP_TELL, 250, 1, 1, KOSM_ERR_OP);
    ry_refused("the short record", words - 2, KOSM_CP_TELL, 250, 1, 0, KOSM_ERR_OP);
    ry_refused("the long record without the asking", words, 0, 250, 1, 0, KOSM_ERR_OP);
-   ry_refused("another arg", words - 2, 2, 250, 1, 0, KOSM_ERR_OP);
+   ry_refused("later without the asking", words - 2, 2, 250, 1, 0, KOSM_ERR_OP);
+   ry_refused("the same with the long record", words, 2, 250, 1, 0, KOSM_ERR_OP);
+   ry_refused("another arg", words, 4 | KOSM_CP_TELL, 250, 1, 0, KOSM_ERR_OP);
    ry_refused("an id without a slot", words, KOSM_CP_TELL, 1024, 1, 0, KOSM_ERR_ID);
 
    ry_bad_function("a function that is not there", "nothing");

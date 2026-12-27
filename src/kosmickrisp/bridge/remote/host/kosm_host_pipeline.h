@@ -172,6 +172,7 @@ struct kosm_host_pipeline_stats {
    uint64_t archive_hits;       /* built pipelines an opened archive had */
    uint64_t archived;           /* built pipelines none had: into this process's */
    uint64_t again;              /* builds done a second time, after a crash of the compiler */
+   uint64_t soon;               /* large builds asked for at user-initiated: KOSM_CP_TELL without _LATER */
    uint64_t raised;             /* large builds already with the compiler that a waiter raised */
 };
 /* Set only by the harness (kosm_host_pipeline_alone.h). */

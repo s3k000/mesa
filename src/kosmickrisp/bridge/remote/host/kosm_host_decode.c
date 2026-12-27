@@ -2854,7 +2854,7 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
       FIXED(struct kosm_create_counter_heap);
       return create_counter_heap(c, (const void *)rec, arg);
    case KOSM_OP_CREATE_COMPUTE_PIPELINE:
-      if (arg == KOSM_CP_TELL) {
+      if (arg == KOSM_CP_TELL || arg == (KOSM_CP_TELL | KOSM_CP_LATER)) {
          FIXED(struct kosm_create_compute_pipeline_tell);
          const struct kosm_create_compute_pipeline_tell *r = (const void *)rec;
          const uint32_t serial = r->serial;
