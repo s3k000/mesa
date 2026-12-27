@@ -7,7 +7,7 @@ layout(set = 0, binding = 2, std430) buffer Out { uint o[]; };
 layout(location = 0) out vec4 c;
 void main() {
    const uint at = ((uint(gl_FragCoord.y) * 64 + uint(gl_FragCoord.x)) * 8 + number) * 6;
-   atomicAdd(o[at], gl_FrontFacing ? 1 : 65536);
+   atomicAdd(o[at], (gl_FrontFacing ? 1 : 65536) + (bitCount(gl_SampleMaskIn[0]) << 8)); /* and the samples covered */
    o[at + 1] = floatBitsToUint(smooth_xy.x);
    o[at + 2] = floatBitsToUint(smooth_xy.y);
    o[at + 3] = floatBitsToUint(straight);

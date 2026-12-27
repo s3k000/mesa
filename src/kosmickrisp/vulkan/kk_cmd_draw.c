@@ -987,7 +987,7 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
 }
 
 static void
-kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y)
+kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y, bool wide)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -1010,6 +1010,15 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y)
       size_t x1 = CLAMP(rect->offset.x + rect->extent.width, origin.x, end.x);
       size_t y0 = CLAMP(rect->offset.y, origin.y, end.y);
       size_t y1 = CLAMP(rect->offset.y + rect->extent.height, origin.y, end.y);
+      if (wide && i < dyn->vp.viewport_count) {
+         /* No more than the viewport the application has. */
+         const VkViewport *vp = &dyn->vp.viewports[i];
+         const float bottom = vp->y + vp->height;
+         x0 = CLAMP(floorf(vp->x), (float)x0, (float)x1);
+         x1 = CLAMP(ceilf(vp->x + vp->width), (float)x0, (float)x1);
+         y0 = CLAMP(floorf(MIN2(vp->y, bottom)), (float)y0, (float)y1);
+         y1 = CLAMP(ceilf(MAX2(vp->y, bottom)), (float)y0, (float)y1);
+      }
       size_t minx = MIN2(x0, x1);
       size_t miny = MIN2(y0, y1);
       size_t maxx = MAX2(x0, x1);
@@ -1036,6 +1045,13 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y)
       viewports[i].originY = vp->y + vp->height + bias_y;
       viewports[i].width = vp->width;
       viewports[i].height = -vp->height;
+      if (wide) { /* kk_conservative.h */
+         const double side = KK_CONSERVATIVE_WIDE * MAX2(vp->width, fabsf(vp->height));
+         viewports[i].originX = vp->x + (vp->width - side) * 0.5;
+         viewports[i].width = side;
+         viewports[i].height = vp->height < 0 ? side : -side;
+         viewports[i].originY = vp->y + (vp->height - viewports[i].height) * 0.5;
+      }
 
       if (dyn->rs.depth_clamp_enable ||
           vk_rasterization_state_depth_clip_enable(&dyn->rs)) {
@@ -1798,13 +1814,16 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       }
    }
 
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   const uint8_t conservative = vs ? vs->info.vs.conservative : 0;
+
    /* We enable raster discard by setting scissor to size (0, 0) */
    if (!(dyn->rs.rasterizer_discard_enable || gfx->is_cull_front_and_back) &&
        (IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
         IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_SCISSORS) ||
         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
         IS_DIRTY(RS_LINE_MODE) || IS_DIRTY(MS_RASTERIZATION_SAMPLES) ||
-        IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE))) {
+        IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE) || conservative != gfx->conservative)) {
       double bias_x = 0.0, bias_y = 0.0;
 #if KK_REMOTE
       /* At diamond boundaries Metal can give the shared pixel to the
@@ -1832,7 +1851,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
             bias_x = -subpixel;
       }
 #endif
-      kk_flush_vp_state(cmd, bias_x, bias_y);
+      kk_flush_vp_state(cmd, bias_x, bias_y, conservative == 2);
    }
 
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
@@ -1871,8 +1890,6 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
                                     : MTL_TRIANGLE_FILL_MODE_FILL);
    }
 
-   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-   const bool conservative = vs && vs->info.vs.conservative;
    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
        IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
        conservative != gfx->conservative) {
@@ -1896,8 +1913,12 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       gfx->conservative = conservative;
       if (conservative) {
          for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
-            desc->root.draw.viewport_size[i][0] = fabsf(dyn->vp.viewports[i].width);
-            desc->root.draw.viewport_size[i][1] = fabsf(dyn->vp.viewports[i].height);
+            const VkViewport *vp = &dyn->vp.viewports[i];
+            desc->root.draw.viewport_size[i][0] = fabsf(vp->width);
+            desc->root.draw.viewport_size[i][1] = fabsf(vp->height);
+            desc->root.draw.viewport_place[i][0] = vp->x + vp->width * 0.5f;
+            desc->root.draw.viewport_place[i][1] = vp->y + vp->height * 0.5f;
+            desc->root.draw.viewport_place[i][2] = vp->height < 0 ? -1 : 1;
          }
          desc->root.draw.conservative_flags =
             (clip ? KK_CONSERVATIVE_CLIP : 0) |
@@ -1930,6 +1951,12 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
                desc->root.draw.viewport_z_range[i * 2] = vp->minDepth;
                desc->root.draw.viewport_z_range[i * 2 + 1] = vp->maxDepth;
             }
+         }
+      }
+      if (conservative == 2) { /* the fragment shader has the depth */
+         for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
+            desc->root.draw.viewport_z_range[i * 2] = dyn->vp.viewports[i].minDepth;
+            desc->root.draw.viewport_z_range[i * 2 + 1] = dyn->vp.viewports[i].maxDepth;
          }
       }
       desc->root_dirty = true;

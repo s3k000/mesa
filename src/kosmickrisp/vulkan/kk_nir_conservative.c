@@ -9,7 +9,19 @@
  *
  * Within what the extension's limits say: triangles without area are culled,
  * points and lines are drawn as ever, a clip distance cuts at the pixels'
- * centres. Refused: several samples a pixel, mesh shaders, transform feedback.
+ * centres. Refused: mesh shaders and transform feedback.
+ *
+ * With several samples a pixel all of them are to be covered where the triangle
+ * touches the pixel. So more is drawn, as one triangle that a pixel is shaded for
+ * once, and the fragment shader leaves out the pixels that are not touched. The
+ * GPU cuts triangles at depth 0 and 1 as well, so this one is flat and the
+ * fragment shader has the triangle's depth, one for the pixel and without the
+ * depth bias. With forced early tests it cannot: then the depth is the triangle's,
+ * some pixels are shaded twice, and those left out have changed the depth.
+ *
+ * Where such a triangle's plane goes behind the eye within a pixel of its edge, w
+ * is held still from there on, a little before the edge with several samples: the
+ * depth and the varyings are not exact in those pixels.
  */
 #include "kk_shader.h"
 
@@ -62,8 +74,11 @@ struct state {
    struct varyings in;
    struct out out[NUM_TOTAL_VARYING_SLOTS][4];
    nir_variable *count;
+   uint8_t slot[5]; /* what the fragment shader needs with several samples */
+   nir_def *test[5];
    uint32_t flags;
    bool dynamic_clip, last_provokes, failed;
+   bool flat; /* the depth is the fragment shader's */
 };
 
 /* What the outputs of vertices hold is kept in variables. */
@@ -144,11 +159,23 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
                nir_u2u64(b, nir_imul_imm(b, port, 8))), .align_mul = 4);
    nir_def *flags = nir_imm_int(b, state->flags);
    if (state->dynamic_clip)
-      flags = nir_load_global_constant(
-         b, 1, 32, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, draw.conservative_flags)),
-         .align_mul = 4);
+      flags = nir_ior_imm(
+         b, nir_load_global_constant(
+            b, 1, 32, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, draw.conservative_flags)),
+            .align_mul = 4), state->flags & KK_CONSERVATIVE_SAMPLES);
    nir_def *planes = libkk_conservative_planes(b, p[0], p[1], p[2], size);
    nir_def *whole = libkk_conservative_corners(b, p[0], p[1], p[2], size, flags, planes);
+   nir_def *line = NULL, *place = NULL, *wide = NULL;
+   if (state->flags & KK_CONSERVATIVE_SAMPLES) {
+      nir_def *longer = nir_fmax(b, nir_channel(b, size, 0), nir_channel(b, size, 1));
+      wide = nir_fdiv(b, size, nir_fmul_imm(b, longer, KK_CONSERVATIVE_WIDE)); /* kk_flush_vp_state() */
+      place = nir_load_global_constant(
+         b, 4, 32,
+         nir_iadd(b, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, draw.viewport_place)),
+                  nir_u2u64(b, nir_imul_imm(b, port, 16))), .align_mul = 4);
+      line = libkk_conservative_line(b, whole, planes);
+      state->test[4] = libkk_conservative_depth(b, p[0], p[1], p[2], planes, place, flags, port);
+   }
 
    nir_variable *part = nir_local_variable_create(b->impl, glsl_uint_type(), "part");
    nir_store_var(b, part, nir_imm_int(b, 0), 1);
@@ -156,7 +183,18 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
    nir_def *which = nir_load_var(b, part);
    nir_break_if(b, nir_uge_imm(b, which, 2));
    nir_store_var(b, part, nir_iadd_imm(b, which, 1), 1);
-   nir_def *corners = libkk_conservative_part(b, whole, planes, which);
+   nir_def *corners, *least;
+   if (line) {
+      corners = libkk_conservative_cover(b, whole, planes, size, line, which);
+      nir_def *edges = libkk_conservative_edges(b, whole, planes, place, line, which);
+      for (unsigned k = 0; k < 4; k++)
+         state->test[k] = nir_channels(b, edges, 0xf << 4 * k);
+      least = nir_bcsel(b, nir_ieq_imm(b, which, 0), nir_imm_float(b, KK_CONSERVATIVE_LEAST_OVER_W_COVER / 2),
+                        nir_fneg(b, line));
+   } else {
+      corners = libkk_conservative_part(b, whole, planes, which);
+      least = nir_imm_float(b, KK_CONSERVATIVE_LEAST_OVER_W);
+   }
    nir_def *count = nir_u2u32(b, nir_channel(b, corners, KK_CONSERVATIVE_COUNT));
 
    nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "corner");
@@ -166,8 +204,13 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
       nir_def *n = nir_load_var(b, i);
       nir_break_if(b, nir_uge(b, n, count));
       nir_def *at = nir_unpack_64_2x32(b, nir_vector_extract(b, corners, n));
-      nir_def *position = libkk_conservative_position(b, p[0], p[1], p[2], size, planes, at);
-      nir_def *weight = libkk_conservative_weights(b, p[1], p[2], planes, at);
+      nir_def *position = libkk_conservative_position(b, p[0], p[1], p[2], size, planes, at, least);
+      if (line)
+         position = nir_fmul(b, position, nir_vec4(b, nir_channel(b, wide, 0), nir_channel(b, wide, 1),
+                                                   nir_imm_float(b, 1), nir_imm_float(b, 1)));
+      if (line && state->flat)
+         position = nir_vector_insert_imm(b, position, nir_fmul_imm(b, nir_channel(b, position, 3), 0.5), 2);
+      nir_def *weight = libkk_conservative_weights(b, p[1], p[2], planes, at, least);
       for (unsigned s = 0; s < NUM_TOTAL_VARYING_SLOTS; s++) {
          for (unsigned c = 0; c < 4; c++) {
             const struct out *o = &state->out[s][c];
@@ -188,6 +231,9 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
                              .component = c);
          }
       }
+      for (unsigned k = 0; k < 5 && line; k++)
+         nir_store_output(b, state->test[k], nir_imm_int(b, 0), .src_type = nir_type_float32,
+                          .io_semantics = {.location = state->slot[k], .num_slots = 1});
       nir_emit_vertex(b, 0);
       nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
    }
@@ -237,19 +283,111 @@ narrow(const nir_instr *instr, UNUSED const void *data)
    return wide ? 1 : 0;
 }
 
+/* The library's functions as part of the shader. */
+static void
+finish_library(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_inline_functions);
+   nir_remove_non_entrypoints(nir);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_lower_phis_to_scalar, narrow, NULL);
+   NIR_PASS(_, nir, nir_lower_alu_width, narrow, NULL);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
+struct depth {
+   nir_def *value, *from; /* and the position it was made from */
+};
+
+static bool
+replace_depth(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct depth *depth = data;
+   if (intr->intrinsic != nir_intrinsic_load_frag_coord || &intr->def == depth->from)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def_rewrite_uses_after(&intr->def, nir_vector_insert_imm(b, &intr->def, depth->value, 2));
+   return true;
+}
+
+/* Leaves out the pixels that the triangle does not touch, and has the depth. */
+static void
+test_pixels(nir_shader *fs, const struct state *state, bool write_depth)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(fs);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *part[5], *c[16];
+   for (unsigned i = 0; i < 5; i++) {
+      part[i] = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+                               .io_semantics = {.location = state->slot[i], .num_slots = 1});
+      fs->info.inputs_read |= BITFIELD64_BIT(state->slot[i]);
+   }
+   for (unsigned i = 0; i < 16; i++)
+      c[i] = nir_channel(&b, part[i / 4], i % 4);
+   nir_def *edges = nir_vec(&b, c, 16);
+   nir_def *at = nir_load_frag_coord(&b);
+   if (state->flat) {
+      nir_def *port = nir_channel(&b, part[4], 3);
+      port = nir_f2u32(&b, nir_bcsel(&b, nir_flt_imm(&b, port, 0), nir_fsub_imm(&b, -1.0, port), port));
+      nir_def *range = nir_load_global_constant(
+         &b, 2, 32,
+         nir_iadd(&b, nir_iadd_imm(&b, nir_load_buffer_ptr_kk(&b, 1, 64, .binding = 0),
+                                   offsetof(struct kk_root_descriptor_table, draw.viewport_z_range)),
+                  nir_u2u64(&b, nir_imul_imm(&b, port, 8))), .align_mul = 4);
+      nir_def *depth = libkk_conservative_depth_at(&b, edges, part[4], nir_trim_vector(&b, at, 2), range);
+      struct depth made = {depth, at};
+      nir_shader_intrinsics_pass(fs, replace_depth, nir_metadata_control_flow, &made);
+      if (write_depth && !(fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))) {
+         b.cursor = nir_after_impl(impl);
+         nir_def *one = nir_channel(&b, range, 0), *other = nir_channel(&b, range, 1);
+         nir_store_output(&b, nir_fclamp(&b, depth, nir_fmin(&b, one, other), nir_fmax(&b, one, other)), nir_imm_int(&b, 0), .src_type = nir_type_float32,
+                          .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
+         fs->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+      }
+   }
+   /* of the pixel, not of the sample it may be shaded at */
+   b.cursor = nir_after_def(at);
+   nir_def *middle = nir_fadd_imm(&b, nir_ffloor(&b, nir_trim_vector(&b, at, 2)), 0.5);
+   nir_def *touches = libkk_conservative_touches(&b, edges, part[4], middle);
+   nir_demote_if(&b, nir_inot(&b, nir_i2b(&b, touches)));
+   fs->info.fs.uses_discard = true;
+   BITSET_SET(fs->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+   finish_library(fs);
+   /* kk_lower_fs() has kept discarded pixels from writing before there were
+    * these, and Metal does not. */
+   NIR_PASS(_, fs, nir_lower_helper_writes, true);
+   NIR_PASS(_, fs, nir_lower_is_helper_invocation);
+}
+
 /* gs and fs with their inputs and outputs lowered and linked. False when it
  * cannot be done. */
 bool
-kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic_clip, bool last_provokes)
+kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic_clip, bool last_provokes,
+                    bool has_depth)
 {
-   if (gs->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP)
-      return true;
    struct state *state = rzalloc(NULL, struct state);
    state->flags = flags;
    state->dynamic_clip = dynamic_clip;
    state->last_provokes = last_provokes;
+   state->flat = !has_depth || !fs->info.fs.early_fragment_tests;
    nir_shader_intrinsics_pass(fs, gather, nir_metadata_all, &state->in);
 
+   if (flags & KK_CONSERVATIVE_SAMPLES) {
+      /* flat inputs from the end, as kk_forward_gs_primitive_id has its */
+      const uint64_t used = gs->info.outputs_written | fs->info.inputs_read;
+      unsigned slot = VARYING_SLOT_VAR31, n = 0;
+      for (; n < 5 && slot >= VARYING_SLOT_VAR0; slot--)
+         if (!(used & BITFIELD64_BIT(slot)))
+            state->slot[n++] = slot;
+      if (n < 5) {
+         ralloc_free(state);
+         return false;
+      }
+   }
    nir_function_impl *impl = nir_shader_get_entrypoint(gs);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    state->count = nir_local_variable_create(impl, glsl_uint_type(), "vertices");
@@ -271,18 +409,10 @@ kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic
    gs->info.gs.vertices_out = MAX2(gs->info.gs.vertices_out, 3) - 2;
    gs->info.gs.vertices_out *= KK_CONSERVATIVE_VERTICES;
    const bool ok = !state->failed;
+   if (ok && flags & KK_CONSERVATIVE_SAMPLES)
+      test_pixels(fs, state, has_depth);
    ralloc_free(state);
-
-   NIR_PASS(_, gs, nir_inline_functions);
-   nir_remove_non_entrypoints(gs);
-   NIR_PASS(_, gs, nir_lower_vars_to_ssa);
-   NIR_PASS(_, gs, nir_lower_load_const_to_scalar);
-   NIR_PASS(_, gs, nir_lower_phis_to_scalar, narrow, NULL);
-   NIR_PASS(_, gs, nir_lower_alu_width, narrow, NULL);
-   NIR_PASS(_, gs, nir_opt_copy_prop);
-   NIR_PASS(_, gs, nir_opt_constant_folding);
-   NIR_PASS(_, gs, nir_opt_cse);
-   NIR_PASS(_, gs, nir_opt_dce);
+   finish_library(gs);
    nir_shader_gather_info(gs, impl);
    return ok;
 }

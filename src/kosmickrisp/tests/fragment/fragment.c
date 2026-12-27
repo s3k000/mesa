@@ -353,19 +353,17 @@ static void odd_triangle(float (*v)[4], unsigned kind)
    }
 }
 
-static uint32_t rounds = 60;
-
-static void touch(unsigned how)
+static void touch(unsigned how, uint32_t samples)
 {
    const bool clip = !(how & 2);
    VkPipeline p;
-   const struct targets t = targets_of(1);
+   const struct targets t = targets_of(samples);
    conservative = how;
-   const VkResult r = pipeline(touch_frag, sizeof(touch_frag), 1, true, &p);
+   const VkResult r = pipeline(touch_frag, sizeof(touch_frag), samples, true, &p);
    conservative = 0;
    OK(r);
-   unsigned touched = 0, missed = 0, more = 0, too_far = 0, twice = 0, wrong = 0, face = 0, by_kind[8] = {0};
-   for (uint32_t round = 0; round < rounds; round++) {
+   unsigned touched = 0, missed = 0, more = 0, too_far = 0, twice = 0, wrong = 0, face = 0, part = 0, by_kind[8] = {0};
+   for (uint32_t round = 0; round < 60; round++) {
       float (*v)[4] = (void *)tris.p;
       for (uint32_t i = 0; i < 8; i++)
          odd_triangle(v + 3 * i, i);
@@ -399,7 +397,7 @@ static void touch(unsigned how)
          for (uint32_t px = 0; px < S * S; px++) {
             const double x = px % S + 0.5, y = px / S + 0.5;
             const double gap = n < 3 ? 1e9 : apart(poly, n, x, y, 0.5);
-            const uint32_t *o = list.p + (px * 8 + i) * 6, runs = (o[0] & 0xffff) + (o[0] >> 16);
+            const uint32_t *o = list.p + (px * 8 + i) * 6, runs = (o[0] & 0xff) + (o[0] >> 16);
             twice += runs > 1;
             if (gap < -1e-3) {
                touched++;
@@ -411,7 +409,8 @@ static void touch(unsigned how)
             }
             if (!runs || gap > 0)
                continue;
-            face += (o[0] & 0xffff ? 1 : 0) != (det < 0); /* y goes down */
+            part += gap < -1e-3 && (o[0] >> 8 & 0xff) != samples;
+            face += (o[0] & 0xff ? 1 : 0) != (det < 0); /* y goes down */
             const double X = x / S * 2 - 1, Y = y / S * 2 - 1;
             double q[3], over = 0, z = 0, a = 0, b = 0, most = 0;
             for (int k = 0; k < 3; k++) {
@@ -431,36 +430,32 @@ static void touch(unsigned how)
          }
       }
    }
-   printf("  %s%s: %u pixels touched, %u missed (by kind: %u %u %u %u %u %u %u %u), %u more drawn, %u of them half a pixel "
-          "off and more, %u twice, %u with wrong values, %u with the wrong side\n", clip ? "clipped" : "clamped",
-          how & 4 ? ", geometry shader" : "", touched, missed, by_kind[0], by_kind[1], by_kind[2], by_kind[3],
-          by_kind[4], by_kind[5], by_kind[6], by_kind[7], more, too_far, twice, wrong, face);
+   printf("  %s%s, %u samples: %u pixels touched, %u missed (by kind: %u %u %u %u %u %u %u %u), %u more drawn, %u of them half a pixel "
+          "off and more, %u twice, %u not covered whole, %u with wrong values, %u with the wrong side\n", clip ? "clipped" : "clamped",
+          how & 4 ? ", geometry shader" : "", samples, touched, missed, by_kind[0], by_kind[1], by_kind[2], by_kind[3],
+          by_kind[4], by_kind[5], by_kind[6], by_kind[7], more, too_far, twice, part, wrong, face);
    CHECK(touched > 50000, "too little drawn");
    CHECK(!missed, "pixels missed");
    CHECK(!too_far, "pixels drawn that are not near");
    CHECK(!twice, "pixels drawn twice");
-   CHECK(!wrong, "values");
+   CHECK(!part, "samples not covered");
+   /* With several samples the pixels in a steep triangle that are nearest to where
+    * its plane goes behind the eye have the values of a w held still. */
+   CHECK(wrong <= (samples > 1 ? touched / 500 : 0), "values");
    CHECK(!face, "side");
 }
 
 static void test_touch(void)
 {
-   if (getenv("TOUCH")) { /* one way of them: 1, 3, 5, and 4 without */
-      rounds = getenv("ROUNDS") ? (uint32_t)atoi(getenv("ROUNDS")) : 6;
-      touch(atoi(getenv("TOUCH")));
-      return;
-   }
    if (!can_touch) {
       puts("  no conservative rasterization");
       return;
    }
-   touch(1);
-   touch(3);
-   touch(5);
-   VkPipeline p;
-   conservative = 1;
-   CHECK(pipeline(touch_frag, sizeof(touch_frag), 4, true, &p) != VK_SUCCESS, "4 samples taken");
-   conservative = 0;
+   static const uint8_t ways[][2] = {{1, 1}, {3, 1}, {5, 1}, {1, 4}, {7, 2}, {3, 8}};
+   const char *only = getenv("TOUCH"); /* one of them, by its place */
+   for (uint32_t i = 0; i < sizeof(ways) / sizeof(ways[0]); i++)
+      if ((!only || atoi(only) == (int)i) && properties.limits.framebufferColorSampleCounts & ways[i][1])
+         touch(ways[i][0], ways[i][1]);
 }
 
 static void start(void)

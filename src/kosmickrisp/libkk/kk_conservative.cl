@@ -36,7 +36,7 @@
 /* 1 / w is 1 and more on the triangle, with the largest w as 1. Half a pixel
  * beside it the plane may be behind the eye already: no varying means anything
  * there, but the pixel is touched. So it is not less than this. */
-#define LEAST_OVER_W (1.0f / 16.0f)
+#define LEAST_OVER_W KK_CONSERVATIVE_LEAST_OVER_W
 
 /* mad() is rounded once here: NIR's ffma_weak, which stays one operation as long
  * as it may not be contracted, and Metal's fma then. */
@@ -48,6 +48,10 @@ on_grid(float2 p)
 {
    return (floor(p * 256.0f) + 0.25f) / 256.0f;
 }
+
+/* Every sample of a pixel is to be covered, and none is further from its centre
+ * than half a pixel. The fragment shader leaves out what that is too much. */
+#define SAMPLE_REACH (0.5f + MARGIN)
 
 /* a * b - c * d, rounded about once */
 static float
@@ -247,7 +251,8 @@ libkk_conservative_corners(float4 p0, float4 p1, float4 p2, float2 size, uint fl
       cut_w = min(cut_w, w);
    }
 
-   const float reach = 0.5f + min(MARGIN + far / cut_w * 0x1p-21f, MOST_MARGIN);
+   const float reach = 0.5f + min(MARGIN + far / cut_w * 0x1p-21f, MOST_MARGIN) +
+                       (flags & KK_CONSERVATIVE_SAMPLES ? SAMPLE_REACH : 0.0f);
    const float2 start = (float2)(at.x.s0, at.y.s0);
    uint side = 0;
    for (uint i = 1; i < n; i++) {
@@ -360,17 +365,19 @@ libkk_conservative_part(ulong16 outline, float16 planes, uint part)
 
 /* The weights over w of the three vertices at a corner, and how large w is. */
 static float4
-weights(float16 planes, float2 corner)
+weights(float16 planes, float2 corner, float least)
 {
    const float3 x = (float3)(corner - planes.s9a, 1);
    const float3 q = (float3)(dot(planes.s012, x), dot(planes.s345, x), dot(planes.s678, x));
-   return (float4)(q, 1.0f / max(q.x + q.y + q.z, LEAST_OVER_W));
+   /* below 0 it is the same everywhere */
+   return (float4)(q, least < 0 ? -1.0f / least : 1.0f / max(q.x + q.y + q.z, least));
 }
 
 float4
-libkk_conservative_position(float4 p0, float4 p1, float4 p2, float2 size, float16 planes, float2 corner)
+libkk_conservative_position(float4 p0, float4 p1, float4 p2, float2 size, float16 planes, float2 corner,
+                            float least)
 {
-   const float4 q = weights(planes, corner);
+   const float4 q = weights(planes, corner, least);
    const float w = q.w / planes.sc;
    return (float4)(corner / (size * 0.5f) * w, (q.x * p0.z + q.y * p1.z + q.z * p2.z) * q.w, w);
 }
@@ -378,8 +385,135 @@ libkk_conservative_position(float4 p0, float4 p1, float4 p2, float2 size, float1
 /* Of the second and the third vertex, for smooth varyings and for those without
  * perspective. The first has the rest. */
 float4
-libkk_conservative_weights(float4 p1, float4 p2, float16 planes, float2 corner)
+libkk_conservative_weights(float4 p1, float4 p2, float16 planes, float2 corner, float least)
 {
-   const float4 q = weights(planes, corner);
+   const float4 q = weights(planes, corner, least);
    return (float4)(q.yz * q.w, q.yz * (float2)(p1.w, p2.w) * planes.sc);
+}
+
+/* ---- several samples a pixel ---- */
+
+static float4
+box_of(ulong16 outline)
+{
+   const uint16 last = min(PLACES, (uint16)((uint)outline.sf - 1));
+   const float16 x = shuffle(as_float16(convert_uint16(outline)), last);
+   const float16 y = shuffle(as_float16(convert_uint16(outline >> 32)), last);
+   const float8 x0 = min(x.lo, x.hi), y0 = min(y.lo, y.hi), x1 = max(x.lo, x.hi), y1 = max(y.lo, y.hi);
+   const float4 a = min(x0.lo, x0.hi), b = min(y0.lo, y0.hi), c = max(x1.lo, x1.hi), d = max(y1.lo, y1.hi);
+   return (float4)(min(min(a.x, a.y), min(a.z, a.w)), min(min(b.x, b.y), min(b.z, b.w)),
+                   max(max(c.x, c.y), max(c.z, c.w)), max(max(d.x, d.y), max(d.z, d.w)));
+}
+
+/*
+ * Where two triangles meet inside a pixel, each has some of its samples and the
+ * pixel is shaded twice. So it is one triangle round the outline, and the fragment
+ * shader leaves out what is too much. Where the outline goes behind the eye it is
+ * two that lie over each other, and a line that each pixel is on one side of: 1 / w
+ * at the line, or 0 if one is enough.
+ */
+float
+libkk_conservative_line(ulong16 outline, float16 planes)
+{
+   float least = INFINITY;
+   for (uint i = 0; i < outline.sf; i++)
+      least = min(least, over_w(planes, as_float2(shuffle(outline, (ulong16)(i)).s0)));
+   if (least >= KK_CONSERVATIVE_LEAST_OVER_W_COVER)
+      return 0;
+   /* what it changes by to the furthest sample of a pixel on the line */
+   const float2 rise = planes.s01 + planes.s34 + planes.s67;
+   return KK_CONSERVATIVE_LEAST_OVER_W_COVER + (fabs(rise.x) + fabs(rise.y)) * SAMPLE_REACH;
+}
+
+/*
+ * The one triangle, or the one for the pixels in front of the line (part 0) and
+ * the one for those behind it (part 1), in the form of libkk_conservative_part().
+ *
+ * It has the sides of an equilateral triangle round the circle of all that is in
+ * the viewport. In part 0 the third side is where 1 / w is what is least, so that
+ * no corner has less.
+ */
+ulong16
+libkk_conservative_cover(ulong16 outline, float16 planes, float2 size, float line, uint part)
+{
+   const ulong16 none = (ulong16)(0);
+   if (outline.sf == 0 || (part == 1 && line == 0))
+      return none;
+   const float4 box = box_of(outline);
+   const float2 low = max(box.xy, size * -0.5f - 2.0f), high = min(box.zw, size * 0.5f + 2.0f);
+   if (any(low >= high))
+      return none;
+   const float2 middle = (low + high) * 0.5f;
+   const float around = sqrt(dot(high - low, high - low)) * 0.5f + 1.0f;
+   const float2 rise = planes.s01 + planes.s34 + planes.s67;
+   const float steep = sqrt(dot(rise, rise));
+   const bool flat = steep <= 0x1p-40f;
+   const float2 up = flat ? (float2)(1, 0) : rise / steep;
+   float down = around;
+   if (part == 0 && !flat)
+      down = min(around, (over_w(planes, middle) - KK_CONSERVATIVE_LEAST_OVER_W_COVER) / steep);
+   if (down <= -2.0f * around)
+      return none; /* all in view is behind the line */
+   const float2 side = (float2)(-up.y, up.x) * ((2.0f * around + down) * 0.57735027f + 0.5f);
+   const float2 a = on_grid(middle + up * (2.0f * around + 1.0f)), b = on_grid(middle - up * down + side),
+                c = on_grid(middle - up * down - side);
+   const bool swap = planes.sb < 0;
+   struct points p = {(float16)(0), (float16)(0)};
+   p.x.s012 = (float3)(a.x, swap ? c.x : b.x, swap ? b.x : c.x);
+   p.y.s012 = (float3)(a.y, swap ? c.y : b.y, swap ? b.y : c.y);
+   return packed(p, PLACES, 3);
+}
+
+/*
+ * What the fragment shader needs to tell which pixels the triangle touches, all
+ * of it relative to one place in the target: the three edges, 0 to 8, the place,
+ * 9 and a, and the box round the triangle's part in view, b to e. place: the
+ * viewport's middle in the target, and 1 or -1 as y goes there. The last is the
+ * line, above 0 for the pixels in front of it and below for those behind.
+ */
+float16
+libkk_conservative_edges(ulong16 outline, float16 planes, float4 place, float line, uint part)
+{
+   const float3 axes = (float3)(1, place.z, 1);
+   const float2 origin = planes.s9a;
+   float4 box = box_of(outline) + (float4)(SAMPLE_REACH, SAMPLE_REACH, -SAMPLE_REACH, -SAMPLE_REACH);
+   box = (box - origin.xyxy) * (float4)(1, place.z, 1, place.z);
+   return (float16)(planes.s012 * axes, planes.s345 * axes, planes.s678 * axes, place.xy + origin * axes.xy,
+                    min(box.xy, box.zw), max(box.xy, box.zw), part == 0 ? line : -line);
+}
+
+/* The plane of the depth from 0 to 1, for the same. The last number says which
+ * viewport it is, and is below 0 when the triangle ends at 0 and 1. */
+float4
+libkk_conservative_depth(float4 p0, float4 p1, float4 p2, float16 planes, float4 place, uint flags, uint port)
+{
+   float3 d = (planes.s012 * p0.z + planes.s345 * p1.z + planes.s678 * p2.z) * planes.sc *
+              (float3)(1, place.z, 1);
+   if (flags & KK_CONSERVATIVE_NEGATIVE_ONE)
+      d = d * 0.5f + (float3)(0, 0, 0.5f);
+   return (float4)(d, flags & KK_CONSERVATIVE_CLIP ? -1.0f - port : (float)port);
+}
+
+/* Whether the pixel whose middle is at `middle` touches what the two above gave. */
+bool
+libkk_conservative_touches(float16 edges, float4 depth, float2 middle)
+{
+   const float reach = 0.5f + MARGIN;
+   const float2 p = middle - edges.s9a;
+   const float3 x = (float3)(p, 1);
+#define TOUCHES(plane) (dot(plane, x) + reach * (fabs((plane).x) + fabs((plane).y)) >= 0)
+   const float3 e0 = edges.s012, e1 = edges.s345, e2 = edges.s678;
+   const float3 near = depth.w < 0 ? depth.xyz : (float3)(0, 0, 1), far = (float3)(0, 0, 1) - near;
+   const float to_line = dot(e0 + e1 + e2, x) - fabs(edges.sf);
+   return (edges.sf == 0 || (to_line >= 0) == (edges.sf > 0)) && TOUCHES(e0) && TOUCHES(e1) && TOUCHES(e2) && TOUCHES(near) && (depth.w >= 0 || TOUCHES(far)) &&
+          all(p >= edges.sbc) && all(p <= edges.sde);
+}
+
+/* The depth at a place in the target: from the first number of `range`, where the
+ * triangle's own is 0, to the second. */
+float
+libkk_conservative_depth_at(float16 edges, float4 depth, float2 at, float2 range)
+{
+   const float d = dot(depth.xyz, (float3)(at - edges.s9a, 1));
+   return mad(d, range.y - range.x, range.x);
 }

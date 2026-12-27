@@ -115,8 +115,9 @@ struct kk_shader_info {
           * primitives through. */
          bool passthrough_gs;
          /* Triangles come out of it as outlines, cut and with the depth's
-          * planes going on beyond the triangle (kk_nir_conservative.c). */
-         bool conservative;
+          * planes going on beyond the triangle (kk_nir_conservative.c). 2 with
+          * several samples a pixel, in a wider viewport. */
+         uint8_t conservative;
          struct poly_gs_info gs;
       } vs;
 
@@ -271,7 +272,7 @@ bool kk_nir_lower_denorm_flush(nir_shader *nir);
 bool kk_nir_fence_interlock(nir_shader *nir);
 bool kk_nir_write_once_a_pixel(nir_shader *nir);
 bool kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic_clip,
-                         bool last_provokes);
+                         bool last_provokes, bool has_depth);
 
 bool kk_nir_lower_textures(nir_shader *nir);
 

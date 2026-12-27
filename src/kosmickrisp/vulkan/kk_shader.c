@@ -2825,13 +2825,12 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
  * (kk_nir_conservative.c): the pipeline's own, changed, or one more. */
 static VkResult
 kk_add_conservative(struct kk_device *dev, const struct vk_graphics_pipeline_state *state,
-                    nir_shader **shaders, uint32_t *count, bool xfb, bool *added)
+                    nir_shader **shaders, uint32_t *count, bool xfb, bool *added,
+                    uint8_t *conservative)
 {
    nir_shader *fs = shaders[*count - 1], *last = shaders[*count - 2];
    const char *not = NULL;
-   if (state->ms && state->ms->rasterization_samples > 1)
-      not = "several samples a pixel";
-   else if (last->info.stage == MESA_SHADER_MESH)
+   if (last->info.stage == MESA_SHADER_MESH)
       not = "a mesh shader";
    else if (xfb || last->xfb_info)
       not = "transform feedback";
@@ -2841,7 +2840,10 @@ kk_add_conservative(struct kk_device *dev, const struct vk_graphics_pipeline_sta
    }
 
    nir_shader *gs = last;
-   if (last->info.stage != MESA_SHADER_GEOMETRY) {
+   if (last->info.stage == MESA_SHADER_GEOMETRY) {
+      if (last->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP)
+         return VK_SUCCESS;
+   } else {
       enum mesa_prim prim = vk_topology_to_mesa(state->ia->primitive_topology);
       for (uint32_t i = 0; i < *count; i++) {
          const struct shader_info *info = &shaders[i]->info;
@@ -2871,10 +2873,14 @@ kk_add_conservative(struct kk_device *dev, const struct vk_graphics_pipeline_sta
    const bool dynamic = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) ||
                         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) ||
                         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
+   *conservative = state->ms && state->ms->rasterization_samples > 1 ? 2 : 1;
    const uint32_t flags = (vk_rasterization_state_depth_clip_enable(state->rs) ? KK_CONSERVATIVE_CLIP : 0) |
-                          (negative ? KK_CONSERVATIVE_NEGATIVE_ONE : 0);
-   if (!kk_nir_conservative(gs, fs, flags, dynamic, kk_provoking_vertex(state) == KK_PROVOKING_LAST)) {
-      mesa_loge("kk: refused: conservative rasterization with outputs of a geometry shader named at run time");
+                          (negative ? KK_CONSERVATIVE_NEGATIVE_ONE : 0) |
+                          (*conservative == 2 ? KK_CONSERVATIVE_SAMPLES : 0);
+   if (!kk_nir_conservative(gs, fs, flags, dynamic, kk_provoking_vertex(state) == KK_PROVOKING_LAST,
+                            state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED)) {
+      mesa_loge("kk: refused: conservative rasterization with outputs of a geometry shader named at run time, "
+                "or with 28 varyings and more and several samples a pixel");
       return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
    }
    return VK_SUCCESS;
@@ -3032,6 +3038,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
    }
 
    bool conservative_gs = false;
+   uint8_t conservative = 0; /* kk_shader_info has it */
    uint32_t mesh_spill_bytes = 0;
    uint32_t mesh_groups_per_task = 1;
    bool has_task = false, has_mesh = false, has_vertex = false;
@@ -3139,7 +3146,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
 
    if (kk_is_conservative(state)) {
       result = kk_add_conservative(dev, state, nir_shaders, &total_shaders, xfb_stage != UINT32_MAX,
-                                   &conservative_gs);
+                                   &conservative_gs, &conservative);
       if (result != VK_SUCCESS) {
          ralloc_free(task_prepass);
          for (uint32_t i = 0u; i < total_shaders; ++i)
@@ -3275,7 +3282,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
          if (result == VK_SUCCESS) {
             gather_graphics_pipeline_create_info(state, shaders, total_shaders, owner);
             owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX || conservative_gs;
-            owner->info.vs.conservative = kk_is_conservative(state);
+            owner->info.vs.conservative = conservative;
             result = kk_compile_graphics_pipeline(dev, owner);
          }
       }
