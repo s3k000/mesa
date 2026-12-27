@@ -142,7 +142,7 @@ struct kk_device {
       simple_mtx_t lock;
       mtl_compute_pipeline_state *indirect_prep;
       bool indirect_prep_tried;
-      struct set *shader_ids; /* given out: uint32_t, under lock */
+      struct hash_table_u64 *shader_ids; /* given out, under lock */
       struct kk_bo *report;   /* kk_rt_dispatch_params::report_addr, or NULL */
       struct kk_rt_tables *tables; /* kk_rt_table.h, NULL without it */
       struct hash_table *shaders; /* struct kk_rt_known_shader, under lock */
