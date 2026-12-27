@@ -38,6 +38,11 @@
 
 DEBUG_GET_ONCE_NUM_OPTION(rt_split, "KK_KOSM_RT_SPLIT", 0)
 
+/* KK_KOSM_RT_WHOLE_EARLY=1: starts the kernel of all shaders when the pipeline
+ * is made, and not when its first launch is recorded. An engine may make
+ * pipelines that it never launches, and this kernel may take minutes. */
+DEBUG_GET_ONCE_BOOL_OPTION(rt_whole_early, "KK_KOSM_RT_WHOLE_EARLY", false)
+
 /* Below so many bytes of serialized NIR one kernel is made in a moment. */
 #define KK_RT_SPLIT_MIN_BYTES (256u << 10)
 #define KK_RT_SPLIT_THREADS   4u
@@ -100,6 +105,7 @@ struct kk_rt_split {
    uint32_t tries[KK_RT_TRIES];
    mtl_compute_pipeline_state *kernels[KK_RT_TRIES];
    mtl_compute_pipeline_state *whole;
+   bool whole_started;
 };
 
 static uint32_t
@@ -532,6 +538,21 @@ add_launched(struct kk_rt_split *split, uint32_t added[KK_RT_TRIES])
    return count;
 }
 
+/* Has the kernel of all shaders made in the background, once */
+static void
+start_whole(struct kk_rt_split *split)
+{
+   struct kk_rt_kernels *k = split->dev->rt.kernels;
+   if (kk_rt_split_mode() != 1)
+      return;
+   mtx_lock(&k->lock);
+   const bool started = split->whole_started;
+   split->whole_started = true;
+   mtx_unlock(&k->lock);
+   if (!started)
+      queue_ahead(split, 0);
+}
+
 VkResult
 kk_rt_split_create(struct kk_device *dev, const struct kk_rt_pipeline *pipeline,
                    struct vk_pipeline_layout *layout,
@@ -584,8 +605,8 @@ kk_rt_split_create(struct kk_device *dev, const struct kk_rt_pipeline *pipeline,
    }
    if (all_now)
       build_try(split, 0);
-   else if (kk_rt_split_mode() == 1)
-      queue_ahead(split, 0);
+   else if (debug_get_option_rt_whole_early())
+      start_whole(split);
    *split_out = split;
    return VK_SUCCESS;
 }
@@ -629,8 +650,10 @@ kk_rt_split_kernels(struct kk_rt_split *split, bool may_cut,
       set->kernels[n++] = split->kernels[i];
    }
    mtx_unlock(&k->lock);
+   /* The small ones first: they are what this launch may wait for. */
    for (uint32_t i = 0; i < count; i++)
       queue_ahead(split, added[i]);
+   start_whole(split);
 
    set->whole = ready_whole(split);
    if (!set->whole && !may_cut)

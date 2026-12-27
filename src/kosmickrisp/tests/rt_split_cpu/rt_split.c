@@ -219,11 +219,58 @@ record_many(void *data)
    return 0;
 }
 
+/* The kernel of all shaders is made when the first launch is recorded. */
+static void
+only_when_launched(void)
+{
+   static struct world w;
+   struct kk_rt_kernel_set set;
+   tells = true;
+   start(&w);
+   struct kk_rt_split *never = pipeline(&w, 1), *a = pipeline(&w, 2);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   CHECK(built == 0);
+   /* Nothing is there: the commands are cut, and nobody waits */
+   p_atomic_set(&pause_us, 50000);
+   const int64_t from = os_time_get_nano();
+   CHECK(kk_rt_split_kernels(a, true, &set) && !set.whole && !set.tries[0]);
+   CHECK(os_time_get_nano() - from < 25 * 1000000ll);
+   p_atomic_set(&pause_us, 1000);
+   kk_rt_split_kernels(a, true, &set);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   CHECK(built == 1 && kk_rt_split_kernels(a, true, &set) && set.whole);
+   /* A grown one has the launched shader's kernel ahead, and that alone */
+   found(102);
+   kk_rt_split_heed(&w.dev);
+   struct kk_rt_split *b = pipeline(&w, 3);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   CHECK(built == 2 && kk_rt_split_kernels(b, true, &set) && !set.whole && set.tries[0] == 102);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   CHECK(built == 3 && whole(b) == 3);
+   /* One that may not be cut waits for it at its first launch */
+   struct kk_rt_split *c = pipeline(&w, 4);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   const uint32_t before = built;
+   CHECK(kk_rt_split_kernels(c, false, &set) && set.whole && built == before + 1);
+   kk_rt_split_unref(never);
+   kk_rt_split_unref(a);
+   kk_rt_split_unref(b);
+   kk_rt_split_unref(c);
+   stop(&w);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    setenv("KK_KOSM_RT_SPLIT", "1", 1);
    static struct world w;
+   if (argc > 1) {
+      only_when_launched();
+      printf("%s, %d checks, kernel of all at the first launch\n",
+             bad ? "FAIL" : "PASS", checks);
+      return bad != 0;
+   }
+   setenv("KK_KOSM_RT_WHOLE_EARLY", "1", 1);
 
    /* An old helper: pipelines are not split */
    kk_rt_split_init(&w.dev);
