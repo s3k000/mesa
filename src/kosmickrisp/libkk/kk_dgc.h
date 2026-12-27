@@ -7,7 +7,7 @@
 
 #include "compiler/libcl/libcl.h"
 
-/* One push constant word costs at least a token, and there are 64 of them */
+/* Push constants have 64 words, each written once (kk_dgc_layout.h) */
 #define LIBKK_DGC_MAX_PUSH    64
 #define LIBKK_DGC_MAX_ATTRIBS 32
 #define LIBKK_DGC_MAX_VBUFS   32
