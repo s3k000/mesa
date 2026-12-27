@@ -2390,6 +2390,9 @@ queue_event(struct kosm_queue *q, uint32_t op, struct kosm_sync *s,
    if (op == KOSM_OP_QUEUE_WAIT) {
       const struct kosm_open_wait w = {s, value};
       if (s->kind == KOSM_SYNC_SHARED_EVENT && wait_is_open(&w)) {
+         /* Lets go of those that are over: nothing else does on a queue that
+          * only waits, and their events have slots others need. */
+         (void)kosm_queue_is_open(q);
          mtl_retain(s);
          util_dynarray_append(&q->open_waits, w);
       }
@@ -2922,6 +2925,7 @@ sync_new(struct kosm_device *dev, uint32_t kind)
    s->base = base;
    s->last_set = base;
    s->high = base;
+   s->sure = base;
    struct kosm_create_sync r = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(struct kosm_create_sync),
                      kind),
