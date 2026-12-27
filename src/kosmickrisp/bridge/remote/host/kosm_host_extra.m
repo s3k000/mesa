@@ -996,14 +996,23 @@ kh_x_before_wait(struct kh_queue *q)
       }
       if (!q->empty_cb)
          q->empty_cb = [queue.device newCommandBuffer];
-      if (!q->empty_alloc[q->empty_turn])
-         q->empty_alloc[q->empty_turn] = [queue.device newCommandAllocator];
       id<MTL4CommandBuffer> cb = q->empty_cb;
-      if (!cb || !q->empty_alloc[q->empty_turn])
+      if (cb && !q->empty_alloc[q->empty_turn]) {
+         /* The context can be closed when its own commits are done, and this one
+          * comes after the last of them. So its feedback keeps what it needs. */
+         id<MTL4CommandAllocator> alloc = [queue.device newCommandAllocator];
+         MTL4CommitOptions *opts = [MTL4CommitOptions new];
+         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
+            (void)result; (void)alloc; (void)cb;
+         }];
+         q->empty_alloc[q->empty_turn] = alloc;
+         q->empty_opts[q->empty_turn] = opts;
+      }
+      if (!cb || !q->empty_alloc[q->empty_turn] || !q->empty_opts[q->empty_turn])
          return;
       [cb beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)q->empty_alloc[q->empty_turn]];
       [cb endCommandBuffer];
-      [queue commit:&cb count:1];
+      [queue commit:&cb count:1 options:(MTL4CommitOptions *)q->empty_opts[q->empty_turn]];
       q->empty_last[q->empty_turn] = last;
       q->empty_uses++;
       q->empty_seq = last;

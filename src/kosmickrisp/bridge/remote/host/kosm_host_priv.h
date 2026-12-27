@@ -574,7 +574,7 @@ struct kh_queue {
    bool multi_late;                   /* the last completion frees it (under ctx->compl_lock) */
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
    /* kh_x_before_wait(): an empty command buffer, and what it is made with, by turns */
-   void *empty_cb, *empty_alloc[2];
+   void *empty_cb, *empty_alloc[2], *empty_opts[2];
    uint64_t empty_last[2];            /* the queue's last commit before its last use */
    uint32_t empty_uses, empty_turn;
    uint64_t empty_seq;                /* the last commit that has one behind it */

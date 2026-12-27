@@ -70,6 +70,16 @@ test_waits(void)
    if (!q->empty_alloc[1] || q->empty_uses > 6000)
       fail("waits: the empty commits' memory was never used again");
    ctx_close_at(MD_CTX, tt_serial);
+   /* closed as soon as its last commit is done, with the empty one and a wait behind it */
+   for (uint32_t i = 0; i < 20; i++) {
+      md_ctx = ctx_open_at(MD_CTX, MD_GPA, ++tt_serial, MD_BYTES);
+      tt_no[0] = 0;
+      rput(MD_CTX, &s, sizeof(s));
+      wt_fill((uint8_t)i);
+      wt_event(KOSM_OP_QUEUE_WAIT, 0, 1);
+      tt_wait();
+      ctx_close_at(MD_CTX, tt_serial);
+   }
    if (!sentinel_ok())
       fail("sentinel lost after the waits test");
    kosm_host_stop(H);

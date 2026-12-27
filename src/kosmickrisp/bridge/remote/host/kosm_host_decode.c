@@ -6952,7 +6952,10 @@ kh_ctx_release_all(struct kh_ctx *c)
       mtl_release(c->q[i].empty_cb);
       mtl_release(c->q[i].empty_alloc[0]);
       mtl_release(c->q[i].empty_alloc[1]);
+      mtl_release(c->q[i].empty_opts[0]);
+      mtl_release(c->q[i].empty_opts[1]);
       c->q[i].empty_cb = c->q[i].empty_alloc[0] = c->q[i].empty_alloc[1] = NULL;
+      c->q[i].empty_opts[0] = c->q[i].empty_opts[1] = NULL;
    }
    free(c->bufs);
    c->bufs = NULL;
