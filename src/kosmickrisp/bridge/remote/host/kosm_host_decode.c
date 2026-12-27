@@ -450,8 +450,8 @@ kh_obj_release(struct kh_obj *o)
    }
    if (o->as_bytes) /* ring thread or closer; other kinds may end elsewhere */
       o->ctx->as_bytes -= o->as_bytes;
-   if (o->sparse_heap_refs && --o->sparse_heap_refs)
-      return; /* a sparse buffer, or a tile of a tiled resource, still has it */
+   if (o->holds && --o->holds)
+      return; /* something else still has it */
    if (o->kind == KH_BUFFER && o->gpu && o->ctx)
       buf_range_remove(o->ctx, o);
    if (o->listener_ctx)
@@ -474,7 +474,26 @@ kh_obj_release(struct kh_obj *o)
       kh_range_unref(o->range);
    if (o->surface_region)
       kh_region_release(o->ctx, o->surface_region);
+   struct kh_obj *under = o->under;
    free(o);
+   kh_obj_release(under); /* it has nothing under it but a buffer its heap */
+}
+
+/* o lies in or over parent, which stays, and stays resident, as long as o does:
+ * Metal keeps the memory, but not in the context's residency set. The ring thread. */
+static void
+lies_under(struct kh_obj *o, struct kh_obj *parent)
+{
+   parent->holds += parent->holds ? 1 : 2; /* the table's, too */
+   o->under = parent;
+}
+
+/* The buffer a reference names, if it names one. */
+static struct kh_obj *
+ref_buffer(struct kh_ctx *c, struct kosm_ref ref)
+{
+   return ref.region != KOSM_REGION_PRIVATE && (ref.region & KOSM_REF_BUFFER_BIT)
+             ? kh_obj_get(c, ref.region & ~KOSM_REF_BUFFER_BIT, KH_BUFFER) : NULL;
 }
 
 void
@@ -635,7 +654,7 @@ kh_reap_budget(struct kh_ctx *c, uint32_t max_graves, uint32_t max_regions)
       release_as_children(g->as_children);
       as2_grave_release(c, g->as2, false);
       if (g->obj_refs > 1)
-         g->obj->sparse_heap_refs -= g->obj_refs - 1;
+         g->obj->holds -= g->obj_refs - 1;
       kh_obj_release(g->obj);
       if (g->region)
          kh_region_release(c, g->region);
@@ -1159,7 +1178,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          return KOSM_ERR_RANGE;
       }
       struct kh_obj *hp = kh_obj_get(c, t->memory.region, KH_HEAP);
-      if (!hp || !hp->mtl || hp->sparse_heap_refs) {
+      if (!hp || !hp->mtl || hp->sparse_backing || hp->tile_heap) {
          free(o);
          return KOSM_ERR_ID;
       }
@@ -1168,6 +1187,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          return KOSM_ERR_REGION;
       }
       o->mtl = kh_x_texture_heap(hp->mtl, t->memory.offset, t);
+      lies_under(o, hp);
    } else if (tb) {
       /* one row of width texels at a 16-byte offset (KosmicKrisp's
        * minTexelBufferOffsetAlignment, KK_MIN_TEXEL_BUFFER_ALIGNMENT, and
@@ -1184,13 +1204,10 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          free(o);
          return KOSM_ERR_RANGE;
       }
-      if (t->memory.region & KOSM_REF_BUFFER_BIT) {
-         struct kh_obj *buf = kh_obj_get(c, t->memory.region & ~KOSM_REF_BUFFER_BIT,
-                                         KH_BUFFER);
-         if (buf && buf->sparse_heap) {
-            free(o);
-            return KOSM_ERR_RANGE;
-         }
+      struct kh_obj *buf = ref_buffer(c, t->memory);
+      if (buf && buf->sparse_heap) {
+         free(o);
+         return KOSM_ERR_RANGE;
       }
       void *mem_buf = NULL;
       if (!buf_ref_check(c, t->memory, t->linear_stride, &mem_buf)) {
@@ -1202,6 +1219,8 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       o->from_region = 1;
       o->mtl = kh_x_texture(h->device, mem_buf, t->memory.offset,
                             t->linear_stride, t);
+      if (buf)
+         lies_under(o, buf);
    } else if (t->memory.region == KOSM_REGION_PRIVATE) {
       if (t->memory.offset || (t->flags & KOSM_TEXTURE_LINEAR) ||
           t->linear_stride) {
@@ -1235,6 +1254,12 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          free(o);
          return KOSM_ERR_RANGE;
       }
+      struct kh_obj *buf = ref_buffer(c, t->memory);
+      if (buf && (buf->sparse_heap || buf->tiles)) {
+         kh_why(c, "linear texture: over a buffer without memory of its own");
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
       uint64_t bytes = (uint64_t)t->linear_stride * t->height * t->layers;
       void *mem_buf = NULL;
       if (!buf_ref_check(c, t->memory, bytes, &mem_buf)) {
@@ -1246,6 +1271,8 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       o->from_region = 1;
       o->mtl = kh_x_texture(h->device, mem_buf, t->memory.offset,
                             t->linear_stride, t);
+      if (buf)
+         lies_under(o, buf);
    }
    uint64_t value = o->mtl ? mtl_texture_get_gpu_resource_id(o->mtl) : 0;
    o->gpu_resource_id = value;
@@ -2262,6 +2289,7 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
       /* without addresses the heap still stands: a buffer over it then
        * answers KOSM_ERR_NO_MEMORY in its value */
       o->range = kh_range_new(size);
+      o->range_heap = true;
       o->size = size;
       c->ranges_made++;
       c->range_bytes_made += size;
@@ -2275,7 +2303,7 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
    uint32_t err = new_obj(c, hp->id, KH_HEAP, &o);
    if (err)
       return err;
-   o->sparse_heap_refs = sparse ? 1 : 0;
+   o->sparse_backing = sparse;
    o->mtl = kh_x_new_heap(c->host->device, size, hp->storage_mode, sparse);
    if (!o->mtl) {
       free(o);
@@ -2353,15 +2381,15 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    bool over_range = false;
    if (sparse) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp || !hp->sparse_heap_refs || hp->tile_heap)
+      if (!hp || !hp->sparse_backing)
          return KOSM_ERR_ID;
       if (offset || b->options != 0x20 || size % KOSM_SPARSE_PAGE)
          return KOSM_ERR_RANGE;
    } else if (b->heap_id) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp || (hp->sparse_heap_refs && !hp->tile_heap))
+      if (!hp || hp->sparse_backing)
          return KOSM_ERR_ID;
-      over_range = !hp->mtl;
+      over_range = hp->range_heap;
       if (offset > hp->size || size > hp->size - offset)
          return KOSM_ERR_REGION;
       if (over_range && ((offset | size) & (KOSM_HOST_PAGE - 1)))
@@ -2383,7 +2411,7 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
       o->sparse_pages = calloc(size / KOSM_SPARSE_PAGE, sizeof(*o->sparse_pages));
       if (o->sparse_pages)
          o->mtl = kh_x_new_sparse_buffer(c->host->device, size);
-      hp->sparse_heap_refs++;
+      hp->holds += hp->holds ? 1 : 2;
       o->sparse_heap = hp;
    } else if (over_range) {
       struct kh_range *r = hp->range;
@@ -2394,10 +2422,12 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
          if (!o->mtl)
             kh_range_unref(r);
       }
-   } else {
+   } else if (!hp || hp->mtl) { /* else the heap got no memory, and so has the buffer none */
       o->mtl = kh_x_new_buffer(c->host->device, hp ? hp->mtl : NULL,
                                offset, size, b->options);
    }
+   if (hp && !sparse && !over_range) /* one over a range holds that, and is resident itself */
+      lies_under(o, hp);
    uint64_t gpu = o->mtl ? mtl_buffer_get_gpu_address(o->mtl) : 0;
    uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
    if (o->mtl) {
@@ -6897,7 +6927,7 @@ kh_ctx_release_all(struct kh_ctx *c)
       release_as_children(g->as_children);
       as2_grave_release(c, g->as2, true);
       if (g->obj_refs > 1)
-         g->obj->sparse_heap_refs -= g->obj_refs - 1;
+         g->obj->holds -= g->obj_refs - 1;
       kh_obj_release(g->obj);
       kh_region_release(c, g->region);
       free(g);

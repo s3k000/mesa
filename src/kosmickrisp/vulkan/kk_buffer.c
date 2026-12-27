@@ -217,10 +217,13 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
 
 #if KK_REMOTE
    if (pdev->tiled && (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
-      /* A tile more, which stays empty: Metal rounds a texel view's offset and
-       * its size up to 16 KiB each before it compares them with the end. */
-      buffer->metal.handle =
-         kosm_tiled_buffer(dev->mtl_handle, align64(buffer->vk.size, KK_TILE_B) + KK_TILE_B);
+      /* For texel views a tile more, which stays empty: Metal rounds a view's offset
+       * and its size up to 16 KiB each before it compares them with the end. */
+      const bool texels = buffer->vk.usage & (VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+                                              VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT);
+      const uint64_t extra = texels ? KK_TILE_B : 0, most = kosm_tiled_buffer_most(dev->mtl_handle);
+      buffer->metal.handle = buffer->vk.size <= most - extra
+         ? kosm_tiled_buffer(dev->mtl_handle, align64(buffer->vk.size, KK_TILE_B) + extra) : NULL;
       if (!buffer->metal.handle) {
          vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);

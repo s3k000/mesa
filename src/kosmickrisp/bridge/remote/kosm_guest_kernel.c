@@ -709,14 +709,14 @@ lb_ring_record(struct kosm_loopback *lb, const uint32_t *r, uint32_t words,
    }
    case KOSM_OP_CREATE_RENDER_PIPELINE: {
       SIZE(struct kosm_create_render_pipeline);
-      CHECK((arg & ~KOSM_PL_MULTI_DRAW) == 0, KOSM_ERR_OP, "arg");
+      CHECK((arg & ~(KOSM_PL_MULTI_DRAW | KOSM_PL_WRITE_MASK)) == 0, KOSM_ERR_OP, "arg");
       const struct kosm_create_render_pipeline *c = (const void *)r;
       CHECK(!c->vertex || lb_kind_is(lb, c->vertex, LB_FUNCTION), KOSM_ERR_ID,
             "vertex");
       CHECK(!c->fragment || lb_kind_is(lb, c->fragment, LB_FUNCTION),
             KOSM_ERR_ID, "fragment");
       for (unsigned i = 0; i < KOSM_MAX_COLOR; i++)
-         CHECK(c->blend[i].pad == 0, KOSM_ERR_OP, "blend pad");
+         CHECK(c->blend[i].pad <= (arg & KOSM_PL_WRITE_MASK ? 0xf : 0), KOSM_ERR_OP, "write mask");
       if (!lb_create(lb, c->id, LB_RENDER_PIPELINE, false, pos, op))
          return false;
       break;

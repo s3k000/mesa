@@ -20,23 +20,6 @@
 #define MIN2(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-struct kh_tile {
-   struct kh_obj *heap;               /* with one of its sparse_heap_refs, or NULL */
-   uint64_t last;                     /* queue << 60 | commit_no of its last change */
-};
-
-struct kh_tiles {
-   uint32_t count, mapped;
-   uint32_t slices, per_slice;        /* a buffer is one slice of one level */
-   uint32_t levels;                   /* that can be named: the tail counts as one */
-   uint32_t first[17], width[17], height[17];
-   uint8_t flags;                     /* of a texture */
-   uint8_t tail;                      /* its first level in the mip tail, which `levels` ends with */
-   struct kh_tile *tile;
-   struct kh_tile_held { struct kh_obj *heap; uint32_t refs; } *held;
-   uint32_t held_count, held_cap;
-};
-
 static bool
 tiles_offered(const struct kh_ctx *c)
 {
@@ -44,9 +27,9 @@ tiles_offered(const struct kh_ctx *c)
 }
 
 static void
-tile_heap_drop(struct kh_obj *heap, uint32_t refs)
+tile_heap_drop(struct kh_obj *heap, uint64_t refs)
 {
-   heap->sparse_heap_refs -= refs - 1;
+   heap->holds -= refs - 1;
    kh_obj_release(heap);
 }
 
@@ -67,9 +50,11 @@ tiles_free(struct kh_obj *o)
       tile_heap_drop(heap, n);
    }
    for (uint32_t i = 0; i < t->held_count; i++)
-      tile_heap_drop(t->held[i].heap, t->held[i].refs);
+      tile_heap_drop(t->held[i], 1);
    if (o->ctx)
       o->ctx->tiles_total -= t->count;
+   free(t->tail_on);
+   free(t->tail_mapped);
    free(t->held);
    free(t->tile);
    free(t);
@@ -105,7 +90,15 @@ tiles_attach(struct kh_ctx *c, struct kh_obj *o, const struct kh_tiles *layout)
    }
    t->count = (uint32_t)n;
    t->tile = calloc(n, sizeof(*t->tile));
-   if (!t->tile) {
+   if ((t->flags & KOSM_TEXTURE_CODES) && t->tail < t->levels) {
+      t->tail_on = calloc((uint64_t)t->slices * t->width[t->tail], 1);
+      t->tail_mapped = calloc(t->slices, sizeof(*t->tail_mapped));
+   }
+   if (!t->tile || (!t->tail_on != !t->tail_mapped) ||
+       ((t->flags & KOSM_TEXTURE_CODES) && t->tail < t->levels && !t->tail_on)) {
+      free(t->tail_on);
+      free(t->tail_mapped);
+      free(t->tile);
       free(t);
       return KOSM_ERR_NO_MEMORY;
    }
@@ -137,7 +130,7 @@ create_tile_heap(struct kh_ctx *c, const struct kosm_create_heap *r)
       return err;
    o->size = size;
    o->tile_heap = true;
-   o->sparse_heap_refs = 1;
+   o->holds = 1;
    /* without memory it still stands, empty: a buffer placed in it answers
     * so in its value, and a mapping is refused */
    o->mtl = kh_x_new_tile_heap(c->host->device, size);
@@ -187,6 +180,25 @@ create_tiled_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b)
    return err;
 }
 
+static bool
+tiled_written(const struct kosm_create_texture *t)
+{
+   return t->usage & (MTL_TEXTURE_USAGE_SHADER_WRITE | MTL_TEXTURE_USAGE_SHADER_ATOMIC);
+}
+
+/* A shader that asks a tiled texture which shaders may write for residency codes can
+ * fault the GPU. The helper does not see what a shader asks. So it makes no such
+ * texture for a guest that has not made the twin to ask in its place: one that never
+ * heard of it, or that lost it on the way. */
+static struct kh_obj *
+tiled_twin(struct kh_ctx *c, const struct kosm_create_texture *t)
+{
+   struct kh_obj *twin = t->linear_stride ? kh_obj_get(c, t->linear_stride, KH_TEXTURE) : NULL;
+   return twin && twin->mtl && twin->tiles && (twin->tiles->flags & KOSM_TEXTURE_CODES) &&
+          twin->width == t->width && twin->height == t->height && twin->layers == t->layers &&
+          twin->levels == t->levels && twin->type == t->type && twin->format == t->pixel_format ? twin : NULL;
+}
+
 /* Beside create_texture()'s own checks. */
 static uint32_t
 tiled_texture_check(struct kh_ctx *c, const struct kosm_create_texture *t)
@@ -201,7 +213,8 @@ tiled_texture_check(struct kh_ctx *c, const struct kosm_create_texture *t)
                              t->pixel_format == MTL_PIXEL_FORMAT_Z32_FLOAT);
    if (!type || !format || t->samples != 1 || (t->flags != KOSM_TEXTURE_TILED && t->flags != (KOSM_TEXTURE_TILED | KOSM_TEXTURE_BLOCKS) &&
         t->flags != (KOSM_TEXTURE_TILED | KOSM_TEXTURE_CODES)) ||
-       t->memory.region != KOSM_REGION_PRIVATE || t->memory.offset || t->linear_stride) {
+       t->memory.region != KOSM_REGION_PRIVATE || t->memory.offset ||
+       (t->linear_stride && (!tiled_written(t) || (t->flags & KOSM_TEXTURE_CODES)))) {
       kh_why(c, "a tiled texture of this type, format, sample count, flags or memory");
       return KOSM_ERR_RANGE;
    }
@@ -211,7 +224,7 @@ tiled_texture_check(struct kh_ctx *c, const struct kosm_create_texture *t)
       kh_why(c, "a tiled texture of blocks of this type, format or size");
       return KOSM_ERR_RANGE;
    }
-   if ((t->flags & KOSM_TEXTURE_CODES) && !(t->usage & MTL_TEXTURE_USAGE_SHADER_WRITE)) {
+   if ((t->flags & KOSM_TEXTURE_CODES) && !tiled_written(t)) {
       kh_why(c, "a twin for the codes of a texture that needs none");
       return KOSM_ERR_RANGE;
    }
@@ -223,6 +236,15 @@ tiled_texture_new(struct kh_ctx *c, const struct kosm_create_texture *t, struct 
 {
    const bool cube = t->type == MTL_TEXTURE_TYPE_CUBE || t->type == MTL_TEXTURE_TYPE_CUBE_ARRAY;
    uint64_t layout = 0;
+   if (tiled_written(t) && !(t->flags & KOSM_TEXTURE_CODES)) {
+      struct kh_obj *twin = tiled_twin(c, t);
+      if (!twin) {
+         kh_log(c->host, KOSM_HOST_LOG_WARN, "ctx %u: no tiled texture %u that shaders write without its twin",
+                c->index, t->id);
+         return KOSM_ERR_NONE; /* its value says that there is none */
+      }
+      lies_under(o, twin);
+   }
    o->mtl = kh_x_new_tiled_texture(c->host->device, t, &layout);
    if (!o->mtl)
       return KOSM_ERR_NONE; /* its value says so */
@@ -307,12 +329,13 @@ tile_op_check(struct kh_ctx *c, const struct kosm_tile_op *op, struct kh_obj **r
    return KOSM_ERR_NONE;
 }
 
+/* The tile's hold on the heap goes over to the resource, for which one is enough. */
 static bool
 tiles_hold(struct kh_tiles *t, struct kh_obj *heap)
 {
    for (uint32_t i = 0; i < t->held_count; i++)
-      if (t->held[i].heap == heap) {
-         t->held[i].refs++;
+      if (t->held[i] == heap) {
+         heap->holds--; /* never the last: that is the resource's */
          return true;
       }
    if (t->held_count == t->held_cap) {
@@ -323,14 +346,14 @@ tiles_hold(struct kh_tiles *t, struct kh_obj *heap)
       t->held = p;
       t->held_cap = cap;
    }
-   t->held[t->held_count++] = (struct kh_tile_held){heap, 1};
+   t->held[t->held_count++] = heap;
    return true;
 }
 
 /* Heaps that tiles leave with a commit, let go when it is complete. */
 struct kh_tiles_left {
    struct kh_obj *heap;
-   uint32_t refs;
+   uint64_t refs;
 };
 
 static void
@@ -378,7 +401,7 @@ tile_op_note(struct kh_ctx *c, struct kh_obj *o, struct kh_obj *heap,
          tile->heap = heap;
          tile->last = now;
          if (heap) {
-            heap->sparse_heap_refs++;
+            heap->holds++;
             t->mapped++;
          }
       }
@@ -416,6 +439,7 @@ commit_tiles(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg
       if (!err) {
          b->ops[i].flags = resource[i]->tiles->flags;
          b->ops[i].tail = resource[i]->tiles->tail;
+         b->ops[i].leave = kh_twin_tail(resource[i]->tiles, &b->ops[i].op, heap[i] != NULL);
       }
       touched += (uint64_t)b->ops[i].op.width * b->ops[i].op.height;
    }

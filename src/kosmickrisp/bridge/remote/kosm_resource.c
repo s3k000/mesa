@@ -52,6 +52,8 @@ heap_destroy(struct kosm_object *object)
       }
       if (heap->range.id)
          kosm_hobj_release(dev, &heap->range);
+      if (heap->apart.id)
+         kosm_hobj_release(dev, &heap->apart);
       __atomic_sub_fetch(&dev->private_bytes, heap->size, __ATOMIC_RELAXED);
       return;
    }
@@ -561,24 +563,56 @@ pchunk_new(struct kosm_device *dev, uint64_t size, bool shared)
 /* The helper's heap for this memory, priv_lock held: a range of addresses with
  * bytes only where a buffer is, or a Metal heap whose tiles can be mapped too
  * (kosm_tiles.h). The record is published with the next one that waits. */
-bool
-kosm_heap_range(struct kosm_heap *heap, bool tiles)
+static uint32_t
+new_heap(struct kosm_heap *heap, bool tiles)
 {
    struct kosm_device *dev = heap->dev;
    const uint32_t id = kosm_new_id(dev, false);
    if (!id)
-      return false;
+      return 0;
    const struct kosm_create_heap r = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_HEAP, KOSM_WORDS(struct kosm_create_heap), 0),
       .id = id,
-      .size = kosm_u64_make(align64(heap->size, tiles ? KOSM_TILE_BYTES : KOSM_HOST_PAGE)),
+      .size = kosm_u64_make(tiles ? kosm_heap_tile_bytes(heap) : align64(heap->size, KOSM_HOST_PAGE)),
       .storage_mode = tiles ? 2 : 0,
       .kind = tiles ? KOSM_HEAP_TILES : KOSM_HEAP_RANGE,
    };
    kosm_ring_write(dev, &r, sizeof(r), false);
-   heap->range.id = id;
-   heap->tiles = tiles;
-   return true;
+   return id;
+}
+
+bool
+kosm_heap_range(struct kosm_heap *heap, bool tiles)
+{
+   heap->range.id = new_heap(heap, tiles);
+   heap->tiles = tiles && heap->range.id;
+   return heap->range.id != 0;
+}
+
+bool
+kosm_heap_tiles_apart(struct kosm_heap *heap)
+{
+   heap->apart.id = new_heap(heap, true);
+   return heap->apart.id != 0;
+}
+
+/* The helper takes no heap of more than max_buffer_length, so the last tile of
+ * memory that is nearly as large can be missing. */
+uint64_t
+kosm_heap_tile_bytes(const struct kosm_heap *heap)
+{
+   const uint64_t most = heap->dev->caps->max_buffer_length & ~(uint64_t)(KOSM_TILE_BYTES - 1);
+   return MIN2(align64(heap->size, KOSM_TILE_BYTES), most);
+}
+
+/* Whether memory that gets its first buffer now is made of tiles (kosm_tiles_enable). */
+static bool
+place_in_tiles(struct kosm_device *dev, const struct kosm_heap *heap, uint64_t bytes)
+{
+   const uint64_t all = align64(heap->size, KOSM_HOST_PAGE);
+   return LOAD_ACQ(&dev->tiled_heaps) && heap->size >= KOSM_TILE_BYTES &&
+          align64(heap->size, KOSM_TILE_BYTES) == kosm_heap_tile_bytes(heap) &&
+          (LOAD_ACQ(&dev->tiled_resources) || all - bytes <= all / 8);
 }
 
 /* KOSM_PRIVATE_PAGES: the buffer's bytes are the memory's own, at the
@@ -633,7 +667,7 @@ buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
    }
 
    if (!heap->range.id &&
-       !kosm_heap_range(heap, LOAD_ACQ(&dev->tiled_heaps) && heap->size >= KOSM_TILE_BYTES))
+       !kosm_heap_range(heap, place_in_tiles(dev, heap, hi - lo)))
       return false;
    const uint32_t range_id = heap->range.id;
 
@@ -1041,10 +1075,17 @@ no_memory(struct kosm_device *dev)
    return heap;
 }
 
+uint64_t
+kosm_tiled_buffer_most(mtl_device *device)
+{
+   return ((struct kosm_device *)device)->caps->max_buffer_length & ~(uint64_t)(KOSM_TILE_BYTES - 1);
+}
+
 mtl_buffer *
 kosm_tiled_buffer(mtl_device *device, uint64_t size)
 {
    struct kosm_device *dev = device;
+   STORE_REL(&dev->tiled_resources, true);
    struct kosm_buffer *b = kosm_object_new(sizeof(*b), KOSM_T_BUFFER, buffer_destroy);
    if (!b)
       return NULL;
@@ -1108,7 +1149,8 @@ texture_new(struct kosm_device *dev, struct kosm_object *memory,
       .levels = layout->levels,
       .flags = flags | (layout->optimized_layout ? KOSM_TEXTURE_OPTIMIZED : 0),
       .usage = layout->usage,
-      .linear_stride = (flags & KOSM_TEXTURE_LINEAR) ? stride : 0,
+      /* a tiled one: its twin's ID (kosm_tiles.h) */
+      .linear_stride = (flags & (KOSM_TEXTURE_LINEAR | KOSM_TEXTURE_TILED)) ? stride : 0,
    };
    const uint64_t end = kosm_ring_write(dev, &r, sizeof(r), false);
    if (named) {
@@ -1162,16 +1204,18 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
 }
 
 static mtl_texture *
-tiled_texture(mtl_device *device, const struct kk_image_layout *layout, uint8_t flags)
+tiled_texture(mtl_device *device, const struct kk_image_layout *layout, uint8_t flags, mtl_texture *codes)
 {
    struct kosm_device *dev = device;
    struct kosm_heap *none = no_memory(dev);
    if (!none)
       return NULL;
+   STORE_REL(&dev->tiled_resources, true);
    const struct kosm_ref ref = {KOSM_REGION_PRIVATE, 0};
    struct kk_image_layout plain = *layout;
    plain.optimized_layout = false;
-   struct kosm_texture *t = texture_new(dev, &none->base, NULL, &plain, ref, KOSM_TEXTURE_TILED | flags, 0);
+   struct kosm_texture *t = texture_new(dev, &none->base, NULL, &plain, ref, KOSM_TEXTURE_TILED | flags,
+                                        codes ? ((struct kosm_texture *)codes)->h.id : 0);
    mtl_release(none);
    if (t && !mtl_texture_get_gpu_resource_id(t)) {
       mtl_release(t);
@@ -1180,23 +1224,29 @@ tiled_texture(mtl_device *device, const struct kk_image_layout *layout, uint8_t 
    return t;
 }
 
-mtl_texture *
-kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout)
+bool
+kosm_tiled_texture_needs_codes(const struct kk_image_layout *layout)
 {
-   return tiled_texture(device, layout, 0);
+   return layout->usage & (MTL_TEXTURE_USAGE_SHADER_WRITE | MTL_TEXTURE_USAGE_SHADER_ATOMIC);
 }
 
 mtl_texture *
-kosm_tiled_texture_of_blocks(mtl_device *device, const struct kk_image_layout *layout)
+kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout, mtl_texture *codes)
+{
+   return tiled_texture(device, layout, 0, codes);
+}
+
+mtl_texture *
+kosm_tiled_texture_of_blocks(mtl_device *device, const struct kk_image_layout *layout, mtl_texture *codes)
 {
    const bool eight = util_format_get_blocksize(layout->format.pipe) == 8;
-   return tiled_texture(device, layout, eight ? KOSM_TEXTURE_BLOCKS : 0);
+   return tiled_texture(device, layout, eight ? KOSM_TEXTURE_BLOCKS : 0, codes);
 }
 
 mtl_texture *
 kosm_tiled_texture_codes(mtl_device *device, const struct kk_image_layout *layout)
 {
-   return tiled_texture(device, layout, KOSM_TEXTURE_CODES);
+   return tiled_texture(device, layout, KOSM_TEXTURE_CODES, NULL);
 }
 
 /* Whether a surface's texture is made as wide as its image

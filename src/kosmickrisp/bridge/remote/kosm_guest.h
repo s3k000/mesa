@@ -185,6 +185,7 @@ struct kosm_heap {
    struct kosm_region surface_region;
    struct kosm_hobj priv_buf; /* lazy Protocol 1.4 standalone private buffer */
    uint64_t priv_gpu;
+   struct kosm_hobj apart;    /* a heap of tiles beside a range, for tiled resources alone */
    struct kosm_hobj range;    /* lazy 1.6 heap of kind KOSM_HEAP_RANGE: the
                                  helper's addresses for this memory, or of kind
                                  KOSM_HEAP_TILES */
@@ -565,6 +566,7 @@ struct kosm_device {
    pthread_cond_t priv_cond;
    struct util_dynarray pchunks; /* struct kosm_pchunk *, the shared ones */
    bool tiled_heaps; /* kosm_tiles_enable(), atomic */
+   bool tiled_resources; /* there is or was one, atomic */
    struct kosm_heap *sparse_heap;
    struct util_vma_heap sparse_pages; /* a nonzero token is byte offset + one page */
    uint64_t sparse_used;
@@ -620,6 +622,8 @@ int kosm_wait(struct kosm_device *dev, uint32_t what, uint32_t index,
              uint64_t value, int64_t timeout_ns);
 void kosm_hobj_release(struct kosm_device *dev, struct kosm_hobj *h);
 bool kosm_heap_range(struct kosm_heap *heap, bool tiles);
+bool kosm_heap_tiles_apart(struct kosm_heap *heap);
+uint64_t kosm_heap_tile_bytes(const struct kosm_heap *heap);
 /* A COMMIT of the queue that is no stream: numbered and written here. */
 void kosm_queue_commit_record(struct kosm_queue *q, struct kosm_commit *rec, uint32_t bytes);
 struct kosm_named *kosm_as_new(struct kosm_device *dev, uint32_t id);

@@ -791,7 +791,10 @@ maps that texture in pages of 16 KiB. Operations count tiles of 64 KiB all the s
 **Lives.** The helper keeps a table of what is behind each tile. A heap the guest destroys lives until the last
 tile of it was taken away, or given again elsewhere, by a completed commit, or its resource is gone. If a tile is
 changed from one queue while its last change on another is not complete, the helper cannot know which comes
-last, and the heap that was there stays until the resource is gone.
+last, and the heap that was there stays until the resource is gone. What is placed in a heap keeps the heap,
+and a texture over a buffer keeps the buffer, both in the residency set too, also when the guest has destroyed
+them. A linear 2D texture over a tiled or sparse buffer is refused (`KOSM_ERR_RANGE`), a texel buffer over a
+tiled one is not.
 
 **What Metal needs** (macOS 27.3, an M6; the helper sees to it):
 
@@ -811,6 +814,11 @@ last, and the heap that was there stays until the resource is gone.
   restarted. Read-only ones were right in 38,000 of 38,000 tiles. So the guest's driver makes a twin with
   `KOSM_TEXTURE_CODES`, does every operation to both, reads the value from the one and the code from the other.
   The helper maps the twin in pages of 16 KiB, as its mip tail then never begins before the first one's.
+  - It cannot see what a shader asks. So it makes a tiled texture with write usage only for a guest that names a
+    twin of the same type, format, size and levels in `linear_stride`; else the texture's value has a status and
+    there is none. The twin stays as long as the texture.
+  - From the mip tail on the twin says "resident" when all tiles of the slice's tail are mapped. Which tile
+    of it is behind which level is not known, and this way no hole is ever called resident.
 
 `kosm_host_fuzz tiles` compares what the GPU reads with a model of all this.
 

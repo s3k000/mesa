@@ -43,9 +43,16 @@ kh_x_tiles_supported(void *device)
    return false;
 }
 
+/* Tests: so many heaps get no memory. */
+uint32_t kh_x_tile_heap_test_fail;
+
 void *
 kh_x_new_tile_heap(void *device, uint64_t size)
 {
+   if (kh_x_tile_heap_test_fail) {
+      kh_x_tile_heap_test_fail--;
+      return NULL;
+   }
    @autoreleasepool {
       MTLHeapDescriptor *d = [[MTLHeapDescriptor new] autorelease];
       d.type = MTLHeapTypePlacement;
@@ -154,6 +161,22 @@ kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64
  * giving again where a tile is already always was. So a tile of the helper's
  * own is given again after each unmap. It is made once for the process, holds
  * 64 KiB, and is in the residency set of every context that has tiled resources. */
+static const MTL4UpdateSparseBufferMappingOperation tiles_own_op = {
+   .mode = MTLSparseTextureMappingModeMap, .bufferRange = {0, 1}, .heapOffset = 0,
+};
+
+/* Given once and waited for, so that the first time after an unmap is again, too. */
+static void
+tiles_own_first(id<MTLDevice> dev, id<MTLBuffer> buffer, id<MTLHeap> heap)
+{
+   id<MTL4CommandQueue> queue = [[dev newMTL4CommandQueue] autorelease];
+   id<MTLSharedEvent> event = [[dev newSharedEvent] autorelease];
+   [queue updateBufferMappings:buffer heap:heap operations:&tiles_own_op count:1];
+   [queue signalEvent:event value:1];
+   if (queue && event && ![event waitUntilSignaledValue:1 timeoutMS:2000])
+      NSLog(@"kosm_host: the helper's own tile is not mapped yet");
+}
+
 bool
 kh_x_tiles_own(void *device, void *own[2])
 {
@@ -163,6 +186,8 @@ kh_x_tiles_own(void *device, void *own[2])
    dispatch_once(&once, ^{
       heap = kh_x_new_tile_heap(device, KOSM_TILE_BYTES);
       buffer = kh_x_new_tiled_buffer(device, KOSM_TILE_BYTES);
+      if (heap && buffer)
+         tiles_own_first(device, buffer, heap);
    });
    own[0] = buffer;
    own[1] = heap;
@@ -175,10 +200,7 @@ tiles_forget(id<MTL4CommandQueue> queue)
    void *own[2];
    if (!kh_x_tiles_own(queue.device, own))
       return;
-   const MTL4UpdateSparseBufferMappingOperation op = {
-      .mode = MTLSparseTextureMappingModeMap, .bufferRange = NSMakeRange(0, 1), .heapOffset = 0,
-   };
-   [queue updateBufferMappings:(id<MTLBuffer>)own[0] heap:(id<MTLHeap>)own[1] operations:&op count:1];
+   [queue updateBufferMappings:(id<MTLBuffer>)own[0] heap:(id<MTLHeap>)own[1] operations:&tiles_own_op count:1];
 }
 
 /* Queue-level updates, each between two event dependencies: without an event
@@ -205,8 +227,13 @@ tiles_submit(struct kh_queue *q, const struct kh_work *w, bool (^update)(id<MTL4
       [cb endCommandBuffer];
       return false;
    }
-   [enc barrierAfterQueueStages:MTLStageResourceState beforeStages:MTLStageBlit
+   /* All that comes after on this queue sees what lies behind the tiles now, also
+    * where the guest has no barrier of its own: Vulkan asks for none. */
+   const MTLStages here = MTLStageBlit | MTLStageDispatch | MTLStageAccelerationStructure;
+   [enc barrierAfterQueueStages:MTLStageResourceState beforeStages:here
               visibilityOptions:MTL4VisibilityOptionResourceAlias];
+   [enc barrierAfterStages:here beforeQueueStages:MTLStageAll
+         visibilityOptions:MTL4VisibilityOptionResourceAlias];
    [enc endEncoding];
    [cb endCommandBuffer];
 
@@ -287,8 +314,8 @@ blocks_update(struct quarters *w, const struct kosm_tile_op *op)
 
 /* The twin of a texture that shaders write (KOSM_TEXTURE_CODES): what is behind its
  * pages does not matter as long as something is. With pages of 16 KiB its mip tail
- * never begins before the other's (72,000 sizes tried), so whatever it has from
- * there on goes with the first tile of the other's tail. */
+ * never begins before the other's (72,000 sizes tried). Whatever it has from there on
+ * goes together (kh_twin_tail() says when). */
 static void
 codes_update(struct quarters *w, const struct kosm_tile_op *op, uint32_t tail)
 {
@@ -305,8 +332,6 @@ codes_update(struct quarters *w, const struct kosm_tile_op *op, uint32_t tail)
       }
       return;
    }
-   if (op->x)
-      return;
    const NSUInteger own = MIN(t.firstMipmapInTail, t.mipmapLevelCount);
    for (NSUInteger l = tail; l < own; l++) {
       const NSUInteger across = (MAX(t.width >> l, 1) + page.width - 1) / page.width;
@@ -345,7 +370,7 @@ kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w)
             struct quarters w = {.queue = queue, .texture = (id<MTLTexture>)b->ops[n].resource->mtl, .heap = heap};
             if (b->ops[n].flags & KOSM_TEXTURE_BLOCKS)
                blocks_update(&w, op);
-            else
+            else if (!b->ops[n].leave)
                codes_update(&w, op, b->ops[n].tail);
             quarters_flush(&w);
          } else {

@@ -19,8 +19,11 @@ struct kk_image_layout;
 
 bool kosm_tiles_supported(mtl_device *device);
 
-/* From now on private memory of a tile and more is made so that its tiles
- * can be mapped, and buffers bound to it share the bytes with tiled ones. */
+/* From now on private memory of a tile and more is made so that its tiles can be
+ * mapped, and buffers bound to it share the bytes with tiled ones: where a buffer
+ * takes nearly all of it, and everywhere from the first tiled resource on. Such memory
+ * is there whole. All other stays as it is, with bytes only where a buffer lies; tiles
+ * taken from it later are apart from those. */
 void kosm_tiles_enable(mtl_device *device);
 
 /* What a texture of this layout would be as a tiled one. */
@@ -34,11 +37,14 @@ bool kosm_tiled_layout_query(mtl_device *device, const struct kk_image_layout *l
 
 /* Both with nothing behind them. */
 mtl_buffer *kosm_tiled_buffer(mtl_device *device, uint64_t size);
-mtl_texture *kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout);
-/* One of the blocks of a compressed one, KOSM_TEXTURE_BLOCKS where that is needed. */
-mtl_texture *kosm_tiled_texture_of_blocks(mtl_device *device, const struct kk_image_layout *layout);
-/* The twin for the residency codes of one that shaders may write. */
+uint64_t kosm_tiled_buffer_most(mtl_device *device); /* the largest */
+/* One that shaders may write needs its twin for the residency codes, made before. */
+bool kosm_tiled_texture_needs_codes(const struct kk_image_layout *layout);
 mtl_texture *kosm_tiled_texture_codes(mtl_device *device, const struct kk_image_layout *layout);
+mtl_texture *kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout, mtl_texture *codes);
+/* One of the blocks of a compressed one, KOSM_TEXTURE_BLOCKS where that is needed. */
+mtl_texture *kosm_tiled_texture_of_blocks(mtl_device *device, const struct kk_image_layout *layout,
+                                          mtl_texture *codes);
 
 /* Tiles to change, gathered and sent as commits of the queue, in order. One
  * of buffer and texture; no heap takes away. Coordinates are in tiles; in a

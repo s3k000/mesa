@@ -69,7 +69,8 @@ kosm_tiled_layout_query(mtl_device *device, const struct kk_image_layout *layout
    return true;
 }
 
-/* The heap tiles come from, made if a buffer has not made it yet. */
+/* The heap tiles come from, made if a buffer has not made it yet, and beside the
+ * memory's own if that has buffers in it and is not of tiles. */
 static uint32_t
 heap_tiles(struct kosm_heap *heap)
 {
@@ -77,8 +78,11 @@ heap_tiles(struct kosm_heap *heap)
    if (heap->region || heap->size < KOSM_TILE_BYTES)
       return 0; /* memory with pages of the guest's */
    pthread_mutex_lock(&dev->priv_lock);
-   const bool ok = heap->range.id ? heap->tiles : kosm_heap_range(heap, true);
-   const uint32_t id = ok ? heap->range.id : 0;
+   uint32_t id = 0;
+   if (heap->range.id ? heap->tiles : kosm_heap_range(heap, true))
+      id = heap->range.id;
+   else if (heap->range.id && (heap->apart.id || kosm_heap_tiles_apart(heap)))
+      id = heap->apart.id;
    pthread_mutex_unlock(&dev->priv_lock);
    return id;
 }
@@ -116,7 +120,7 @@ kosm_tiles_map(struct kosm_tiles_batch *batch, const struct kosm_tiles_box *box,
       const uint64_t end = heap_offset + (uint64_t)box->width * box->height * KOSM_TILE_BYTES;
       id = heap_tiles(from);
       if (!id || heap_offset % KOSM_TILE_BYTES ||
-          end > align64(from->size, KOSM_TILE_BYTES))
+          end > kosm_heap_tile_bytes(from))
          return false;
    }
    if (batch->count == KOSM_TILE_OPS_MAX && !kosm_tiles_flush(batch))

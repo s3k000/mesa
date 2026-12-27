@@ -16,6 +16,8 @@
 #define TT_BUFFER       110u
 #define TT_TEX_A        111u          /* read, render target */
 #define TT_TEX_B        112u          /* read, write */
+#define TT_TWIN_B       113u          /* what a shader asks in its place */
+#define TT_TWIN_BLOCKS  114u
 #define TT_STAGING      (8u << 20)    /* 128 tiles of one byte each */
 #define TT_OUT          (24u << 20)
 
@@ -139,8 +141,13 @@ tt_open(void)
    tt_heap(TT_HEAP1, 48);
    tt_heap(TT_HEAP2, 16);
    tt_buffer(TT_BUFFER, TT_BUFFER_TILES);
-   const struct kosm_create_texture a = tt_texture_rec(TT_TEX_A, 0x05), b = tt_texture_rec(TT_TEX_B, 0x03);
+   const struct kosm_create_texture a = tt_texture_rec(TT_TEX_A, 0x05);
+   struct kosm_create_texture b = tt_texture_rec(TT_TEX_B, 0x03), twin = b;
+   twin.id = twin.serial = TT_TWIN_B;
+   twin.flags |= KOSM_TEXTURE_CODES;
+   b.linear_stride = TT_TWIN_B;
    rput(MD_CTX, &a, sizeof(a));
+   rput(MD_CTX, &twin, sizeof(twin));
    rput(MD_CTX, &b, sizeof(b));
    for (uint32_t v = 0; v < 128; v++) {
       memset(block, (int)v, KOSM_TILE_BYTES);
@@ -389,7 +396,7 @@ tt_lives(void)
    if (tt_first_byte(7) != 77)
       fail("tiles: a placed buffer's bytes are not the tile's");
    ctx_consumed(MD_CTX);
-   if (md_ctx->tiles_total != TT_BUFFER_TILES + 2 * TT_TEXTURE_TILES)
+   if (md_ctx->tiles_total != TT_BUFFER_TILES + 3 * TT_TEXTURE_TILES)
       fail("tiles: the context's count is off");
    ctx_close_at(MD_CTX, tt_serial);
 }
@@ -418,6 +425,214 @@ tt_two_queues(void)
    struct kh_obj *b = kh_obj_get(md_ctx, TT_BUFFER, KH_BUFFER);
    if (!b || !b->tiles)
       fail("tiles: no table");
+   ctx_close_at(MD_CTX, tt_serial);
+}
+
+/* ---- what holds what ---------------------------------------------------- */
+
+static struct kh_obj *
+tt_obj(uint32_t id, uint32_t kind)
+{
+   ctx_consumed(MD_CTX);
+   struct kh_obj *o = ctx_dead(md_ctx) ? NULL : kh_obj_get(md_ctx, id, kind);
+   if (!o) {
+      fprintf(stderr, "tiles: no object %u, error %u\n", id, md_ctx->hdr->error);
+      exit(1);
+   }
+   return o;
+}
+
+static uint32_t
+tt_status(uint32_t id)
+{
+   ctx_consumed(MD_CTX);
+   return ((const struct kosm_value_slot *)(md_ctx->block + md_ctx->values_offset))[id].status;
+}
+
+static void
+tt_holds(const struct kh_obj *o, uint64_t want, const char *what)
+{
+   ctx_consumed(MD_CTX);
+   if (o->holds != want) {
+      fprintf(stderr, "tiles: %s: held %llu times, not %llu\n", what, (unsigned long long)o->holds,
+              (unsigned long long)want);
+      exit(1);
+   }
+}
+
+static void
+tt_place_buffer(uint32_t id, uint32_t heap, uint64_t offset, uint64_t size)
+{
+   const struct kosm_create_buffer r = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER, KOSM_WORDS(r), 0), .id = id, .serial = id, .heap_id = heap,
+      .offset = kosm_u64_make(offset), .size = kosm_u64_make(size),
+   };
+   rput(MD_CTX, &r, sizeof(r));
+}
+
+static struct kosm_create_texture
+tt_over(uint32_t id, uint32_t buffer, bool texels)
+{
+   struct kosm_create_texture t = tt_texture_rec(id, 0x01);
+   t.type = texels ? MTL_TEXTURE_TYPE_TEXTURE_BUFFER : MTL_TEXTURE_TYPE_2D;
+   t.flags = KOSM_TEXTURE_LINEAR;
+   t.levels = 1;
+   t.width = 4096;
+   t.height = texels ? 1 : 4;
+   t.linear_stride = 16384;
+   t.memory = (struct kosm_ref){KOSM_REF_BUFFER_BIT | buffer, 0};
+   return t;
+}
+
+/* The object of the memory a thing lies in is there as long as the thing. */
+static void
+tt_parents(void)
+{
+   tt_open();
+   for (uint32_t kind = 0; kind < 2; kind++) { /* a heap of tiles, one for placing */
+      struct kosm_create_heap r = {
+         .hdr = KOSM_HDR(KOSM_OP_CREATE_HEAP, KOSM_WORDS(r), 0), .id = 150, .size = kosm_u64_make(1u << 20),
+         .storage_mode = 2, .kind = kind ? 0 : KOSM_HEAP_TILES};
+      rput(MD_CTX, &r, sizeof(r));
+      struct kh_obj *heap = tt_obj(150, KH_HEAP);
+      tt_place_buffer(151, 150, 0, 65536);
+      tt_place_buffer(152, 150, 65536, 65536);
+      tt_holds(heap, 3, "a heap with two buffers");
+      tt_destroy(150);
+      tt_mac_bytes(); /* graves are looked at */
+      tt_holds(heap, 2, "a destroyed heap with two buffers");
+      if (!heap->resident || !heap->mtl)
+         fail("tiles: a heap in use is not resident");
+      tt_destroy(151);
+      tt_mac_bytes();
+      tt_holds(heap, 1, "a destroyed heap with one buffer");
+      tt_destroy(152);
+      tt_mac_bytes();
+   }
+   /* a texel buffer, its buffer, and the heap behind that */
+   tt_heap(150, 16);
+   tt_buffer(151, 4);
+   tt_map1(151, 150, 0, 0, 4);
+   const struct kosm_create_texture t = tt_over(152, 151, true);
+   rput(MD_CTX, &t, sizeof(t));
+   struct kh_obj *heap = tt_obj(150, KH_HEAP), *buffer = tt_obj(151, KH_BUFFER);
+   tt_holds(buffer, 2, "a buffer with a texture over it");
+   tt_holds(heap, 5, "a heap with four tiles mapped");
+   tt_destroy(151);
+   tt_destroy(150);
+   tt_mac_bytes();
+   tt_holds(buffer, 1, "a destroyed buffer with a texture over it");
+   tt_holds(heap, 4, "the heap behind it");
+   if (!heap->resident || !buffer->resident)
+      fail("tiles: what is behind a texel buffer is not resident");
+   tt_destroy(152);
+   tt_mac_bytes();
+   /* an ordinary buffer too, with a texture of either kind */
+   tt_place_buffer(151, 0, 0, 65536);
+   for (uint32_t i = 0; i < 2; i++) {
+      const struct kosm_create_texture l = tt_over(152 + i, 151, i);
+      rput(MD_CTX, &l, sizeof(l));
+   }
+   buffer = tt_obj(151, KH_BUFFER);
+   tt_holds(buffer, 3, "a buffer with two textures over it");
+   tt_destroy(151);
+   tt_mac_bytes();
+   tt_holds(buffer, 2, "a destroyed buffer with two textures over it");
+   ctx_close_at(MD_CTX, tt_serial); /* the rest goes in any order */
+}
+
+/* A guest can take a heap's tiles from two queues for as long as it likes. */
+static void
+tt_counts(void)
+{
+   tt_open();
+   tt_heap(150, TT_BUFFER_TILES);
+   struct kh_obj *heap = tt_obj(150, KH_HEAP), *b = tt_obj(TT_BUFFER, KH_BUFFER);
+   for (uint32_t i = 0; i < 2000; i++) {
+      tt_queue = i % 2;
+      tt_map1(TT_BUFFER, 150, 0, 0, TT_BUFFER_TILES);
+      if (i % 200 == 199)
+         tt_wait();
+   }
+   tt_queue = 0;
+   tt_mac_bytes();
+   tt_holds(heap, 1 + TT_BUFFER_TILES + b->tiles->held_count, "a heap mapped from two queues");
+   if (b->tiles->held_count > 1)
+      fail("tiles: a heap noted twice");
+   /* as if there had been 2^32 of them */
+   heap->holds += UINT32_MAX - TT_BUFFER_TILES;
+   tt_map1(TT_BUFFER, 150, 0, 0, TT_BUFFER_TILES);
+   tt_map1(TT_BUFFER, 0, 0, 0, TT_BUFFER_TILES);
+   tt_mac_bytes();
+   tt_holds(heap, 1ull + UINT32_MAX - TT_BUFFER_TILES + b->tiles->held_count, "a heap with many holds");
+   heap->holds -= UINT32_MAX - TT_BUFFER_TILES;
+   tt_destroy(150);
+   tt_mac_bytes();
+   ctx_close_at(MD_CTX, tt_serial);
+}
+
+/* A heap that got no memory: what is placed in it says so, wherever it lies. */
+static void
+tt_no_memory(void)
+{
+   tt_open();
+   tt_obj(TT_BUFFER, KH_BUFFER);
+   kh_x_tile_heap_test_fail = 1;
+   tt_heap(150, 16);
+   tt_place_buffer(151, 150, 256, 4096);
+   tt_place_buffer(152, 150, 65536, 65536);
+   tt_obj(152, KH_BUFFER);
+   if (tt_status(151) != KOSM_ERR_NO_MEMORY || tt_status(152) != KOSM_ERR_NO_MEMORY)
+      fail("tiles: a buffer in a heap without memory");
+   tt_destroy(150);
+   tt_destroy(151);
+   tt_mac_bytes();
+   ctx_close_at(MD_CTX, tt_serial);
+}
+
+/* The twin of a texture with a tail of many tiles: "resident" for all or none. */
+static void
+tt_twin_tail(void)
+{
+   tt_open();
+   struct kosm_create_texture t = tt_texture_rec(150, 0x03);
+   t.flags |= KOSM_TEXTURE_CODES;
+   t.width = 16384;
+   t.height = 128;
+   t.levels = 15;
+   rput(MD_CTX, &t, sizeof(t));
+   const struct kh_tiles *tiles = tt_obj(150, KH_TEXTURE)->tiles;
+   const uint32_t all = tiles->width[tiles->tail], half = all / 2;
+   if (all < 2 || tiles->tail >= tiles->levels)
+      fail("tiles: no tail of more than one tile");
+   tt_heap(151, all);
+   tt_heap(152, all);
+   const struct { uint32_t heap, x, width, mapped; } step[] = {
+      {151, 0, half, half}, {151, 0, half, half}, {152, half, all - half, all}, {152, 0, 1, all},
+      {0, 0, half, all - half}, {0, 0, 1, all - half}, {151, 0, half, all}, {0, all - 1, 1, all - 1}, {0, 0, all, 0}};
+   for (uint32_t i = 0; i < sizeof(step) / sizeof(step[0]); i++) {
+      const struct kosm_tile_op op = {150, step[i].heap, 0, step[i].x, step[i].width, .height = 1,
+                                      .level = tiles->tail};
+      tt_map(&op, 1);
+      ctx_consumed(MD_CTX);
+      if (tiles->tail_mapped[0] != step[i].mapped) {
+         fprintf(stderr, "tiles: step %u: %u tiles of the tail, not %u\n", i, tiles->tail_mapped[0], step[i].mapped);
+         exit(1);
+      }
+      struct kosm_tile_op again = {.resource = 150, .x = 0, .width = 1, .height = 1, .level = tiles->tail};
+      const bool full = step[i].mapped == all;
+      struct kh_tiles copy = *tiles;
+      uint8_t on[64];
+      uint32_t mapped = tiles->tail_mapped[0];
+      if (all > sizeof(on))
+         fail("tiles: a longer tail than thought");
+      memcpy(on, tiles->tail_on, all);
+      copy.tail_on = on;
+      copy.tail_mapped = &mapped;
+      if (kh_twin_tail(&copy, &again, false) != !full)
+         fail("tiles: taking one tile of the tail away");
+   }
+   tt_wait();
    ctx_close_at(MD_CTX, tt_serial);
 }
 
@@ -508,11 +723,27 @@ tt_refusals(void)
       tt_refused("a bad operation behind a good one", KOSM_ERR_ID);
    }
    TT_TEX("a tiled texture", 0, );
+   TT_TEX("a texture over a tiled buffer that is not one of texels", KOSM_ERR_RANGE, t = tt_over(140, TT_BUFFER, false));
+   TT_TEX("a twin's id for one that is not written", KOSM_ERR_RANGE, t.linear_stride = TT_TWIN_B);
+   TT_TEX("a twin's twin", KOSM_ERR_RANGE, t.flags |= KOSM_TEXTURE_CODES; t.usage = 3; t.linear_stride = TT_TWIN_B);
    TT_TEX("a 3D one", KOSM_ERR_RANGE, t.type = MTL_TEXTURE_TYPE_3D; t.width = t.height = 64; t.levels = 1);
    TT_TEX("a linear one", KOSM_ERR_RANGE, t.flags |= KOSM_TEXTURE_LINEAR);
    TT_TEX("one with memory", KOSM_ERR_RANGE, t.memory.offset = 4);
    TT_TEX("one with stencil", KOSM_ERR_RANGE, t.pixel_format = 260);
 #define TT_BLOCKS t.flags |= KOSM_TEXTURE_BLOCKS, t.pixel_format = 103, t.width = t.height = 512, t.levels = 1, t.usage = 3
+   {
+      struct kosm_create_texture t = tt_texture_rec(TT_TWIN_BLOCKS, 0x03);
+      TT_BLOCKS;
+      t.flags = KOSM_TEXTURE_TILED | KOSM_TEXTURE_CODES;
+      rput(MD_CTX, &t, sizeof(t));
+      t.id = t.serial = 140;
+      t.flags = KOSM_TEXTURE_TILED | KOSM_TEXTURE_BLOCKS;
+      t.linear_stride = TT_TWIN_BLOCKS;
+      rput(MD_CTX, &t, sizeof(t));
+      if (!tt_obj(140, KH_TEXTURE)->mtl)
+         fail("tiles: no texture of blocks with its twin");
+      tt_refused("one of blocks with its twin", 0);
+   }
    TT_TEX("one of blocks", 0, TT_BLOCKS);
    TT_TEX("one of blocks that is not tiled", KOSM_ERR_RANGE, TT_BLOCKS; t.flags = KOSM_TEXTURE_BLOCKS);
    TT_TEX("one of blocks with 16 bytes", KOSM_ERR_RANGE, TT_BLOCKS; t.pixel_format = 123);
@@ -542,6 +773,30 @@ tt_refusals(void)
    TT_REC("a tiled buffer of a page", KOSM_ERR_RANGE, kosm_create_buffer,
           .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER, KOSM_WORDS(struct kosm_create_buffer), KOSM_BUFFER_TILED),
           .id = 140, .size = kosm_u64_make(16384), .options = 0x20);
+   /* shaders write only a texture whose twin is there and alike */
+   for (uint32_t i = 0; i < 8; i++) {
+      struct kosm_create_texture t = tt_texture_rec(143 + i, 0x03);
+      t.linear_stride = TT_TWIN_B;
+      switch (i) {
+      case 1: t.linear_stride = 0; break;
+      case 2: t.linear_stride = TT_TEX_A; break; /* no twin */
+      case 3: t.linear_stride = 9999; break;
+      case 4: t.width = 256; break;
+      case 5: t.levels = 3; break;
+      case 6: t.pixel_format = 115; break;
+      case 7: t.usage = 0x21; t.pixel_format = 53 /* R32Uint */; t.linear_stride = 0; break; /* atomics write too */
+      }
+      rput(MD_CTX, &t, sizeof(t));
+      const struct kh_obj *o = tt_obj(143 + i, KH_TEXTURE);
+      if ((o->mtl != NULL) != (i == 0) || (tt_status(143 + i) == 0) != (i == 0)) {
+         fprintf(stderr, "tiles: a written texture, way %u: made %d, status %u\n", i, o->mtl != NULL, tt_status(143 + i));
+         exit(1);
+      }
+   }
+   tt_destroy(TT_TWIN_B);
+   tt_mac_bytes();
+   if (!kh_obj_get(md_ctx, 143, KH_TEXTURE)->under->mtl)
+      fail("tiles: a twin went before its texture");
    /* a texel buffer over a tiled buffer is one of Metal's */
    struct kosm_create_texture tb = tt_texture_rec(141, 0x03);
    tb.type = MTL_TEXTURE_TYPE_TEXTURE_BUFFER;
@@ -582,6 +837,12 @@ test_tiles(int argc, char **argv)
       tt_lives();
    if (!*what || !strcmp(what, "queues"))
       tt_two_queues();
+   if (!*what || !strcmp(what, "holds")) {
+      tt_parents();
+      tt_counts();
+      tt_no_memory();
+      tt_twin_tail();
+   }
    if (!*what || !strcmp(what, "refuse"))
       tt_refusals();
    if (!sentinel_ok())

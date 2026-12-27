@@ -41,7 +41,15 @@
  * code when every operation on the first is done to it too. A guest's shaders must
  * not ask a tiled texture with write usage itself: Metal has wrong codes for it, and
  * the GPU may look for them where there is no memory (M6, macOS 27.3), a page fault
- * that ends the context. Reads that do not ask are not affected. */
+ * that ends the context. Reads that do not ask are not affected.
+ *
+ * The helper cannot see what a shader asks. So a tiled texture with write usage names
+ * its twin, made before, in linear_stride (0 for all others). Without a twin of the
+ * same type, format, size and levels there is no texture: its value has a status. The
+ * twin stays as long as the texture does.
+ *
+ * The levels of the twin from the mip tail on say "resident" when all tiles of the
+ * slice's tail are mapped. */
 #define KOSM_TEXTURE_CODES (1u << 5)
 
 /* COMMIT flag: no streams, but 1 to KOSM_TILE_OPS_MAX struct kosm_tile_op

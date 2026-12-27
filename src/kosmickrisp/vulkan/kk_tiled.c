@@ -113,10 +113,11 @@ kk_tiled_image_init(struct kk_device *dev, struct kk_image *image)
    return VK_SUCCESS;
 }
 
+/* The twin of the texture with this layout, before that. */
 static VkResult
 create_codes(struct kk_device *dev, struct kk_image *image, const struct kk_image_layout *layout)
 {
-   if (!(layout->usage & MTL_TEXTURE_USAGE_SHADER_WRITE))
+   if (!kosm_tiled_texture_needs_codes(layout))
       return VK_SUCCESS;
    image->tiles->codes = kosm_tiled_texture_codes(dev->mtl_handle, layout);
    return image->tiles->codes ? VK_SUCCESS : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -144,22 +145,27 @@ create_blocks(struct kk_device *dev, struct kk_image *image)
    layout.format.mtl = kk_get_va_format(layout.format.pipe)->mtl_pixel_format;
    layout.usage |= MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_SHADER_WRITE |
                    MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
-   t->blocks = kosm_tiled_texture_of_blocks(dev->mtl_handle, &layout);
-   return t->blocks ? create_codes(dev, image, &layout) : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   const VkResult result = create_codes(dev, image, &layout);
+   if (result != VK_SUCCESS)
+      return result;
+   t->blocks = kosm_tiled_texture_of_blocks(dev->mtl_handle, &layout, t->codes);
+   return t->blocks ? VK_SUCCESS : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 }
 
 VkResult
 kk_tiled_image_create(struct kk_device *dev, struct kk_image *image)
 {
    struct kk_image_plane *plane = &image->planes[0];
-   plane->mtl_handle = kosm_tiled_texture(dev->mtl_handle, &plane->layout);
+   const bool blocks = image->vk.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+   VkResult result = blocks ? VK_SUCCESS : create_codes(dev, image, &plane->layout);
+   if (result != VK_SUCCESS)
+      return result;
+   plane->mtl_handle = kosm_tiled_texture(dev->mtl_handle, &plane->layout, image->tiles->codes);
    if (!plane->mtl_handle)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    if (image->vk.base.object_name)
       mtl_resource_set_label(plane->mtl_handle, image->vk.base.object_name);
-   if (image->vk.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
-      return create_blocks(dev, image);
-   return create_codes(dev, image, &plane->layout);
+   return blocks ? create_blocks(dev, image) : VK_SUCCESS;
 }
 
 uint64_t
@@ -207,7 +213,7 @@ kk_tiled_buffer_residency_create(struct kk_device *dev, struct kk_buffer *buffer
       .format = {.pipe = format, .mtl = kk_get_va_format(format)->mtl_pixel_format},
       .swizzle = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W},
    };
-   buffer->residency = kosm_tiled_texture(dev->mtl_handle, &layout);
+   buffer->residency = kosm_tiled_texture(dev->mtl_handle, &layout, NULL);
    if (!buffer->residency)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    buffer->residency_gpu_resource_id = mtl_texture_get_gpu_resource_id(buffer->residency);

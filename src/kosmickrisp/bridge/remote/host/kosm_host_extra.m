@@ -341,7 +341,8 @@ kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
       }
       id<MTLBuffer> b = (id<MTLBuffer>)buffer;
       d.resourceOptions = b.resourceOptions;
-      if (b.sparseBufferTier != MTLBufferSparseTierNone) /* a tiled buffer: nil without it */
+      /* A tiled buffer: nil without it. The ones with pages of 16 KiB do not get here. */
+      if (b.sparseBufferTier != MTLBufferSparseTierNone)
          d.placementSparsePageSize = MTLSparsePageSize64;
       return [b newTextureWithDescriptor:d offset:offset bytesPerRow:stride];
    }
