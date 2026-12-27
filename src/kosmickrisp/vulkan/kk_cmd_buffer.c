@@ -312,7 +312,10 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    kk_cmd_release_resources(dev, cmd, true);
    util_dynarray_fini(&cmd->large_bos);
 #if KK_RAY_QUERY
-   util_dynarray_fini(&cmd->as_serial_pending);
+   kk_as_cmd_forget(cmd);
+   util_dynarray_fini(&cmd->as_ops);
+   util_dynarray_fini(&cmd->as_roots);
+   _mesa_hash_table_destroy(cmd->as_builds, NULL);
 #endif
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->ts_resolves);
@@ -368,7 +371,8 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
 #if KK_RAY_QUERY
-   cmd->as_serial_pending = UTIL_DYNARRAY_INIT;
+   cmd->as_ops = UTIL_DYNARRAY_INIT;
+   cmd->as_roots = UTIL_DYNARRAY_INIT;
 #endif
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
@@ -395,7 +399,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
     * recording: the referenced VkQueryPool may already have been destroyed. */
    util_dynarray_clear(&cmd->ts_resolves);
 #if KK_RAY_QUERY
-   util_dynarray_clear(&cmd->as_serial_pending);
+   kk_as_cmd_forget(cmd);
 #endif
 
    /* Ensure closed command buffer so we can start it again */
@@ -1533,8 +1537,8 @@ kk_root_needs_upload(struct kk_cmd_buffer *cmd,
         dev->vk.physical->supported_features.pipelineStatisticsQuery))
       return true;
 #if KK_RAY_QUERY
-   uint64_t sbt = kk_as_query_sbt_addr(dev);
-   if (sbt && (!desc->root.addr || desc->root.query_sbt != sbt))
+   /* A later directory is put in when the commands are submitted. */
+   if (!desc->root.addr && kk_as_query_sbt_addr(dev))
       return true;
 #endif
    return false;
@@ -1560,6 +1564,17 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 #endif
 
    memcpy(root_ptr.cpu, root, sizeof(*root));
+#if KK_RAY_QUERY
+   if (root->query_sbt) {
+      struct kk_root_descriptor_table *copy = root_ptr.cpu;
+      uint64_t *place = &copy->query_sbt;
+      util_dynarray_append(&cmd->as_roots, place);
+      if (!cmd->as_dir)
+         cmd->as_dir = root->query_sbt;
+      else if (cmd->as_dir != root->query_sbt)
+         cmd->as_dir = UINT64_MAX;
+   }
+#endif
    if (cmd->in_meta) {
       struct kk_root_descriptor_table *copy = root_ptr.cpu;
       memset(copy->statistics, 0, sizeof(copy->statistics));
@@ -1598,6 +1613,7 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
 
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
+   cmd->precomp_args = NULL;
    mtl_compute_pipeline_state *pipeline = kk_device_lib_pipeline(dev, idx);
 
    /* A kernel the build could not compile (kk_clc --air), or whose pipeline
@@ -1650,6 +1666,7 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
 #endif
    if (unlikely(!data_gpu.gpu))
       return;
+   cmd->precomp_args = data_gpu.cpu;
 
 #if KK_PVG_TRACKING
    pvg_encoder_set_bound_tracking(encoder);

@@ -650,14 +650,14 @@ void kosm_blob_written(struct kosm_device *dev, struct kosm_region *region,
 void kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_named *as,
                          uint32_t shape, uint32_t count, bool opaque,
                          uint64_t input, uint64_t scratch);
-void kosm_s_build_as2(mtl_compute_encoder *encoder, struct kosm_named *dst,
+uint32_t *kosm_s_build_as2(mtl_compute_encoder *encoder, struct kosm_named *dst,
                       struct kosm_named *src, bool update, uint32_t type,
                       uint32_t flags, uint32_t count,
                       const struct kosm_as_geometry *geoms, uint64_t instances,
                       uint64_t scratch, uint64_t scratch_bytes);
-void kosm_s_copy_as(mtl_compute_encoder *encoder, uint32_t mode,
+uint32_t *kosm_s_copy_as(mtl_compute_encoder *encoder, uint32_t mode,
                     struct kosm_named *src, struct kosm_named *dst);
-void kosm_s_write_as_size(mtl_compute_encoder *encoder, struct kosm_named *as,
+uint32_t *kosm_s_write_as_size(mtl_compute_encoder *encoder, struct kosm_named *as,
                           uint64_t dst_addr);
 void kosm_cmdbuf_retain(mtl_command_buffer *cmd, void *obj);
 bool kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk);

@@ -348,15 +348,20 @@ libkk_as_serialize(global ulong *dst, global const ulong *blas_addrs,
       dst[7ul + (ulong)i] = blas_addrs ? blas_addrs[i] : 0ul;
 }
 
-/* Copy `count` 64-bit words from src to dst (used during TLAS deserialization
- * to capture any host-patched BLAS handles from the serialization header). */
+/* The tables beside a top structure: of each instance its offset into the hit
+ * table and the address of its bottom structure. Either may be left out. */
 KERNEL(32)
-libkk_as_copy_u64(global ulong *dst, global const ulong *src, uint count)
+libkk_as_copy_tables(global uint *dst_offsets, global const uint *src_offsets,
+                     global ulong *dst_addrs, global const ulong *src_addrs,
+                     uint count)
 {
    uint i = cl_global_id.x;
    if (i >= count)
       return;
-   dst[i] = src[i];
+   if (dst_offsets && src_offsets)
+      dst_offsets[i] = src_offsets[i];
+   if (dst_addrs && src_addrs)
+      dst_addrs[i] = src_addrs[i];
 }
 
 /* Legacy RT v1 single-geometry conversion kernel (fallback without RT v2). */
