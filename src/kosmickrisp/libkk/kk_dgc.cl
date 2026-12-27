@@ -83,12 +83,14 @@ libkk_dgc_sequences(constant struct libkk_dgc_info *info)
 /*
  * Metal wants the address of an index buffer from the CPU. For a sequence
  * that brings its own the indices are copied to the heap, 32 bits wide, and
- * the draw is pointed at them. Its topology stays, so do its restarts.
+ * the draw is pointed at them. Its topology stays, and so do its restarts if
+ * it has them. Without, the largest index of 8 or 16 bits is a vertex.
  */
 KERNEL(1024)
 libkk_dgc_indices(global const uint32_t *stream, global uint32_t *draws,
                   global struct poly_heap *heap, uint32_t stream_stride_el,
-                  uint32_t first_sequence, uint32_t dxgi_formats)
+                  uint32_t first_sequence, uint32_t dxgi_formats,
+                  uint32_t restarts)
 {
    uint i = cl_group_id.x;
    uint tid = cl_local_id.x;
@@ -147,7 +149,7 @@ libkk_dgc_indices(global const uint32_t *stream, global uint32_t *draws,
             index = ((global const uint16_t *)indices)[el];
          else
             index = ((global const uint8_t *)indices)[el];
-         if (index == restart)
+         if (restarts && index == restart)
             index = 0xffffffffu;
       }
       out[k] = index;

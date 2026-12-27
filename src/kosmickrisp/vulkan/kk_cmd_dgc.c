@@ -246,7 +246,8 @@ kk_dgc_prepare(struct kk_cmd_buffer *cmd, struct libkk_dgc_info *info,
       libkk_dgc_indices(cmd, kk_grid_1d(1024u * count), true,
                         info->stream + layout->index_src_offset_B, info->draws,
                         heap, info->stream_stride_el, info->first_sequence,
-                        layout->index_mode_is_dx);
+                        layout->index_mode_is_dx,
+                        cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable);
    }
 
    mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
