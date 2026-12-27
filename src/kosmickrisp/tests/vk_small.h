@@ -122,7 +122,7 @@ static VkBuffer buffer(uint64_t size, VkBufferCreateFlags flags, VkMemoryRequire
    return b;
 }
 
-static struct buf host_buffer(uint64_t size)
+__attribute__((unused)) static struct buf host_buffer(uint64_t size)
 {
    struct buf b;
    VkMemoryRequirements r;

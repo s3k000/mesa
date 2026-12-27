@@ -1,0 +1,224 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * VK_EXT_device_generated_commands: indexed draws that bring their own index
+ * buffer and push constant (libkk_dgc_indices), against a model. No window.
+ *
+ * dgc [few|many|restart...]     all without an argument; KK_DRIVER names the driver
+ */
+#include "../vk_small.h"
+
+#include "at_vert.h"
+#include "value_frag.h"
+
+#define S       256u
+#define MOST    600u                  /* more than a batch of the driver's */
+#define INDICES 4096u                 /* of each draw's part of the index buffer */
+
+struct sequence {
+   VkBindIndexBufferIndirectCommandEXT ib;
+   uint32_t value;
+   VkDrawIndexedIndirectCommand draw;
+};
+
+static struct buf stream, indices, number, image;
+static VkDeviceAddress stream_at, indices_at, number_at;
+static VkImage target;
+static VkImageView view;
+static VkPipeline points, lines;
+static VkIndirectCommandsLayoutEXT commands;
+static PFN_vkCmdExecuteGeneratedCommandsEXT CmdExecuteGeneratedCommandsEXT_;
+static uint32_t want[S * S];
+
+static struct buf made(uint64_t size, VkDeviceAddress *at)
+{
+   struct buf b;
+   VkMemoryRequirements r;
+   I(GetDeviceProcAddr);
+   PFN_vkGetBufferDeviceAddress address = (PFN_vkGetBufferDeviceAddress)GetDeviceProcAddr(dev, "vkGetBufferDeviceAddress");
+   OK(CreateBuffer_(dev, &(VkBufferCreateInfo){VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+      .usage = BUFFER_USE | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT}, NULL, &b.b));
+   GetBufferMemoryRequirements_(dev, b.b, &r);
+   b.m = memory(r.size, r.memoryTypeBits, true);
+   OK(BindBufferMemory_(dev, b.b, b.m, 0));
+   OK(MapMemory_(dev, b.m, 0, VK_WHOLE_SIZE, 0, (void **)&b.p));
+   *at = address(dev, &(VkBufferDeviceAddressInfo){VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b.b});
+   return b;
+}
+
+static VkPipeline pipeline(VkPrimitiveTopology topology, bool restart)
+{
+   const VkFormat f = VK_FORMAT_R32_UINT;
+   const VkPipelineCreateFlags2CreateInfoKHR fl = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+      .flags = VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT};
+   const VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, &fl,
+      .colorAttachmentCount = 1, .pColorAttachmentFormats = &f};
+   const VkPipelineShaderStageCreateInfo st[2] = {
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+       .module = module(at_vert, sizeof(at_vert)), .pName = "main"},
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+       .module = module(value_frag, sizeof(value_frag)), .pName = "main"}};
+   VkPipeline p;
+   OK(CreateGraphicsPipelines_(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+      VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, .stageCount = 2, .pStages = st, .layout = layout,
+      .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
+      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topology, .primitiveRestartEnable = restart},
+      .pViewportState = &(VkPipelineViewportStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1, .pViewports = &(VkViewport){0, 0, S, S, 0, 1}, .scissorCount = 1, .pScissors = &(VkRect2D){{0, 0}, {S, S}}},
+      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1},
+      .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = 1},
+      .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1, .pAttachments = &(VkPipelineColorBlendAttachmentState){.colorWriteMask = 15}}}, NULL, &p));
+   return p;
+}
+
+/* Draws the first `count` of `most` sequences and compares the pictures. */
+static void draw_and_compare(VkPipeline p, uint32_t count, uint32_t most)
+{
+   *number.p = count;
+   begin();
+   image_to(target, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+   CmdBeginRendering_(cmd, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {S, S}},
+      .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &(VkRenderingAttachmentInfo){
+         VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE}});
+   CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   const VkGeneratedCommandsPipelineInfoEXT pi = {VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT, .pipeline = p};
+   CmdExecuteGeneratedCommandsEXT_(cmd, false, &(VkGeneratedCommandsInfoEXT){
+      VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT, &pi, .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .indirectCommandsLayout = commands, .indirectAddress = stream_at, .indirectAddressSize = most * sizeof(struct sequence),
+      .maxSequenceCount = most, .sequenceCountAddress = number_at, .maxDrawCount = 1});
+   CmdEndRendering_(cmd);
+   barrier();
+   CmdCopyImageToBuffer_(cmd, target, VK_IMAGE_LAYOUT_GENERAL, image.b, 1, &(VkBufferImageCopy){
+      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {S, S, 1}});
+   finish();
+   uint32_t drawn = 0;
+   for (uint32_t i = 0; i < S * S; i++) {
+      drawn += want[i] != 0;
+      CHECK(image.p[i] == want[i], "pixel %u: %u, not %u", i, image.p[i], want[i]);
+   }
+   CHECK(drawn > 100, "only %u pixels to draw", drawn);
+}
+
+static const VkIndexType types[3] = {VK_INDEX_TYPE_UINT8_EXT, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32};
+
+static void some(uint32_t count, uint32_t most)
+{
+   struct sequence *s = (void *)stream.p;
+   memset(want, 0, sizeof(want));
+   for (uint32_t k = 0; k < most; k++) {
+      const uint32_t t = rnd() % 3, bytes = 1u << t, has = 16 + rnd() % 200, at = k * INDICES;
+      uint8_t *d = (uint8_t *)indices.p + at;
+      for (uint32_t i = 0; i < has; i++) {
+         /* now and then the largest one, which is a vertex like any other here */
+         const uint32_t v = rnd() % 16 ? rnd() % 65536 : 0xffffffff;
+         memcpy(d + i * bytes, &v, bytes);
+      }
+      const bool large = k % 16 == 5; /* no heap has room for it, and those beside it are drawn */
+      s[k] = (struct sequence){{indices_at + at, has * bytes, types[t]}, k + 1,
+         {large ? 1u << 28 : 1 + rnd() % has, 1, rnd() % 8, 0, 0}};
+      for (uint32_t i = 0; k < count && !large && i < s[k].draw.indexCount; i++) {
+         const uint32_t el = s[k].draw.firstIndex + i;
+         uint32_t v = 0; /* past the end of its buffer an index is 0 */
+         if (el < has)
+            memcpy(&v, d + el * bytes, bytes);
+         if (v < S * S)
+            want[v] = k + 1;
+      }
+   }
+   draw_and_compare(points, count, most);
+}
+
+static void few(void) { some(3, 4); }
+
+static void many(void)
+{
+   some(40, 48);
+   some(MOST - 7, MOST);
+}
+
+/* Lines on every fourth row, with a restart between: one missed is a line across. */
+static void restart(void)
+{
+   for (uint32_t t = 0; t < 3; t++) {
+      struct sequence *s = (void *)stream.p;
+      const uint32_t bytes = 1u << t, rows = t ? 16 : 1;
+      memset(want, 0, sizeof(want));
+      for (uint32_t k = 0; k < 4; k++) {
+         uint8_t *d = (uint8_t *)indices.p + k * INDICES;
+         uint32_t n = 0;
+         for (uint32_t r = 0; r < rows; r++) {
+            /* 8 bits reach the first row only: two pieces of it */
+            const uint32_t row = t ? (k * rows + r) * 4 * S : k * 64;
+            const uint32_t v[6] = {row, row + (t ? 200 : 20), 0xffffffff, row + (t ? 210 : 30), row + (t ? 250 : 50), 0xffffffff};
+            for (uint32_t i = 0; i < 6; i++, n++)
+               memcpy(d + n * bytes, &v[i], bytes);
+            for (uint32_t x = v[0]; x < v[1]; x++)
+               want[x] = k + 1;
+            for (uint32_t x = v[3]; x < v[4]; x++)
+               want[x] = k + 1;
+         }
+         s[k] = (struct sequence){{indices_at + k * INDICES, n * bytes, types[t]}, k + 1, {n, 1, 0, 0, 0}};
+      }
+      draw_and_compare(lines, 4, 4);
+   }
+}
+
+int main(int argc, char **argv)
+{
+   setvbuf(stdout, NULL, _IONBF, 0);
+   VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT dgc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT};
+   VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, &dgc};
+   VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT, &m5};
+   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &u8};
+   VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+   open_physical(&f12);
+   if (!dgc.deviceGeneratedCommands) {
+      puts("SKIP: no generated commands");
+      return 0;
+   }
+   static const char *const ext[] = {"VK_EXT_device_generated_commands", "VK_KHR_maintenance5", "VK_EXT_index_type_uint8"};
+   open_device(3, ext);
+   I(GetDeviceProcAddr);
+   CmdExecuteGeneratedCommandsEXT_ = (PFN_vkCmdExecuteGeneratedCommandsEXT)GetDeviceProcAddr(dev, "vkCmdExecuteGeneratedCommandsEXT");
+   PFN_vkCreateIndirectCommandsLayoutEXT CreateLayout =
+      (PFN_vkCreateIndirectCommandsLayoutEXT)GetDeviceProcAddr(dev, "vkCreateIndirectCommandsLayoutEXT");
+   const VkPushConstantRange range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
+   OK(CreatePipelineLayout_(dev, &(VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1, .pPushConstantRanges = &range}, NULL, &layout));
+   const VkIndirectCommandsIndexBufferTokenEXT ib = {VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT};
+   const VkIndirectCommandsPushConstantTokenEXT pc = {range};
+   const VkIndirectCommandsLayoutTokenEXT tokens[3] = {
+      {VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT, .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT,
+       .data.pIndexBuffer = &ib, .offset = offsetof(struct sequence, ib)},
+      {VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT, .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT,
+       .data.pPushConstant = &pc, .offset = offsetof(struct sequence, value)},
+      {VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT, .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT,
+       .offset = offsetof(struct sequence, draw)}};
+   OK(CreateLayout(dev, &(VkIndirectCommandsLayoutCreateInfoEXT){VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+      .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, .indirectStride = sizeof(struct sequence),
+      .pipelineLayout = layout, .tokenCount = 3, .pTokens = tokens}, NULL, &commands));
+   VkDeviceAddress unused;
+   stream = made(MOST * sizeof(struct sequence), &stream_at);
+   indices = made(MOST * INDICES, &indices_at);
+   number = made(16, &number_at);
+   image = made(S * S * 4, &unused);
+   VkMemoryRequirements r;
+   OK(CreateImage_(dev, &(VkImageCreateInfo){VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R32_UINT, .extent = {S, S, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = 1,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT}, NULL, &target));
+   GetImageMemoryRequirements_(dev, target, &r);
+   OK(BindImageMemory_(dev, target, memory(r.size, r.memoryTypeBits, false), 0));
+   OK(CreateImageView_(dev, &(VkImageViewCreateInfo){VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = target,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R32_UINT,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}, NULL, &view));
+   points = pipeline(VK_PRIMITIVE_TOPOLOGY_POINT_LIST, false);
+   lines = pipeline(VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, true);
+   static const struct test tests[] = {{"few", few}, {"many", many}, {"restart", restart}};
+   return run_tests(argc, argv, tests, 3);
+}
