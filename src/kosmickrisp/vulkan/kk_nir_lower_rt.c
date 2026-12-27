@@ -2305,6 +2305,12 @@ stages_by_id(void *mem_ctx, const struct kk_rt_pipeline *pipeline)
 /* KK_KOSM_RT_MAX_STEPS=N: a lower bound than KK_RT_MAX_STEPS, for tests. */
 DEBUG_GET_ONCE_NUM_OPTION(rt_max_steps, "KK_KOSM_RT_MAX_STEPS", KK_RT_MAX_STEPS)
 
+bool
+kk_rt_stats(void)
+{
+   return debug_get_option_rt_stats();
+}
+
 uint32_t
 kk_rt_max_steps(void)
 {
@@ -2768,6 +2774,18 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          &ub, offsetof(struct kk_rt_dispatch_params, raygen), NULL, false);
 
       nir_def *can_run = nir_ine_imm(&ub, rg_sbt.general_or_chit_id, 0);
+      if (debug_get_option_rt_stats()) {
+         /* For kk_rt_tables_report */
+         nir_def *found = load_rt_param(
+            &ub, 1, 64, offsetof(struct kk_rt_dispatch_params, found_addr), 8);
+         nir_push_if(&ub, nir_iand(&ub, nir_ieq_imm(&ub, worker_id, 0),
+                                   nir_ine_imm(&ub, found, 0)));
+         nir_store_global(&ub,
+                          nir_bcsel(&ub, can_run, rg_sbt.general_or_chit_id,
+                                    nir_imm_int(&ub, -1)),
+                          found, .align_mul = 4, .write_mask = 0x1);
+         nir_pop_if(&ub, NULL);
+      }
       if (!ctx.inline_calls)
          can_run = nir_iand(
             &ub, can_run,

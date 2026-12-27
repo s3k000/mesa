@@ -18,6 +18,7 @@
 #include "kk_format.h"
 #include "kk_image_view.h"
 #include "kk_physical_device.h"
+#include "kk_rt_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_command_buffer.h"
@@ -312,6 +313,9 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    kk_cmd_release_resources(dev, cmd, true);
    util_dynarray_fini(&cmd->large_bos);
 #if KK_RAY_QUERY
+#if KK_AIR
+   kk_rt_tables_forget_cmd(cmd, true);
+#endif
    kk_as_cmd_forget(cmd);
    util_dynarray_fini(&cmd->as_ops);
    util_dynarray_fini(&cmd->as_roots);
@@ -374,6 +378,8 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->large_bos = UTIL_DYNARRAY_INIT;
 #if KK_RAY_QUERY
    cmd->as_ops = UTIL_DYNARRAY_INIT;
+   cmd->rt_copies = UTIL_DYNARRAY_INIT;
+   cmd->rt_launches = UTIL_DYNARRAY_INIT;
    cmd->as_roots = UTIL_DYNARRAY_INIT;
 #endif
 
@@ -402,6 +408,9 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
    util_dynarray_clear(&cmd->ts_resolves);
 #if KK_RAY_QUERY
    kk_as_cmd_forget(cmd);
+#if KK_AIR
+   kk_rt_tables_forget_cmd(cmd, false);
+#endif
 #endif
 
    /* Ensure closed command buffer so we can start it again */

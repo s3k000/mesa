@@ -155,7 +155,8 @@ if kk_ray_query
   kk_files += files('kk_acceleration.c')
 endif
 if kk_ray_query and kk_air
-  kk_files += files('kk_rt_pipeline.h', 'kk_rt_pipeline.c', 'kk_nir_lower_rt.c')
+  kk_files += files('kk_rt_pipeline.h', 'kk_rt_pipeline.c', 'kk_nir_lower_rt.c',
+                    'kk_rt_table.h', 'kk_rt_table.c')
 endif
 if kk_air
   kk_files += files('kk_air.c', 'kk_air.h')

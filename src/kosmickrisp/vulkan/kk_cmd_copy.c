@@ -15,6 +15,7 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
+#include "kk_rt_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
@@ -44,6 +45,11 @@ kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
          kk_as_track_buffer_copy(cmd, src->vk.device_address + region->srcOffset,
                                  dst->vk.device_address + region->dstOffset,
                                  region->size);
+#if KK_AIR
+         kk_rt_tables_note_copy(cmd, src->vk.device_address + region->srcOffset,
+                                dst->vk.device_address + region->dstOffset,
+                                region->size);
+#endif
       }
 #endif
    }

@@ -14,6 +14,7 @@
 #include "kk_image.h"
 #include "kk_physical_device.h"
 #include "kk_rt_pipeline.h"
+#include "kk_rt_table.h"
 #if KK_REMOTE
 #include "kk_tiled.h"
 #endif
@@ -189,6 +190,9 @@ static void
 check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
 {
    kk_rt_report_bound(dev);
+#if KK_RAY_QUERY && KK_AIR
+   kk_rt_tables_report(dev);
+#endif
    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
 #if KK_REMOTE
       kk_device_set_lost(dev, "Kosmodrom command queue error %u: %s",
@@ -569,6 +573,9 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        * submissions. Kosmodrom's helper encodes a committed stream again
        * (bridge/remote/PROTOCOL.md 2): there it is committed as it is. */
       const bool rerecord = cmd_buffer->submitted && !KK_REMOTE;
+#if KK_RAY_QUERY && KK_AIR
+      kk_rt_tables_submit(cmd_buffer);
+#endif
 #if KK_RAY_QUERY
       if (kk_cmd_buffer_has_work(cmd_buffer) && kk_as_cmd_has_ops(cmd_buffer)) {
          /* Its earlier submission may be in this very batch. */

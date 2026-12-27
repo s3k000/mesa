@@ -28,6 +28,9 @@ struct kk_buffer {
     * kk_as_note_input */
    struct rb_node as_input;
    bool is_as_input;
+   /* By its address, for kk_rt_table.c */
+   struct rb_node rt_table;
+   bool is_rt_table;
 
    struct {
       mtl_buffer *handle;

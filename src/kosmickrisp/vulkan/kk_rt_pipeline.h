@@ -109,7 +109,7 @@ struct kk_rt_dispatch_params {
    uint32_t max_steps;                /* 168, KK_RT_MAX_STEPS */
    uint32_t pad;                      /* 172 */
    uint64_t report_addr;              /* 176, gets 1 when max_steps is reached */
-   uint64_t pad2;                     /* 184 */
+   uint64_t found_addr;               /* 184, gets the shader's ID, or ~0; or 0 */
 };
 static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
               "kk_rt_dispatch_params must be 192 bytes");
@@ -127,6 +127,8 @@ static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
  * Pipelines without a stack have no such loop. */
 #define KK_RT_MAX_STEPS (1u << 24)
 
+/* KK_KOSM_RT_STATS=1 */
+bool kk_rt_stats(void);
 /* KK_RT_MAX_STEPS or less */
 uint32_t kk_rt_max_steps(void);
 

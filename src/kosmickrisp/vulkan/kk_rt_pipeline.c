@@ -11,6 +11,7 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
+#include "kk_rt_table.h"
 #include "kk_shader.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -39,6 +40,7 @@ kk_rt_device_init(struct kk_device *dev)
    dev->rt.indirect_prep_tried = false;
    dev->rt.shader_ids = NULL;
    dev->rt.report = NULL;
+   kk_rt_tables_init(dev);
    dev->rt.shaders = NULL;
    dev->rt.next_pipeline_cookie = 0u;
 }
@@ -58,6 +60,7 @@ kk_rt_device_finish(struct kk_device *dev)
       kk_destroy_bo(dev, dev->rt.report);
       dev->rt.report = NULL;
    }
+   kk_rt_tables_finish(dev);
    simple_mtx_destroy(&dev->rt.lock);
 }
 
@@ -354,6 +357,8 @@ kk_rt_init_stages(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       if (!dst->known)
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       dst->shader_id = dst->known->id;
+      if (dst->stage == MESA_SHADER_RAYGEN)
+         kk_rt_tables_note_raygen(dev, dst->shader_id);
 
       if (pipeline->is_library &&
           dst->stage != MESA_SHADER_ANY_HIT &&
@@ -910,6 +915,10 @@ kk_CmdTraceRaysKHR(
       .indirect_dims_addr = 0,
       .max_steps = kk_rt_max_steps(),
       .report_addr = dev->rt.report ? dev->rt.report->gpu : 0,
+      .found_addr = kk_rt_tables_note_launch(
+         cmd, pipeline,
+         pRaygenShaderBindingTable ? pRaygenShaderBindingTable->deviceAddress
+                                   : 0),
    };
    struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
    if (unlikely(!params_ptr.gpu))

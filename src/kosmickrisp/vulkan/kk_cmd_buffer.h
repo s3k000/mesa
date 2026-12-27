@@ -428,6 +428,8 @@ struct kk_cmd_buffer {
     * ~0 when not the same */
    struct util_dynarray as_roots;
    uint64_t as_dir;
+   /* struct kk_rt_copy and struct kk_rt_launch, see kk_rt_table.h */
+   struct util_dynarray rt_copies, rt_launches;
 #endif
 
    /* Retained push descriptor buffers across soft resets (0=gfx, 1=cs, 2=rt). */
