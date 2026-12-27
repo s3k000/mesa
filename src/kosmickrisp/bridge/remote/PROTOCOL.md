@@ -1644,9 +1644,10 @@ value slot is written only after its object exists).
   `MTL4PipelineDataSetSerializer` on a separate archiver compiler, one build at a time (the
   serializer crashes with several async builds in flight). Metal's own cache on
   disk gives the archiver what the builder's compiler made, in some 10 ms also for a kernel that
-  took a minute; without that cache it is a second compile, which the log says. Either way it waits
-  while a program waits for a pipeline, at most 10 s each. Of a burst the archiver takes 128
-  pipelines (`GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX`), of large kernels eight times as many.
+  took a minute; without that cache it is a second compile on the slow
+  cores, which the log says. Of a burst the archiver takes 128 pipelines
+  (`GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX`), of large kernels eight times as many, up to 256 MiB of
+  their libraries. It saves 3 s after the last, and every 30 s while a burst goes on.
   - **A generation's name is the SHA-256 of its bytes** (the first 16 bytes, hex). At start the
     helper opens every generation, in the background (builds wait for it; 80-100 ms for the
     80 MB of three Counter-Strike 2 sessions), after it hashed the file: one whose bytes are not what was written is

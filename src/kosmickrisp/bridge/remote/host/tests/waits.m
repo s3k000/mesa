@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * Usage: waits DIR  (compiles only; Metal 4, no guest, no Xcode; README.md)
  *
- * Who waits for a large kernel raises the thread that builds it, once, and only then. The
- * store's work waits as long as somebody waits, and its queue has room for large kernels.
+ * Who waits for a large kernel raises the thread that builds it, once, and only then. The store
+ * gets on while somebody waits, and its queue has room for large kernels.
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -14,7 +14,9 @@
 
 extern _Atomic uint32_t kosm_host_pipeline_test_crashes;
 extern _Atomic uint32_t kosm_host_pipeline_test_hold_ms;
-extern _Atomic uint32_t kosm_host_pipeline_test_large_ms;
+extern _Atomic uint32_t kosm_host_pipeline_test_large_ms, kosm_host_pipeline_test_archive_ms;
+extern _Atomic uint32_t kosm_host_pipeline_save_ms;
+extern _Atomic uint64_t kosm_host_pipeline_archive_bytes;
 
 static struct kosm_host_pipelines *P;
 static int bad;
@@ -139,38 +141,69 @@ crowd(id<MTLDevice> device)
    return queues && built;
 }
 
-/* A program waits for a kernel that takes long, and meanwhile four small ones and two large ones
- * are built. The store takes none before the wait is over, and then all but three small ones. */
-static bool
-store(id<MTLDevice> device, const char *dir)
+static struct kosm_host_pipelines *
+with_store(id<MTLDevice> device, const char *dir, NSString *name)
 {
-   setenv("GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX", "1", 1);
-   P = kosm_host_pipelines_create((__bridge void *)device,
-                                  [@(dir) stringByAppendingPathComponent:@"waits.mtl4archive"].UTF8String);
-   struct kosm_host_pipeline_stats st;
+   return kosm_host_pipelines_create((__bridge void *)device,
+                                     [@(dir) stringByAppendingPathComponent:name].UTF8String);
+}
+
+/* A program waits for a kernel that takes long. What is built meanwhile gets into the store and
+ * onto the disk, though the burst has not ended. */
+static bool
+burst(id<MTLDevice> device, const char *dir)
+{
+   P = with_store(device, dir, @"burst.mtl4archive");
+   kosm_host_pipeline_save_ms = 100;
    kosm_host_pipeline_test_hold_ms = 4000;
    struct kosm_host_pipeline *slow = ask(true, 20);
    dispatch_group_t g = dispatch_group_create();
    dispatch_group_async(g, dispatch_queue_create("waiter", NULL), ^{ kosm_host_pipeline_get(slow); });
    usleep(300000);
    kosm_host_pipeline_test_hold_ms = 0;
-   for (unsigned i = 0; i < 6; i++) {
-      struct kosm_host_pipeline *pl = ask(i >= 4, 20);
+   for (unsigned i = 0; i < 4; i++) {
+      struct kosm_host_pipeline *pl = ask(i == 3, 20);
       kosm_host_pipeline_get(pl); /* ahead of the queue, which the slow one may hold up */
       kosm_host_pipeline_release(pl);
+      usleep(100000);
    }
-   usleep(100000);
+   struct kosm_host_pipeline_stats st;
    kosm_host_pipelines_stats(P, &st);
    const bool early = kosm_host_pipeline_ready(slow);
-   const uint64_t before = st.archived;
    dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
    kosm_host_pipeline_release(slow);
+   kosm_host_pipelines_destroy(P);
+   kosm_host_pipeline_save_ms = 30000;
+   const bool ok = !early && st.archived >= 3 && st.saves;
+   printf("%s: %llu of 4 in the store and %llu saves while a program waited%s\n", ok ? "PASS" : "FAIL",
+          (unsigned long long)st.archived, (unsigned long long)st.saves, early ? " (it was too short)" : "");
+   return ok;
+}
+
+/* The archiver is slow. Of what comes while it has its first pipeline, its queue takes no more
+ * small ones, but large ones, up to so many bytes. */
+static bool
+queue(id<MTLDevice> device, const char *dir, NSString *name, uint64_t bytes, unsigned large, unsigned want)
+{
+   setenv("GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX", "1", 1);
+   P = with_store(device, dir, name);
+   const uint64_t usual = kosm_host_pipeline_archive_bytes;
+   kosm_host_pipeline_archive_bytes = bytes ? bytes : usual;
+   kosm_host_pipeline_test_archive_ms = 1500;
+   for (unsigned i = 0; i < 4 + large; i++) {
+      struct kosm_host_pipeline *pl = ask(i >= 4, 20);
+      kosm_host_pipeline_get(pl);
+      kosm_host_pipeline_release(pl);
+   }
+   kosm_host_pipeline_test_archive_ms = 0;
    kosm_host_pipelines_save(P);
+   struct kosm_host_pipeline_stats st;
    kosm_host_pipelines_stats(P, &st);
    kosm_host_pipelines_destroy(P);
-   const bool ok = !early && !before && st.archived == 4;
-   printf("%s: %llu in the store while a program waited%s, %llu of 4 after it\n", ok ? "PASS" : "FAIL",
-          (unsigned long long)before, early ? " (it was too short)" : "", (unsigned long long)st.archived);
+   kosm_host_pipeline_archive_bytes = usual;
+   const bool ok = st.archived == want;
+   printf("%s: a slow archiver took %llu of 4 small and %u large ones, %u wanted\n", ok ? "PASS" : "FAIL",
+          (unsigned long long)st.archived, large, want);
    return ok;
 }
 
@@ -256,6 +289,8 @@ main(int argc, char **argv)
       kosm_host_pipelines_stats(P, &st);
       printf("%s: waits at any moment\n", all && !st.refused ? "PASS" : "FAIL");
       kosm_host_pipelines_destroy(P);
-      return !high(device) || !crowd(device) || !store(device, argv[1]) || bad || !all || st.refused;
+      return !high(device) || !crowd(device) || !burst(device, argv[1]) ||
+             !queue(device, argv[1], @"queue.mtl4archive", 0, 2, 3) ||
+             !queue(device, argv[1], @"bytes.mtl4archive", 700 << 10, 3, 3) || bad || !all || st.refused;
    }
 }

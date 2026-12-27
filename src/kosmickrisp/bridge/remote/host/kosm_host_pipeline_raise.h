@@ -21,11 +21,13 @@
  * the queue either. Included by kosm_host_pipeline.m.
  */
 
-static bool
+/* The bytes of a large library, 0 for others. */
+static uint64_t
 library_large(MTL4FunctionDescriptor *f)
 {
-   return [f isKindOfClass:[MTL4LibraryFunctionDescriptor class]] &&
-          objc_getAssociatedObject(((MTL4LibraryFunctionDescriptor *)f).library, &large_tag);
+   if (![f isKindOfClass:[MTL4LibraryFunctionDescriptor class]])
+      return 0;
+   return [objc_getAssociatedObject(((MTL4LibraryFunctionDescriptor *)f).library, &large_tag) unsignedLongLongValue];
 }
 
 /* With large_lock held. The builder leaves the compiler only under that lock, so its
