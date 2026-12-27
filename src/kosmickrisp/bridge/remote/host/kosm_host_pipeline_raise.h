@@ -12,7 +12,8 @@
  * So a large kernel that nobody waits for yet, and that takes from half a second to
  * minutes, gets a thread of its own, which whoever waits for the kernel raises. One
  * that is waited for before it starts is asked for at user-initiated and needs no
- * thread, like all others.
+ * thread, like all others. Where GUESTHOUSE_KOSM_BG_QOS is user-initiated already, as on
+ * Macs with 8 fast cores and more, there is nothing to raise and none gets a thread.
  *
  * macOS gives a process 64 threads for its queues, and with all of them in the compiler
  * nothing else would get on. So only large_most large kernels are built that way at
@@ -37,16 +38,23 @@ lend(struct kosm_host_pipeline *pl)
       atomic_fetch_add(&pl->owner->st.raised, 1);
 }
 
-/* A program waits for this pipeline. */
 static void
-raise_build(struct kosm_host_pipeline *pl)
+take_back(struct kosm_host_pipeline *pl)
+{
+   if (pl->raised)
+      pthread_override_qos_class_end_np(pl->raised);
+   pl->raised = NULL;
+}
+
+/* A program waits for this pipeline, until wait_over(). */
+static void
+wait_begins(struct kosm_host_pipeline *pl)
 {
    struct kosm_host_pipelines *p = pl->owner;
    dispatch_block_t go = nil;
    os_unfair_lock_lock(&p->large_lock);
-   if (!pl->wanted && pl->building)
+   if (!pl->waiters++ && pl->building)
       lend(pl);
-   pl->wanted = true;
    if (pl->held) {
       go = pl->held;
       pl->held = nil;
@@ -57,6 +65,17 @@ raise_build(struct kosm_host_pipeline *pl)
       dispatch_async(p->urgent, go);
 }
 
+/* The last who waited takes the priority back: its context may be gone, the build goes on. */
+static void
+wait_over(struct kosm_host_pipeline *pl)
+{
+   struct kosm_host_pipelines *p = pl->owner;
+   os_unfair_lock_lock(&p->large_lock);
+   if (!--pl->waiters)
+      take_back(pl);
+   os_unfair_lock_unlock(&p->large_lock);
+}
+
 /* Runs `go`, which builds a large kernel, now or when there is a place for it. */
 static void
 large_start(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, dispatch_block_t go)
@@ -65,8 +84,8 @@ large_start(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, dispat
       dispatch_semaphore_signal(p->slots);
    pl->slot = false;
    os_unfair_lock_lock(&p->large_lock);
-   const bool place = !pl->wanted && p->large_in < p->large_most;
-   const bool now = place || pl->wanted;
+   const bool place = !pl->waiters && p->large_in < p->large_most;
+   const bool now = place || pl->waiters;
    if (place) {
       p->large_in++;
       pl->placed = true;
@@ -111,7 +130,7 @@ static bool
 build_large(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, MTL4ComputePipelineDescriptor *d)
 {
    os_unfair_lock_lock(&p->large_lock);
-   const bool wanted = pl->wanted;
+   const bool wanted = pl->waiters;
    os_unfair_lock_unlock(&p->large_lock);
    if (wanted)
       return false;
@@ -120,7 +139,7 @@ build_large(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, MTL4Co
          os_unfair_lock_lock(&p->large_lock);
          pl->builder = pthread_self();
          pl->building = true;
-         if (pl->wanted)
+         if (pl->waiters)
             lend(pl);
          os_unfair_lock_unlock(&p->large_lock);
          if (kosm_host_pipeline_test_large_ms)
@@ -131,9 +150,7 @@ build_large(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, MTL4Co
                                                                                       error:&e];
          os_unfair_lock_lock(&p->large_lock);
          pl->building = false;
-         if (pl->raised)
-            pthread_override_qos_class_end_np(pl->raised);
-         pl->raised = NULL;
+         take_back(pl);
          os_unfair_lock_unlock(&p->large_lock);
          if (!compiled(p, pl, s != nil, e, false))
             pipeline_ended(pl, s, e, "compute", d);

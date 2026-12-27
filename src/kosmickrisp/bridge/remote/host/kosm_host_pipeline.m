@@ -163,7 +163,7 @@ struct kosm_host_pipelines {
    /* large kernels nobody waits for yet (kosm_host_pipeline_raise.h) */
    dispatch_queue_t large;       /* a thread each, GUESTHOUSE_KOSM_BG_QOS */
    os_unfair_lock large_lock;
-   uint32_t large_most, large_in; /* places, and those taken */
+   uint32_t large_most, large_in; /* places, and those taken; most is 0 where nothing is to be raised */
    NSMutableArray<NSValue *> *large_held; /* pipelines that wait for a place */
    dispatch_semaphore_t slots;   /* builds of the queue in Metal's compiler */
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
@@ -213,13 +213,13 @@ struct kosm_host_pipeline {
    dispatch_block_t start;        /* hands the build to Metal's compiler */
    dispatch_block_t build;        /* what it handed over last */
    bool alone;                    /* it is built, or will be, with nothing beside it */
-   bool large;                    /* built by build_large() */
+   bool large;                    /* its library is */
    bool renamed;                  /* its functions have names of the moment: not for the archive */
    bool test_lost;                /* the harness: as if there were none */
    bool placed;                   /* it has one of the places of large kernels */
    /* under the owner's large_lock */
    dispatch_block_t held;         /* starts it, while it waits for a place */
-   bool wanted;                   /* a program waits for it */
+   uint32_t waiters;              /* programs that wait for it */
    bool building;                 /* `builder` is in Metal's compiler with it */
    pthread_t builder;
    pthread_override_t raised;     /* what the waiter lent it */
@@ -931,7 +931,7 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
          in_flight = 48;
       p->slots = dispatch_semaphore_create(in_flight);
       p->large_lock = OS_UNFAIR_LOCK_INIT;
-      p->large_most = MIN(MAX(pcores, 4u), 16u);
+      p->large_most = pipeline_bg_qos() < QOS_CLASS_USER_INITIATED ? MIN(MAX(pcores, 4u), 16u) : 0;
       p->large_held = [NSMutableArray array];
       p->large = dispatch_queue_create("kosm.pipelines.large",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, pipeline_bg_qos(), 0));
@@ -1828,9 +1828,10 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          if (max_threads)
             d.maxTotalThreadsPerThreadgroup = max_threads;
          pl->large = library_large(fn);
+         const bool raisable = pl->large && p->large_most;
          dispatch_block_t build = ^{
             d.computeFunctionDescriptor = again_as(pl, d.computeFunctionDescriptor);
-            if (pl->large && build_large(p, pl, d))
+            if (raisable && build_large(p, pl, d))
                return;
             [p->compiler newComputePipelineStateWithDescriptor:d
                                            compilerTaskOptions:copy_options(p)
@@ -1839,7 +1840,7 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
                                                    pipeline_ended(pl, s, e, "compute", d);
                                              }];
          };
-         if (pl->large)
+         if (raisable)
             large_start(p, pl, ^{ compile(p, pl, build); });
          else
             compile(p, pl, build);
@@ -1944,7 +1945,7 @@ kosm_host_pipeline_get_unless(struct kosm_host_pipeline *pl, _Atomic bool *quit)
        * user-initiated QoS (the compiler service runs a request at its
        * sender's QoS), without a slot; a large one that is with the
        * compiler already is raised */
-      raise_build(pl);
+      wait_begins(pl);
       int no = 0;
       if (atomic_compare_exchange_strong(&pl->started, &no, 1)) {
          atomic_fetch_add(&p->st.hurried, 1);
@@ -1956,10 +1957,12 @@ kosm_host_pipeline_get_unless(struct kosm_host_pipeline *pl, _Atomic bool *quit)
          /* the build goes on without us (it holds its own reference) */
          while (dispatch_group_wait(pl->done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC)))
             if (atomic_load(quit)) {
+               wait_over(pl);
                dispatch_group_leave(waiting);
                return NULL;
             }
       }
+      wait_over(pl);
       dispatch_group_leave(waiting);
       uint64_t w = now_ns() - t0;
       atomic_fetch_add(&p->st.waits, 1);

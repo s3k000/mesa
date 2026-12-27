@@ -48,6 +48,18 @@ ask(bool large, unsigned length)
    return kosm_host_pipeline_compute(P, &cp, (__bridge void *)fn);
 }
 
+/* A wait whose context closes after 60 ms. */
+static void
+leaves(struct kosm_host_pipeline *pl)
+{
+   __block _Atomic bool quit = false;
+   dispatch_group_t g = dispatch_group_create();
+   dispatch_group_async(g, dispatch_queue_create("leaves", NULL), ^{ kosm_host_pipeline_get_unless(pl, &quit); });
+   usleep(60000);
+   quit = true;
+   dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+}
+
 static void *
 waiter(void *arg)
 {
@@ -70,6 +82,25 @@ check(const char *what, bool built, uint64_t raised)
           (unsigned long long)(st.raised - before), (unsigned long long)raised);
    before = st.raised;
    bad += !ok;
+}
+
+/* Where builds have the high priority anyway, there is nothing to raise. */
+static bool
+high(id<MTLDevice> device)
+{
+   setenv("GUESTHOUSE_KOSM_BG_QOS", "initiated", 1);
+   P = kosm_host_pipelines_create((__bridge void *)device, "");
+   setenv("GUESTHOUSE_KOSM_BG_QOS", "utility", 1);
+   struct kosm_host_pipeline *pl = ask(true, 800);
+   usleep(50000);
+   const bool built = kosm_host_pipeline_get(pl) != NULL;
+   struct kosm_host_pipeline_stats st;
+   kosm_host_pipelines_stats(P, &st);
+   kosm_host_pipeline_release(pl);
+   kosm_host_pipelines_destroy(P);
+   printf("%s: high from the start, %llu raised of 0\n", built && !st.raised ? "PASS" : "FAIL",
+          (unsigned long long)st.raised);
+   return built && !st.raised;
 }
 
 /* So many large kernels at once, asked for and waited for, that a thread for each would be all
@@ -194,6 +225,16 @@ main(int argc, char **argv)
       check("large, four wait and one leaves", built >= 3 && kosm_host_pipeline_get(pl) != NULL, 1);
       kosm_host_pipeline_release(pl);
 
+      /* one who leaves takes the priority back, and the next gives it again */
+      kosm_host_pipeline_test_large_ms = 400;
+      pl = ask(true, 20);
+      usleep(50000);
+      leaves(pl);
+      leaves(pl);
+      check("large, two come and leave, one waits", kosm_host_pipeline_get(pl) != NULL, 3);
+      kosm_host_pipeline_test_large_ms = 0;
+      kosm_host_pipeline_release(pl);
+
       /* the compiler "crashes": built again alone, for a waiter that is there already */
       atomic_store(&kosm_host_pipeline_test_crashes, 1);
       pl = ask(true, 800);
@@ -215,6 +256,6 @@ main(int argc, char **argv)
       kosm_host_pipelines_stats(P, &st);
       printf("%s: waits at any moment\n", all && !st.refused ? "PASS" : "FAIL");
       kosm_host_pipelines_destroy(P);
-      return !crowd(device) || !store(device, argv[1]) || bad || !all || st.refused;
+      return !high(device) || !crowd(device) || !store(device, argv[1]) || bad || !all || st.refused;
    }
 }
