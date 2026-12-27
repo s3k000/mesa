@@ -49,6 +49,7 @@
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
  *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
+ *        kosm_host_fuzz crashes                       pipelines beside one that crashes Metal's compiler
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
  *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
@@ -2751,6 +2752,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 }
 
 #include "kosm_host_multi_tests.h"
+#include "kosm_host_crash_tests.h"
 #include "kosm_host_tiles_tests.h"
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
@@ -3791,6 +3793,8 @@ main(int argc, char **argv)
       return test_pipeline_quit();
    if (!strcmp(argv[1], "pipeline-formats"))
       return test_pipeline_formats();
+   if (!strcmp(argv[1], "crashes"))
+      return test_crashes();
    if (!strcmp(argv[1], "pipe-async"))
       return test_pipe_async();
    if (!strcmp(argv[1], "closex"))

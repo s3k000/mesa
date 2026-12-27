@@ -113,6 +113,17 @@ struct recent_compute {
    uint64_t used;
 };
 
+/* Which builds are in Metal's compiler (kosm_host_pipeline_alone.h). */
+struct compiler_gate {
+   os_unfair_lock lock;
+   uint32_t in;                              /* builds in the compiler */
+   bool alone;                               /* one of them is alone */
+   uint32_t bad;                             /* failed alone, not forgotten */
+   uint64_t bad_ns;                          /* when the last was forgotten */
+   NSMutableArray<dispatch_block_t> *again;  /* to be done alone */
+   NSMutableArray<dispatch_block_t> *held;   /* wait until they are */
+};
+
 struct kosm_host_pipelines {
    id<MTLDevice> device;
    id<MTL4Compiler> compiler;    /* builder, no serializer */
@@ -155,13 +166,14 @@ struct kosm_host_pipelines {
    struct recent_compute *compute;
    unsigned compute_cap;
    uint64_t compute_clock;
+   struct compiler_gate gate;
    _Atomic uint64_t dirty;       /* builds since the last save */
    _Atomic uint64_t generation;  /* bumps at each build end, for the save delay */
    _Atomic int pending;          /* builds and archiver builds not ended */
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
-         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits;
+         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again;
    } st;
    uint64_t archive_open_ns;
    dispatch_source_t reporter;   /* GUESTHOUSE_KOSM_STATS_MS: a line of the counters */
@@ -180,6 +192,10 @@ struct kosm_host_pipeline {
    _Atomic int started;
    bool slot;                     /* it holds one of the queue's slots */
    dispatch_block_t start;        /* hands the build to Metal's compiler */
+   dispatch_block_t build;        /* what it handed over last */
+   bool alone;                    /* it is built, or will be, with nothing beside it */
+   bool renamed;                  /* its functions have names of the moment: not for the archive */
+   bool test_lost;                /* the harness: as if there were none */
    uint64_t start_ns;             /* when it was handed over */
    uint32_t max_threads;          /* compute: maxTotalThreadsPerThreadgroup */
    bool multi;                    /* built for indirect command buffers */
@@ -865,6 +881,9 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       else if (pcores >= 8 && in_flight < 48)
          in_flight = 48;
       p->slots = dispatch_semaphore_create(in_flight);
+      p->gate.lock = OS_UNFAIR_LOCK_INIT;
+      p->gate.again = [NSMutableArray new];
+      p->gate.held = [NSMutableArray new];
       p->save_queue = dispatch_queue_create("kosm.pipelines.save",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0));
       p->opened = dispatch_group_create();
@@ -1172,11 +1191,15 @@ archive_later(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool com
    });
 }
 
+#include "kosm_host_pipeline_alone.h"
+
 static void
 pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const char *what,
                MTL4PipelineDescriptor *d)
 {
    struct kosm_host_pipelines *p = pl->owner;
+   if (pl->test_lost)
+      object = nil;
    if (pl->slot)
       dispatch_semaphore_signal(p->slots);
    uint64_t took = now_ns() - pl->start_ns;
@@ -1187,7 +1210,7 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
          pl->max_threads = (uint32_t)((id<MTLComputePipelineState>)object).maxTotalThreadsPerThreadgroup;
       pl->object = (__bridge_retained void *)object;
       atomic_fetch_add(&p->st.built, 1);
-      if (p->archiver_enabled && d)
+      if (p->archiver_enabled && d && !pl->renamed)
          archive_later(p, d, what[0] == 'c');
       atomic_store_explicit(&pl->state, PL_BUILT, memory_order_release);
    } else {
@@ -1203,6 +1226,7 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
    atomic_fetch_add(&p->generation, 1);
    atomic_fetch_sub(&p->pending, 1);
    pl->start = nil;
+   pl->build = nil;
    dispatch_group_leave(pl->done);
    dispatch_group_leave(p->inflight);
    kosm_host_pipeline_release(pl);
@@ -1402,50 +1426,61 @@ void_vertex_refused(NSError *e)
           [e.localizedDescription containsString:@"return type is void"];
 }
 
-static void
+static dispatch_block_t
 build_render(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl,
              MTL4RenderPipelineDescriptor *d, bool multi)
 {
-   [p->compiler newRenderPipelineStateWithDescriptor:d
-                                 compilerTaskOptions:copy_options(p)
-                                   completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
-                                      if (!s && d.rasterizationEnabled && void_vertex_refused(e)) {
-                                         d.rasterizationEnabled = NO;
-                                         build_render(p, pl, d, multi);
-                                         return;
-                                      }
-                                      if (!s && multi) {
-                                         d.supportIndirectCommandBuffers =
-                                            MTL4IndirectCommandBufferSupportStateDisabled;
-                                         build_render(p, pl, d, false);
-                                         return;
-                                      }
-                                      pl->multi = multi;
-                                      pl->rasterizes = d.rasterizationEnabled;
-                                      pipeline_ended(pl, s, e, "render", d);
-                                   }];
+   return ^{
+      d.vertexFunctionDescriptor = again_as(pl, d.vertexFunctionDescriptor);
+      d.fragmentFunctionDescriptor = again_as(pl, d.fragmentFunctionDescriptor);
+      [p->compiler newRenderPipelineStateWithDescriptor:d
+                                    compilerTaskOptions:copy_options(p)
+                                      completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
+                                         const bool nothing = !s && d.rasterizationEnabled && void_vertex_refused(e);
+                                         const bool other = nothing || (!s && multi);
+                                         if (compiled(p, pl, s != nil, e, other))
+                                            return;
+                                         if (nothing) {
+                                            d.rasterizationEnabled = NO;
+                                         } else if (other) {
+                                            d.supportIndirectCommandBuffers =
+                                               MTL4IndirectCommandBufferSupportStateDisabled;
+                                         }
+                                         if (other) {
+                                            compile_other(pl, build_render(p, pl, d, nothing && multi));
+                                            return;
+                                         }
+                                         pl->multi = multi;
+                                         pl->rasterizes = d.rasterizationEnabled;
+                                         pipeline_ended(pl, s, e, "render", d);
+                                      }];
+   };
 }
 
-static void
+static dispatch_block_t
 build_logic_render(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl,
                    MTLRenderPipelineDescriptor *d, bool multi)
 {
-   [p->device newRenderPipelineStateWithDescriptor:d
-         completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
-            if (!s && d.rasterizationEnabled && void_vertex_refused(e)) {
-               d.rasterizationEnabled = NO;
-               build_logic_render(p, pl, d, multi);
-               return;
-            }
-            if (!s && multi) {
-               d.supportIndirectCommandBuffers = NO;
-               build_logic_render(p, pl, d, false);
-               return;
-            }
-            pl->multi = multi;
-            pl->rasterizes = d.rasterizationEnabled;
-            pipeline_ended(pl, s, e, "logic render", nil);
-         }];
+   return ^{
+      [p->device newRenderPipelineStateWithDescriptor:d
+            completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
+               const bool nothing = !s && d.rasterizationEnabled && void_vertex_refused(e);
+               const bool other = nothing || (!s && multi);
+               if (compiled(p, pl, s != nil, e, other))
+                  return;
+               if (nothing)
+                  d.rasterizationEnabled = NO;
+               else if (other)
+                  d.supportIndirectCommandBuffers = NO;
+               if (other) {
+                  compile_other(pl, build_logic_render(p, pl, d, nothing && multi));
+                  return;
+               }
+               pl->multi = multi;
+               pl->rasterizes = d.rasterizationEnabled;
+               pipeline_ended(pl, s, e, "logic render", nil);
+            }];
+   };
 }
 
 struct kosm_host_pipeline *
@@ -1507,7 +1542,7 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
             d.alphaToCoverageEnabled = (arg & KOSM_PL_ALPHA_TO_COVERAGE) != 0;
             logic_colors(d, d.colorAttachments, r.color_format, r.blend, arg);
             d.supportIndirectCommandBuffers = multi;
-            build_logic_render(p, pl, d, multi);
+            compile(p, pl, build_logic_render(p, pl, d, multi));
             return;
          }
          MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
@@ -1523,7 +1558,7 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          if (multi)
             d.supportIndirectCommandBuffers = MTL4IndirectCommandBufferSupportStateEnabled;
          /* depth_format, stencil_format: MTL4RenderPipelineDescriptor has none. */
-         build_render(p, pl, d, multi);
+         compile(p, pl, build_render(p, pl, d, multi));
       }
    };
    if (slot) {
@@ -1578,18 +1613,22 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
             d.depthAttachmentPixelFormat = formats.depth;
             d.stencilAttachmentPixelFormat = formats.stencil;
             logic_colors(d, d.colorAttachments, r.color_format, r.blend, pl_arg);
-            [p->device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone
-                  completionHandler:^(id<MTLRenderPipelineState> s, MTLRenderPipelineReflection *ref,
-                                      NSError *e) {
-                     pl->rasterizes = r.rasterization != 0;
-                     if (os) {
-                        pl->object_most = (uint32_t)s.maxTotalThreadsPerObjectThreadgroup;
-                        pl->object_step = pl_arg & 2u ? (uint32_t)s.objectThreadExecutionWidth : 0;
-                     }
-                     pl->mesh_most = (uint32_t)s.maxTotalThreadsPerMeshThreadgroup;
-                     pl->mesh_step = pl_arg & 4u ? (uint32_t)s.meshThreadExecutionWidth : 0;
-                     pipeline_ended(pl, s, e, "logic mesh", nil);
-                  }];
+            compile(p, pl, ^{
+               [p->device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone
+                     completionHandler:^(id<MTLRenderPipelineState> s, MTLRenderPipelineReflection *ref,
+                                         NSError *e) {
+                        if (compiled(p, pl, s != nil, e, false))
+                           return;
+                        pl->rasterizes = r.rasterization != 0;
+                        if (os) {
+                           pl->object_most = (uint32_t)s.maxTotalThreadsPerObjectThreadgroup;
+                           pl->object_step = pl_arg & 2u ? (uint32_t)s.objectThreadExecutionWidth : 0;
+                        }
+                        pl->mesh_most = (uint32_t)s.maxTotalThreadsPerMeshThreadgroup;
+                        pl->mesh_step = pl_arg & 4u ? (uint32_t)s.meshThreadExecutionWidth : 0;
+                        pipeline_ended(pl, s, e, "logic mesh", nil);
+                     }];
+            });
             return;
          }
          MTL4MeshRenderPipelineDescriptor *d = [MTL4MeshRenderPipelineDescriptor new];
@@ -1611,18 +1650,25 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
           * fragment shader with opposite per-primitive / per-vertex input
           * rates on the same user() name. Skipping archives protects against
           * both stale on-disk archives and hostile guests. */
-         [p->compiler newRenderPipelineStateWithDescriptor:d
-                                       compilerTaskOptions:nil
-                                         completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
-                                            pl->rasterizes = r.rasterization != 0;
-                                            if (os) {
-                                               pl->object_most = (uint32_t)s.maxTotalThreadsPerObjectThreadgroup;
-                                               pl->object_step = pl_arg & 2u ? (uint32_t)s.objectThreadExecutionWidth : 0;
-                                            }
-                                            pl->mesh_most = (uint32_t)s.maxTotalThreadsPerMeshThreadgroup;
-                                            pl->mesh_step = pl_arg & 4u ? (uint32_t)s.meshThreadExecutionWidth : 0;
-                                            pipeline_ended(pl, s, e, "mesh", nil);
-                                         }];
+         compile(p, pl, ^{
+            d.objectFunctionDescriptor = again_as(pl, d.objectFunctionDescriptor);
+            d.meshFunctionDescriptor = again_as(pl, d.meshFunctionDescriptor);
+            d.fragmentFunctionDescriptor = again_as(pl, d.fragmentFunctionDescriptor);
+            [p->compiler newRenderPipelineStateWithDescriptor:d
+                                          compilerTaskOptions:nil
+                                            completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
+                                               if (compiled(p, pl, s != nil, e, false))
+                                                  return;
+                                               pl->rasterizes = r.rasterization != 0;
+                                               if (os) {
+                                                  pl->object_most = (uint32_t)s.maxTotalThreadsPerObjectThreadgroup;
+                                                  pl->object_step = pl_arg & 2u ? (uint32_t)s.objectThreadExecutionWidth : 0;
+                                               }
+                                               pl->mesh_most = (uint32_t)s.maxTotalThreadsPerMeshThreadgroup;
+                                               pl->mesh_step = pl_arg & 4u ? (uint32_t)s.meshThreadExecutionWidth : 0;
+                                               pipeline_ended(pl, s, e, "mesh", nil);
+                                            }];
+         });
       }
    };
    pipeline_submit(p, pl);
@@ -1710,11 +1756,15 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          d.computeFunctionDescriptor = fn;
          if (max_threads)
             d.maxTotalThreadsPerThreadgroup = max_threads;
-         [p->compiler newComputePipelineStateWithDescriptor:d
-                                        compilerTaskOptions:copy_options(p)
-                                          completionHandler:^(id<MTLComputePipelineState> s, NSError *e) {
-                                             pipeline_ended(pl, s, e, "compute", d);
-                                          }];
+         compile(p, pl, ^{
+            d.computeFunctionDescriptor = again_as(pl, d.computeFunctionDescriptor);
+            [p->compiler newComputePipelineStateWithDescriptor:d
+                                           compilerTaskOptions:copy_options(p)
+                                             completionHandler:^(id<MTLComputePipelineState> s, NSError *e) {
+                                                if (!compiled(p, pl, s != nil, e, false))
+                                                   pipeline_ended(pl, s, e, "compute", d);
+                                             }];
+         });
       }
    };
    if (slot) {
@@ -1853,6 +1903,7 @@ kosm_host_pipelines_stats(struct kosm_host_pipelines *p, struct kosm_host_pipeli
    o->saves = p->st.saves; o->build_ns = p->st.build_ns;
    o->build_max_ns = p->st.build_max_ns;
    o->archive_hits = p->st.archive_hits; o->archived = p->st.archived;
+   o->again = p->st.again;
 }
 
 void
@@ -1906,6 +1957,7 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
          [[NSFileManager defaultManager] removeItemAtURL:p->work error:nil];
       p->work = nil;
       p->queue = nil; p->urgent = nil; p->slots = nil;
+      p->gate.again = nil; p->gate.held = nil;
       p->save_queue = nil; p->inflight = nil; p->libraries = nil;
       p->libraries_lru = nil;
    }

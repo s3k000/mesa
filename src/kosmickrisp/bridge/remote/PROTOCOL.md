@@ -1678,6 +1678,10 @@ value slot is written only after its object exists).
   apply); only an exported fence that the hold keeps unsignalled for 30 s ends the context (§7).
 - **Failed:** a pipeline or library Metal refuses is logged, its draws are skipped, `refusals` is
   counted; the context stays `OK` (Vulkan has no way back to a create call that returned).
+  When one shader crashes Metal's compiler service, the builds beside it fail too and Metal keeps
+  that answer for the rest of the process. The helper therefore builds such a pipeline once more,
+  alone and with new names for its functions; only what fails again alone counts as refused. It
+  does so for at most 16 failures alone (one is forgotten a minute), so a guest cannot stall it.
 - **Cache and archive:** the helper runs with one fixed app identity so that Metal's own shader
   cache persists (30-37x on the second run). The identity comes from an Info.plist embedded in
   the helper binary; a code-signature identifier alone is not enough, and a program in an app's

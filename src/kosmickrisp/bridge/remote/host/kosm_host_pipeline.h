@@ -164,7 +164,12 @@ struct kosm_host_pipeline_stats {
    uint64_t build_max_ns;
    uint64_t archive_hits;       /* built pipelines an opened archive had */
    uint64_t archived;           /* built pipelines none had: into this process's */
+   uint64_t again;              /* builds done a second time, after a crash of the compiler */
 };
+/* Set only by the harness (kosm_host_pipeline_alone.h). */
+extern _Atomic uint32_t kosm_host_pipeline_test_crashes;
+extern _Atomic bool kosm_host_pipeline_test_crashes_always;
+
 void kosm_host_pipelines_stats(struct kosm_host_pipelines *p,
                               struct kosm_host_pipeline_stats *out);
 
