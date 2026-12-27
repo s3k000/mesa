@@ -1874,12 +1874,14 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
 /* The order in which a launch's invocations are handed out. The 32 threads of
  * a SIMD group get a tile of 8x4 neighbours, whose rays go much the same way,
  * or 32 in a row when the launch is less than four high. Slots of a tile that
- * lie outside of the launch run nothing.
+ * lie outside of the launch run nothing. A launch so narrow and long that they
+ * would not leave room for all of it goes without tiles.
  */
 struct launch_grid {
    nir_def *size;
    nir_def *tile_w_log2, *tile_h_log2;
    nir_def *tiles_x, *tiles_per_layer;
+   nir_def *dense;
    nir_def *slots;
 };
 
@@ -1911,10 +1913,21 @@ build_launch_grid(nir_builder *b, nir_def *size)
       nir_imul(b, nir_u2u64(b, g.tiles_x), nir_u2u64(b, tiles_y));
    nir_def *most = nir_imm_int64(b, 1ull << (31 - KK_RT_TILE_LOG2));
    layer64 = nir_umin(b, layer64, most);
-   nir_def *tiles64 = nir_umin(b, nir_imul(b, layer64, nir_u2u64(b, d)), most);
+   nir_def *tiles64 = nir_imul(b, layer64, nir_u2u64(b, d));
+   g.dense = nir_ult(b, most, tiles64);
+   tiles64 = nir_umin(b, tiles64, most);
+   nir_def *all = nir_imm_int64(b, 1ull << 31);
+   nir_def *rays64 = nir_umin(
+      b,
+      nir_imul(b,
+               nir_umin(b, nir_imul(b, nir_u2u64(b, w), nir_u2u64(b, h)), all),
+               nir_u2u64(b, d)),
+      all);
    g.tiles_per_layer = nir_umax(b, nir_u2u32(b, layer64), one);
    g.tiles_x = nir_umax(b, g.tiles_x, one);
-   g.slots = nir_ishl_imm(b, nir_u2u32(b, tiles64), KK_RT_TILE_LOG2);
+   g.slots = nir_bcsel(
+      b, g.dense, nir_u2u32(b, rays64),
+      nir_ishl_imm(b, nir_u2u32(b, tiles64), KK_RT_TILE_LOG2));
    return g;
 }
 
@@ -1927,7 +1940,11 @@ kk_rt_launch_slots(uint32_t width, uint32_t height, uint32_t depth)
    const uint64_t layer = MIN2((uint64_t)DIV_ROUND_UP(width, tile_w) *
                                   DIV_ROUND_UP(height, tile_h),
                                most);
-   return (uint32_t)(MIN2(layer * depth, most) << KK_RT_TILE_LOG2);
+   if (layer * depth > most) {
+      const uint64_t all = 1ull << 31;
+      return (uint32_t)MIN2(MIN2((uint64_t)width * height, all) * depth, all);
+   }
+   return (uint32_t)(layer * depth << KK_RT_TILE_LOG2);
 }
 
 static nir_def *
@@ -1943,9 +1960,22 @@ launch_grid_id(nir_builder *b, const struct launch_grid *g, nir_def *slot)
 
    nir_def *lane_y = nir_ushr(b, lane, g->tile_w_log2);
    nir_def *lane_x = nir_isub(b, lane, nir_ishl(b, lane_y, g->tile_w_log2));
-   return nir_vec3(b,
-                   nir_iadd(b, nir_ishl(b, tile_x, g->tile_w_log2), lane_x),
-                   nir_iadd(b, nir_ishl(b, tile_y, g->tile_h_log2), lane_y), z);
+   nir_def *tiled =
+      nir_vec3(b, nir_iadd(b, nir_ishl(b, tile_x, g->tile_w_log2), lane_x),
+               nir_iadd(b, nir_ishl(b, tile_y, g->tile_h_log2), lane_y), z);
+
+   nir_push_if(b, g->dense);
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *w = nir_umax(b, nir_channel(b, g->size, 0), one);
+   nir_def *h = nir_umax(b, nir_channel(b, g->size, 1), one);
+   nir_def *row = nir_udiv(b, slot, w);
+   nir_def *layer = nir_udiv(b, row, h);
+   nir_def *dense =
+      nir_vec3(b, nir_isub(b, slot, nir_imul(b, row, w)),
+               nir_isub(b, row, nir_imul(b, layer, h)), layer);
+   nir_push_else(b, NULL);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, dense, tiled);
 }
 
 static nir_def *
