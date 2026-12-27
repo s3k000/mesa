@@ -55,6 +55,26 @@ pr_library(struct kh_ctx *c, uint32_t id)
    region_write(RY_CTX, 1, 4096, over, (uint32_t)strlen(text));
 }
 
+/* A block that was somebody's before, should a kernel give one: our lines start clean. */
+static void
+pr_used_block(void)
+{
+   struct kosm_k_ctx_open o;
+   ctx_open_rec(&o, RY_CTX, RY_GPA, ++ry_serial);
+   memset(ram + RY_GPA, 0x55, sizeof(struct kosm_ctx_header));
+   ((struct kosm_ctx_header *)(ram + RY_GPA))->ring_head = 0; /* the process's */
+   all_quiet();
+   hc[RY_CTX].head = 0;
+   hc[RY_CTX].dirty = false;
+   kput_raw(&o, sizeof(o));
+   struct kh_ctx *c = H->ctx[RY_CTX];
+   if (!c || c->open_serial != ry_serial)
+      fail("progress: a context was refused");
+   if (c->hdr->ring_tail || c->hdr->consumed || c->hdr->encoded)
+      fail("progress: a new context begins with an old one's numbers");
+   ctx_close_at(RY_CTX, ry_serial);
+}
+
 static int
 test_progress(void)
 {
@@ -62,6 +82,7 @@ test_progress(void)
    start_helper(false);
    if (!(H->dp->caps.features2 & KOSM_FEATURE2_PROGRESS))
       fail("progress: not offered");
+   pr_used_block();
    struct kh_ctx *c = ctx_open_at(RY_CTX, RY_GPA, ++ry_serial, 256u << 10);
    pthread_t watch;
    atomic_store(&pr_watching, true);

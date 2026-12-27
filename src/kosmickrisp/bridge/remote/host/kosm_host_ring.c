@@ -1224,6 +1224,7 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    /* our lines start clean; the process's lines are not ours */
    c->hdr->ring_tail = 0;
    c->hdr->consumed = 0;
+   c->hdr->encoded = 0;
    c->hdr->error = 0;
    c->hdr->error_pos = 0;
    c->hdr->error_op = 0;
