@@ -1930,13 +1930,13 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       if (conservative) {
          for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
             const VkViewport *vp = &dyn->vp.viewports[i];
-            desc->root.draw.viewport_size[i][0] = fabsf(vp->width);
-            desc->root.draw.viewport_size[i][1] = fabsf(vp->height);
-            desc->root.draw.viewport_place[i][0] = vp->x + vp->width * 0.5f;
-            desc->root.draw.viewport_place[i][1] = vp->y + vp->height * 0.5f;
-            desc->root.draw.viewport_place[i][2] = vp->height < 0 ? -1 : 1;
+            desc->root.conservative.viewport_size[i][0] = fabsf(vp->width);
+            desc->root.conservative.viewport_size[i][1] = fabsf(vp->height);
+            desc->root.conservative.viewport_place[i][0] = vp->x + vp->width * 0.5f;
+            desc->root.conservative.viewport_place[i][1] = vp->y + vp->height * 0.5f;
+            desc->root.conservative.viewport_place[i][2] = vp->height < 0 ? -1 : 1;
          }
-         desc->root.draw.conservative_flags =
+         desc->root.conservative.flags =
             (clip ? KK_CONSERVATIVE_CLIP : 0) |
             (dyn->vp.depth_clip_negative_one_to_one ? KK_CONSERVATIVE_NEGATIVE_ONE : 0);
          clamp |= clip;

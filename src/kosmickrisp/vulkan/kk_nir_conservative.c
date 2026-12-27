@@ -155,13 +155,13 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
    port = port ? nir_umin_imm(b, nir_u2u32(b, port), KK_MAX_VIEWPORTS - 1) : nir_imm_int(b, 0);
    size = nir_load_global_constant(
       b, 2, 32,
-      nir_iadd(b, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, draw.viewport_size)),
+      nir_iadd(b, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, conservative.viewport_size)),
                nir_u2u64(b, nir_imul_imm(b, port, 8))), .align_mul = 4);
    nir_def *flags = nir_imm_int(b, state->flags);
    if (state->dynamic_clip)
       flags = nir_ior_imm(
          b, nir_load_global_constant(
-            b, 1, 32, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, draw.conservative_flags)),
+            b, 1, 32, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, conservative.flags)),
             .align_mul = 4), state->flags & KK_CONSERVATIVE_SAMPLES);
    nir_def *planes = libkk_conservative_planes(b, p[0], p[1], p[2], size);
    nir_def *whole = libkk_conservative_corners(b, p[0], p[1], p[2], size, flags, planes);
@@ -171,7 +171,7 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
       wide = nir_fdiv(b, size, nir_fmul_imm(b, longer, KK_CONSERVATIVE_WIDE)); /* kk_flush_vp_state() */
       place = nir_load_global_constant(
          b, 4, 32,
-         nir_iadd(b, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, draw.viewport_place)),
+         nir_iadd(b, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, conservative.viewport_place)),
                   nir_u2u64(b, nir_imul_imm(b, port, 16))), .align_mul = 4);
       line = libkk_conservative_line(b, whole, planes);
       state->test[4] = libkk_conservative_depth(b, p[0], p[1], p[2], planes, place, flags, port);

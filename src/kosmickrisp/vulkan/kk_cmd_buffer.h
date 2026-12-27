@@ -56,11 +56,6 @@ struct kk_root_descriptor_table {
          float viewport_z_range[KK_MAX_VIEWPORTS * 2];
          bool emulate_depth_clamp;
          bool emulate_viewport_z;
-
-         /* Only kept for pipelines with conservative rasterization */
-         float viewport_size[KK_MAX_VIEWPORTS][2];
-         float viewport_place[KK_MAX_VIEWPORTS][4]; /* its middle, and which way y goes */
-         uint32_t conservative_flags;
       } draw;
       struct {
          uint32_t base_group[3];
@@ -86,6 +81,14 @@ struct kk_root_descriptor_table {
    /* Device-wide sorted instance SBT offset directory for inline ray queries. */
    uint64_t query_sbt;
    uint64_t statistics[KK_STAT_COUNT];
+
+   /* For conservative rasterization. The last, as it is copied for pipelines
+    * with it alone (kk_upload_descriptor_root). */
+   struct {
+      float viewport_size[KK_MAX_VIEWPORTS][2];
+      float viewport_place[KK_MAX_VIEWPORTS][4]; /* its middle, and which way y goes */
+      uint32_t flags;
+   } conservative;
 };
 
 #define KK_QUERY_SBT_OFFSET offsetof(struct kk_root_descriptor_table, query_sbt)

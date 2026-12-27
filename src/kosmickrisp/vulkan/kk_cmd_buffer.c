@@ -1552,7 +1552,10 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 {
    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
    struct kk_root_descriptor_table *root = &desc->root;
-   struct kk_ptr root_ptr = kk_pool_alloc(cmd, sizeof(*root), 8u);
+   const uint32_t bytes = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.gfx.conservative
+                             ? sizeof(*root)
+                             : offsetof(struct kk_root_descriptor_table, conservative);
+   struct kk_ptr root_ptr = kk_pool_alloc(cmd, bytes, 8u);
    if (unlikely(!root_ptr.gpu))
       return 0u;
 
@@ -1565,7 +1568,7 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
    root->query_sbt = 0;
 #endif
 
-   memcpy(root_ptr.cpu, root, sizeof(*root));
+   memcpy(root_ptr.cpu, root, bytes);
 #if KK_RAY_QUERY
    if (root->query_sbt) {
       struct kk_root_descriptor_table *copy = root_ptr.cpu;
