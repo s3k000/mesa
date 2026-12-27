@@ -586,6 +586,7 @@ struct kosm_device {
 
    uint64_t last_stamp; /* the last timestamp written, atomic */
    bool lost_said;
+   uint64_t refusals_said; /* say it again from this many on, atomic */
    bool v13; /* the helper takes protocol 1.3's records */
    bool v14; /* the helper takes protocol 1.4's records */
    bool v16; /* and 1.6's heaps of kind KOSM_HEAP_RANGE */
