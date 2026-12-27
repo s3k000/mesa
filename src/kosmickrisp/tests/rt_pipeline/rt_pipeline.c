@@ -4162,6 +4162,15 @@ case_churn(const struct ctx *c, uint32_t rounds)
    as_destroy(c, &empty);
 }
 
+/* `many N`: only N shaders that trace on, for a look at the compiler's time */
+static void
+case_many_of(const struct ctx *c, uint32_t count)
+{
+   struct accel empty = build_tlas(c, 0, NULL);
+   run_many(c, &empty, count < MANY_MAX ? count : MANY_MAX, true);
+   as_destroy(c, &empty);
+}
+
 static void
 case_many(const struct ctx *c)
 {
@@ -4499,6 +4508,8 @@ main(int argc, char **argv)
       case_limits(&c, argc > 2 ? argv[2] : NULL);
    else if (strcmp(argv[1], "churn") == 0)
       case_churn(&c, argc > 2 ? (uint32_t)atoi(argv[2]) : 1000);
+   else if (strcmp(argv[1], "many") == 0 && argc > 2)
+      case_many_of(&c, (uint32_t)atoi(argv[2]));
    else if (strcmp(argv[1], "many") == 0)
       case_many(&c);
    else if (strcmp(argv[1], "incoming-flags") == 0)
