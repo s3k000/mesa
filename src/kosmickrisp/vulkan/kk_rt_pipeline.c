@@ -1133,6 +1133,7 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .record_addr =
          tables && tables[0].size >= KK_RT_HANDLE_SIZE ? tables[0].addr : 0u,
       .seen_addr = set.seen_addr,
+      .wrong_addr = set.wrong_addr,
    };
    typed_memcpy(prep_args.tries, set.tries, KK_RT_TRIES);
    /* The kernel of all shaders is not there yet: the commands are cut behind
@@ -1162,7 +1163,9 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    mtl_dispatch_threads(encoder, one, one);
    struct kk_rt_cut *cut = NULL;
    if (open) {
-      cut = kk_rt_cut_add(cmd, pipeline->split, found.cpu, prep_pso);
+      uint32_t *expected =
+         &((struct kk_rt_indirect_prep_args *)prep_ptr.cpu)->expected;
+      cut = kk_rt_cut_add(cmd, pipeline->split, found.cpu, expected, prep_pso);
       if (!cut) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;

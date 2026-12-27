@@ -444,16 +444,26 @@ bind_sparse_tiles(struct kk_queue *queue, const VkSparseImageMemoryBindInfo *inf
 }
 #endif
 
-/* Commits what a command buffer has before its last cut (kk_rt_split.h), each
- * part once the one before has said which kernel it needs. */
+/* Commits what a command buffer has before its last cut (kk_rt_split.h). Where
+ * the driver does not know which kernel comes next, the part before has to say
+ * so first. */
 static VkResult
 commit_cuts(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
 {
 #if KK_REMOTE && KK_RAY_QUERY && KK_AIR
    struct kk_device *dev = kk_queue_device(queue);
+   mtl_command_buffer *parts[64];
+   uint32_t count = 0;
+   kk_rt_cuts_expect(cmd);
    util_dynarray_foreach(&cmd->rt_cuts, struct kk_rt_cut, cut) {
-      p_atomic_set(cut->found, 0u);
-      kk_queue_commit_batch(queue, &cut->before, 1u, commit_callback, dev);
+      const bool placed = kk_rt_cut_place(dev, queue->mtl_handle, cut);
+      parts[count++] = cut->before;
+      if (placed && count < ARRAY_SIZE(parts))
+         continue;
+      kk_queue_commit_batch(queue, parts, count, commit_callback, dev);
+      count = 0;
+      if (placed)
+         continue;
       /* The helper has to hear of it before anyone waits. */
       kosm_queue_submit_end(queue->mtl_handle);
       const bool ok = kk_rt_cut_close(dev, queue->mtl_handle, cut);
@@ -461,7 +471,9 @@ commit_cuts(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
       if (!ok)
          return vk_queue_set_lost(&queue->vk,
                                   "no kernel for a ray tracing launch");
+      kk_rt_tables_learn(cmd, cut->launch, p_atomic_read(cut->found));
    }
+   kk_queue_commit_batch(queue, parts, count, commit_callback, dev);
 #endif
    return VK_SUCCESS;
 }
@@ -663,6 +675,10 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
             emitted_commit = true;
          }
+#if KK_RAY_QUERY && KK_AIR
+         if (has_cuts)
+            kk_rt_cuts_committed(cmd_buffer, queue->mtl_handle);
+#endif
 
          cmd_buffer->submitted = true;
 
