@@ -106,10 +106,29 @@ struct kk_rt_dispatch_params {
    uint32_t max_recursion_depth;      /* 156 */
 
    uint64_t indirect_dims_addr;       /* 160 */
-   uint64_t pad;                      /* 168 */
+   uint32_t max_steps;                /* 168, KK_RT_MAX_STEPS */
+   uint32_t pad;                      /* 172 */
+   uint64_t report_addr;              /* 176, gets 1 when max_steps is reached */
+   uint64_t pad2;                     /* 184 */
 };
-static_assert(sizeof(struct kk_rt_dispatch_params) == 176,
-              "kk_rt_dispatch_params must be 176 bytes");
+static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
+              "kk_rt_dispatch_params must be 192 bytes");
+
+/* How many steps one invocation of a launch on the stack may take: a shader, a
+ * part of one behind a call, or a traversal with all its any-hit and
+ * intersection shaders. A trace with a hit or miss shader is three.
+ *
+ * Vulkan and D3D12 name no such limit. But work that never ends takes the whole
+ * machine down, so it has to be somewhere beyond what can be of use. An
+ * invocation's rays run one behind the other: 5.6 million of them, at a third
+ * of a microsecond each, are the two seconds after which Windows ends a
+ * program's work on real hardware. An invocation that reaches the bound ends
+ * where it is, and so does its thread, with what it had left of the launch.
+ * Pipelines without a stack have no such loop. */
+#define KK_RT_MAX_STEPS (1u << 24)
+
+/* KK_RT_MAX_STEPS or less */
+uint32_t kk_rt_max_steps(void);
 
 struct kk_rt_indirect_prep_args {
    uint64_t indirect_dims_addr;
@@ -185,6 +204,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
 #if KK_RAY_QUERY && KK_AIR
 void kk_rt_device_init(struct kk_device *dev);
 void kk_rt_device_finish(struct kk_device *dev);
+/* Logs once when a launch has reached its bound. For whenever work is done. */
+void kk_rt_report_bound(struct kk_device *dev);
 /* The ID of the first of `count` parts of a shader, 0 without memory. */
 uint32_t kk_rt_resume_ids(struct kk_device *dev, struct kk_rt_known_shader *known,
                           uint32_t count);
@@ -214,6 +235,11 @@ kk_rt_device_init(struct kk_device *dev)
 }
 static inline void
 kk_rt_device_finish(struct kk_device *dev)
+{
+   (void)dev;
+}
+static inline void
+kk_rt_report_bound(struct kk_device *dev)
 {
    (void)dev;
 }

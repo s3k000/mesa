@@ -19,6 +19,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_serialize.h"
 #include "util/hash_table.h"
+#include "util/log.h"
 #include "util/mesa-blake3.h"
 #include "util/set.h"
 #include "util/u_atomic.h"
@@ -37,6 +38,7 @@ kk_rt_device_init(struct kk_device *dev)
    dev->rt.indirect_prep = NULL;
    dev->rt.indirect_prep_tried = false;
    dev->rt.shader_ids = NULL;
+   dev->rt.report = NULL;
    dev->rt.shaders = NULL;
    dev->rt.next_pipeline_cookie = 0u;
 }
@@ -51,6 +53,11 @@ kk_rt_device_finish(struct kk_device *dev)
    dev->rt.indirect_prep_tried = false;
    _mesa_hash_table_destroy(dev->rt.shaders, NULL); /* and its contents */
    _mesa_set_destroy(dev->rt.shader_ids, NULL);
+   if (dev->rt.report) {
+      kk_rt_report_bound(dev);
+      kk_destroy_bo(dev, dev->rt.report);
+      dev->rt.report = NULL;
+   }
    simple_mtx_destroy(&dev->rt.lock);
 }
 
@@ -64,6 +71,37 @@ static bool
 known_shader_equal(const void *a, const void *b)
 {
    return memcmp(a, b, sizeof(((struct kk_rt_known_shader *)0)->key)) == 0;
+}
+
+/* The word that a launch sets when it reaches its bound, made with the first
+ * pipeline on the stack. Without memory there is none, and no report. */
+static void
+make_report(struct kk_device *dev)
+{
+   simple_mtx_lock(&dev->rt.lock);
+   struct kk_bo *bo = NULL;
+   if (!dev->rt.report &&
+       kk_alloc_bo(dev, &dev->vk.base, 256, 256, &bo) == VK_SUCCESS) {
+      memset(bo->cpu, 0, 256);
+      p_atomic_set(&dev->rt.report, bo);
+   }
+   simple_mtx_unlock(&dev->rt.lock);
+}
+
+void
+kk_rt_report_bound(struct kk_device *dev)
+{
+   struct kk_bo *bo = p_atomic_read(&dev->rt.report);
+   if (likely(!bo))
+      return;
+   /* The kernels write the first word, the second says that it was logged. */
+   uint32_t *words = bo->cpu;
+   if (p_atomic_read(&words[0]) == 0 || p_atomic_read(&words[1]) != 0)
+      return;
+   if (p_atomic_cmpxchg(&words[1], 0u, 1u) == 0u)
+      mesa_loge("kk: a ray tracing launch was cut off: an invocation took %u "
+                "steps (shaders and traces) and did not end",
+                kk_rt_max_steps());
 }
 
 static void *
@@ -560,6 +598,8 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
       if (result != VK_SUCCESS)
          goto fail;
 
+      if (!pipeline->inline_calls)
+         make_report(dev);
       result = kk_compile_nir_compute_pso(dev, uber, true, &pipeline->uber_pso);
       if (result != VK_SUCCESS)
          goto fail;
@@ -819,6 +859,7 @@ kk_CmdTraceRaysKHR(
       return;
 
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
    if (unlikely(!pipeline || !pipeline->uber_pso))
       return;
@@ -867,6 +908,8 @@ kk_CmdTraceRaysKHR(
       .launch_depth = depth,
       .max_recursion_depth = pipeline->max_recursion_depth,
       .indirect_dims_addr = 0,
+      .max_steps = kk_rt_max_steps(),
+      .report_addr = dev->rt.report ? dev->rt.report->gpu : 0,
    };
    struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
    if (unlikely(!params_ptr.gpu))
@@ -969,6 +1012,8 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .launch_depth = 0,
       .max_recursion_depth = pipeline->max_recursion_depth,
       .indirect_dims_addr = dims_addr,
+      .max_steps = kk_rt_max_steps(),
+      .report_addr = dev->rt.report ? dev->rt.report->gpu : 0,
    };
    struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
    if (unlikely(!params_ptr.gpu))

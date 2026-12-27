@@ -447,6 +447,15 @@ emit_rt_return(nir_builder *b, const struct kk_rt_uber_vars *v)
                  0x1);
 }
 
+static nir_def *
+frame_in_stack(nir_builder *b, const struct kk_rt_uber_vars *v, nir_def *sp)
+{
+   nir_def *stride = nir_load_var(b, v->stack_stride);
+   return nir_iand(
+      b, nir_uge_imm(b, stride, KK_RT_FRAME_HEADER_SIZE),
+      nir_uge(b, nir_iadd_imm(b, stride, -(int)KK_RT_FRAME_HEADER_SIZE), sp));
+}
+
 /* Calls and returns for the shader that just ran. There is one copy of this
  * behind all shaders, and not one in each: pipelines have hundreds of them, and
  * the time Metal's compiler takes goes with the square of the whole. */
@@ -506,6 +515,7 @@ emit_transfer(nir_builder *b, const struct kk_rt_uber_vars *v)
    nir_push_else(b, NULL);
    {
       nir_push_if(b, nir_ieq_imm(b, callee, KK_RT_SHADER_ID_RETURN));
+      nir_push_if(b, frame_in_stack(b, v, sp));
       nir_def *frame = nir_load_global(
          b, 4, 32, frame_addr(b, v, sp, KK_RT_FRAME_RETURN_ID_OFF),
          .align_mul = 16);
@@ -513,7 +523,14 @@ emit_transfer(nir_builder *b, const struct kk_rt_uber_vars *v)
       nir_store_var(b, v->stack_ptr, nir_channel(b, frame, 1), 0x1);
       nir_store_var(b, v->recursion_depth, nir_channel(b, frame, 3), 0x1);
       nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
    }
+   nir_pop_if(b, NULL);
+
+   /* A stack pointer that no call made ends the invocation, and nobody reads or
+    * writes there. */
+   nir_push_if(b, nir_inot(b, frame_in_stack(b, v, nir_load_var(b, v->stack_ptr))));
+   nir_store_var(b, v->shader_id, nir_imm_int(b, KK_RT_SHADER_ID_NONE), 0x1);
    nir_pop_if(b, NULL);
 }
 
@@ -2285,6 +2302,15 @@ stages_by_id(void *mem_ctx, const struct kk_rt_pipeline *pipeline)
    return order;
 }
 
+/* KK_KOSM_RT_MAX_STEPS=N: a lower bound than KK_RT_MAX_STEPS, for tests. */
+DEBUG_GET_ONCE_NUM_OPTION(rt_max_steps, "KK_KOSM_RT_MAX_STEPS", KK_RT_MAX_STEPS)
+
+uint32_t
+kk_rt_max_steps(void)
+{
+   return (uint32_t)CLAMP(debug_get_option_rt_max_steps(), 1, KK_RT_MAX_STEPS);
+}
+
 static VkResult
 build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                   const struct vk_pipeline_layout *layout,
@@ -2754,6 +2780,20 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             nir_local_variable_create(ub.impl, glsl_uint_type(), "rt.flat");
          nir_store_var(&ub, flat_var, worker_id, 0x1);
 
+         nir_variable *steps_var =
+            nir_local_variable_create(ub.impl, glsl_uint_type(), "rt.steps");
+         nir_variable *over_var =
+            nir_local_variable_create(ub.impl, glsl_bool_type(), "rt.over");
+         nir_def *max_steps = NULL;
+         if (!ctx.inline_calls) {
+            nir_store_var(&ub, over_var, nir_imm_false(&ub), 0x1);
+            max_steps = nir_umin_imm(
+               &ub,
+               load_rt_param(&ub, 1, 32,
+                             offsetof(struct kk_rt_dispatch_params, max_steps), 4),
+               KK_RT_MAX_STEPS);
+         }
+
          nir_loop *grid_loop = nir_push_loop(&ub);
          {
             nir_def *flat = nir_load_var(&ub, flat_var);
@@ -2829,10 +2869,16 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                emit_switch_dispatch(&ub, rg_sbt.general_or_chit_id,
                                     &ctx.main_cases);
             } else {
+               nir_store_var(&ub, steps_var, z32, 0x1);
                nir_loop *dispatch_loop = nir_push_loop(&ub);
                {
                   nir_def *sid = nir_load_var(&ub, v->shader_id);
                   nir_break_if(&ub, nir_ieq_imm(&ub, sid, KK_RT_SHADER_ID_NONE));
+                  nir_def *steps = nir_load_var(&ub, steps_var);
+                  nir_def *over = nir_uge(&ub, steps, max_steps);
+                  nir_store_var(&ub, over_var, over, 0x1);
+                  nir_break_if(&ub, over);
+                  nir_store_var(&ub, steps_var, nir_iadd_imm(&ub, steps, 1), 0x1);
                   /* An ID that no shader has returns */
                   emit_rt_return(&ub, v);
                   nir_store_var(&ub, v->call_frame_size, z32, 0x1);
@@ -2844,12 +2890,25 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             nir_pop_if(&ub, NULL);
 
             /* A thread of its own for each slot of the launch */
-            if (ctx.inline_calls)
+            if (ctx.inline_calls) {
                nir_jump(&ub, nir_jump_break);
-            else
+            } else {
+               nir_break_if(&ub, nir_load_var(&ub, over_var));
                nir_store_var(&ub, flat_var, nir_iadd(&ub, flat, stride), 0x1);
+            }
          }
          nir_pop_loop(&ub, grid_loop);
+
+         if (!ctx.inline_calls) {
+            /* For kk_rt_report_bound */
+            nir_def *report = load_rt_param(
+               &ub, 1, 64, offsetof(struct kk_rt_dispatch_params, report_addr), 8);
+            nir_push_if(&ub, nir_iand(&ub, nir_load_var(&ub, over_var),
+                                      nir_ine_imm(&ub, report, 0)));
+            nir_store_global(&ub, nir_imm_int(&ub, 1), report, .align_mul = 4,
+                             .write_mask = 0x1);
+            nir_pop_if(&ub, NULL);
+         }
       }
       nir_pop_if(&ub, NULL);
    }

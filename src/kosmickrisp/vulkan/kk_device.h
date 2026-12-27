@@ -143,6 +143,7 @@ struct kk_device {
       mtl_compute_pipeline_state *indirect_prep;
       bool indirect_prep_tried;
       struct set *shader_ids; /* given out: uint32_t, under lock */
+      struct kk_bo *report;   /* kk_rt_dispatch_params::report_addr, or NULL */
       struct hash_table *shaders; /* struct kk_rt_known_shader, under lock */
       uint32_t next_pipeline_cookie;
    } rt;

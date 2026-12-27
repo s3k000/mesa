@@ -13,6 +13,7 @@
 #include "kk_entrypoints.h"
 #include "kk_image.h"
 #include "kk_physical_device.h"
+#include "kk_rt_pipeline.h"
 #if KK_REMOTE
 #include "kk_tiled.h"
 #endif
@@ -187,6 +188,7 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
 static void
 check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
 {
+   kk_rt_report_bound(dev);
    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
 #if KK_REMOTE
       kk_device_set_lost(dev, "Kosmodrom command queue error %u: %s",
