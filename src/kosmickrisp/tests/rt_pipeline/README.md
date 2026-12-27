@@ -36,3 +36,4 @@ to target a specific driver.
 | `watertightness` | 64-triangle closed fan (`closedFan` single-BLAS multi-geometry & `closedFan2` multi-BLAS multi-instance) with `VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR` + AnyHit counting exactly 1 hit on center vertex and all 64 shared radial edges. |
 | `incoming-flags` | `gl_IncomingRayFlagsEXT` across all 256 flag combinations with pipeline `SKIP_AABBS` / `SKIP_TRIANGLES` via both `VkPipelineCreateFlags` and `VkPipelineCreateFlags2CreateInfoKHR` plus repeated back-to-back dispatches. |
 | `limits` | A miss shader that keeps 17 KiB over 31 nested traces, a 1 x 32768 x 8193 launch, and an any-hit shader on two surfaces two units in the last place apart. |
+| `many` | Pipelines of 4, 32 and 300 miss shaders, each called, with and without traces of their own four deep, and one of 8 intersection and 20 any-hit shaders. Prints how long each took to make. |
