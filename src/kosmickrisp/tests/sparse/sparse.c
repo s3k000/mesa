@@ -647,7 +647,7 @@ static void start(void)
    VkDescriptorPoolSize ps[6];
    for (uint32_t i = 0; i < 6; i++) {
       b[i] = (VkDescriptorSetLayoutBinding){i, types[i], 1, VK_SHADER_STAGE_ALL};
-      ps[i] = (VkDescriptorPoolSize){types[i], 64};
+      ps[i] = (VkDescriptorPoolSize){types[i], 512};
    }
    OK(CreateDescriptorSetLayout_(dev, &(VkDescriptorSetLayoutCreateInfo){
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = b}, NULL, &set_layout));
@@ -655,7 +655,7 @@ static void start(void)
       VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set_layout,
       .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_ALL, 0, 64}}, NULL, &layout));
    OK(CreateDescriptorPool_(dev, &(VkDescriptorPoolCreateInfo){
-      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 64, .poolSizeCount = 6, .pPoolSizes = ps}, NULL, &sets));
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 512, .poolSizeCount = 6, .pPoolSizes = ps}, NULL, &sets));
    VkSamplerCreateInfo sc = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                              .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                              .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = VK_LOD_CLAMP_NONE};

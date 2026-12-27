@@ -552,7 +552,10 @@ static void test_coverage(void)
       unsigned part = 0, wrong = 0;
       static uint32_t whole[S * S];
       for (uint32_t round = 0; round < 6; round++) {
-         random_triangles();
+         float (*v)[4] = (void *)tris.p; /* 0 in front with a slanting edge, 1 over all behind it */
+         const float edge = 0.1f * round - 0.2f, six[6][4] = {{-1, -1, 0.2f, 1}, {edge, -1, 0.2f, 1}, {-1, 1, 0.2f, 1},
+                                                              {-1, -1, 0.5f, 1}, {3, -1.1f, 0.5f, 1}, {-1.1f, 3, 0.5f, 1}};
+         memcpy(v, six, sizeof(six));
          for (uint32_t hidden = 0; hidden < 2; hidden++) { /* 0 hides parts of 1 */
             begin();
             clear();
@@ -567,7 +570,7 @@ static void test_coverage(void)
             wrong += mask.p[px] && mask.p[px] != whole[px];
          }
       }
-      CHECK(part > 20 && !wrong, "%u samples: %u pixels hidden, %u with another coverage", samples, part, wrong);
+      CHECK(part > 3000 && !wrong, "%u samples: %u pixels hidden, %u with another coverage", samples, part, wrong);
    }
 }
 
@@ -594,6 +597,7 @@ static void test_states(void)
             v[i][0] = (rnd() % 2000) / 1000.f - 1, v[i][1] = (rnd() % 2000) / 1000.f - 1;
             v[i][2] = i < 3 ? 0.5f : -0.5f, v[i][3] = 1;
          }
+         memset(v[6], 0, 48);
          begin();
          clear();
          const VkRenderingAttachmentInfo c = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = t.color,
