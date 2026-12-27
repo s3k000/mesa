@@ -72,6 +72,20 @@ instr_is_shader_call(nir_instr *instr)
           intrin->intrinsic == nir_intrinsic_execute_callable;
 }
 
+static int
+count_shader_calls(nir_function_impl *impl)
+{
+   int num_calls = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr_is_shader_call(instr))
+            num_calls++;
+      }
+   }
+
+   return num_calls;
+}
+
 static bool
 src_is_in_bitset(nir_src *src, void *_set)
 {
@@ -1928,14 +1942,7 @@ nir_lower_shader_calls(nir_shader *shader,
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
-   int num_calls = 0;
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr_safe(instr, block) {
-         if (instr_is_shader_call(instr))
-            num_calls++;
-      }
-   }
-
+   int num_calls = count_shader_calls(impl);
    if (num_calls == 0) {
       nir_shader_preserve_all_metadata(shader);
       *num_resume_shaders_out = 0;
@@ -1972,6 +1979,16 @@ nir_lower_shader_calls(nir_shader *shader,
 
       if (progress)
          NIR_PASS(_, shader, nir_opt_dead_cf);
+   }
+
+   /* A call behind a constant condition is gone now.  Every call that is
+    * counted gets a resume shader, so count only what is left.
+    */
+   impl = nir_shader_get_entrypoint(shader);
+   num_calls = count_shader_calls(impl);
+   if (num_calls == 0) {
+      *num_resume_shaders_out = 0;
+      return true;
    }
 
    /* Save the start point of the call stack in scratch */

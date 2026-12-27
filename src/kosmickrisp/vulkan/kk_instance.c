@@ -20,6 +20,10 @@
 #include "util/mesa-blake3.h"
 #include "util/u_debug.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_EnumerateInstanceVersion(uint32_t *pApiVersion)
 {
@@ -102,6 +106,24 @@ kk_init_dri_options(struct kk_instance *instance)
       });
 }
 
+#ifdef _WIN32
+/* The linker's time stamp and the size of the library this is in */
+static uint64_t
+kk_module_link_id(void)
+{
+   HMODULE module = NULL;
+   if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)(uintptr_t)&kk_module_link_id, &module))
+      return 0;
+   const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)module;
+   const IMAGE_NT_HEADERS *nt =
+      (const IMAGE_NT_HEADERS *)((const uint8_t *)module + dos->e_lfanew);
+   return (uint64_t)nt->FileHeader.TimeDateStamp << 32 |
+          nt->OptionalHeader.SizeOfImage;
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                   const VkAllocationCallbacks *pAllocator,
@@ -164,14 +186,10 @@ kk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    static const char build_tag[] =
       "kk-pvg-win-" PACKAGE_VERSION "-" __DATE__ "-" __TIME__;
    _mesa_blake3_update(&ctx, build_tag, sizeof(build_tag));
-   /* This file's time alone stays when only others are built again, and then
-    * the shaders of the build before came from the disk. The DLL's header has
-    * the time it was linked at, 8 bytes behind the PE signature. */
-   extern const uint8_t __ImageBase[];
-   uint32_t pe, linked;
-   memcpy(&pe, __ImageBase + 0x3c, sizeof(pe));
-   memcpy(&linked, __ImageBase + pe + 8, sizeof(linked));
-   _mesa_blake3_update(&ctx, &linked, sizeof(linked));
+   /* That is when this file was compiled. A library linked from other objects
+    * that are newer must not take the shaders the last one left on disk. */
+   const uint64_t link_id = kk_module_link_id();
+   _mesa_blake3_update(&ctx, &link_id, sizeof(link_id));
    unsigned char sha[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&ctx, sha);
    memcpy(instance->driver_build_sha, sha, VK_UUID_SIZE);

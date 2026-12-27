@@ -181,8 +181,11 @@ void mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
                                           uint64_t index_buffer_length,
                                           uint64_t addr);
 
+/* A precise time is that of the end of all work before it in the encoder,
+ * which it waits for. Others cost next to nothing and may be out of order. */
 void mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
-                                 mtl_counter_heap *heap, uint32_t index);
+                                 mtl_counter_heap *heap, uint32_t index,
+                                 bool precise);
 
 void mtl_render_write_timestamp(mtl_render_encoder *encoder,
                                 enum mtl_render_stages stage,

@@ -116,6 +116,7 @@ struct kk_as_contents {
    uint32_t build_flags;
    uint32_t geom_count;
    uint32_t instance_count;
+   uint64_t bytes; /* what they need, the storage may be larger */
    uint64_t update_scratch_bytes;
    uint64_t shape; /* what an update must have in common, hashed */
    uint32_t *converted_geoms;
@@ -1967,8 +1968,10 @@ kk_as_submit_build(struct kk_as_submission *s, struct kk_as_op *op)
    if (update)
       kk_as_retain_storage(s->user, &src->storage);
 
+   const uint64_t needs = update ? src->has.bytes : op->build.bytes;
    if (!kk_as_contents_copy(&dst->has, made))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   dst->has.bytes = MAX2(needs, (uint64_t)sizeof(struct kosm_as_header));
    kk_as_put_header(s, op);
    return VK_SUCCESS;
 }
@@ -1984,10 +1987,11 @@ kk_as_submit_copy(struct kk_as_submission *s, struct kk_as_op *op)
       return VK_SUCCESS;
    }
 
-   uint64_t bytes = src->storage.bytes;
+   uint64_t bytes = src->storage.bytes, needs = src->has.bytes;
    if (op->copy.compact) {
       const uint64_t compact = kk_as_known_compact_size(s->st, &src->has);
       bytes = compact ? MIN2(compact, bytes) : bytes;
+      needs = compact ? MIN2(compact, needs) : needs;
    }
    /* The program asks for the size of a structure of its own making, and the
     * helper knows better than the driver whether the contents fit. */
@@ -2021,6 +2025,7 @@ kk_as_submit_copy(struct kk_as_submission *s, struct kk_as_op *op)
 
    if (!kk_as_contents_copy(&dst->has, &src->has))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   dst->has.bytes = needs;
    kk_as_put_header(s, op);
    return VK_SUCCESS;
 }
@@ -2063,7 +2068,7 @@ kk_as_submit_number(struct kk_as_submission *s, struct kk_as_op *op)
       has->role == KOSM_AS2_TOP ? has->instance_count : 0u;
    uint64_t value = handles;
    if (op->number.type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR)
-      value = op->src->storage.bytes;
+      value = has->bytes;
    else if (op->number.type ==
             VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)
       value = kk_as_serialized_size_for(handles);
@@ -3683,7 +3688,8 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
          }
          const uint64_t report_addr =
             reports_base + (uint64_t)(firstQuery + i) * pool->query_stride;
-         for (unsigned own = 0; own < 2; own++) {
+         /* A placed structure gets its size from it when it is copied. */
+         for (unsigned own = 0; own < (as->placed ? 2u : 1u); own++) {
             struct kk_as_op *op =
                kk_as_new_op(cmd, KK_AS_OP_COMPACTED_SIZE, as, NULL);
             if (!op)

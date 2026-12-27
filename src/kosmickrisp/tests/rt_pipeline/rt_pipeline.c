@@ -12,9 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define SKIP_CODE 77
-#define TIMEOUT_NS (10ull * 1000ull * 1000ull * 1000ull)
+#define TIMEOUT_NS (60ull * 1000ull * 1000ull * 1000ull)
 
 static void
 die(const char *msg)
@@ -3986,6 +3987,204 @@ case_limits(const struct ctx *c, const char *only)
 }
 
 /* ============================================================================
+ * Case 14: many (pipelines of hundreds of shaders: right, and made in time)
+ * ============================================================================ */
+#define MANY_MAX 300u
+
+static uint32_t
+many_value(uint32_t id, uint32_t count, bool nested, uint32_t left,
+           uint32_t salt)
+{
+   uint32_t own = id + salt;
+   for (uint32_t i = 0; i < 1u + id % 3u; i++)
+      own += (id + i) % 64u * 7u; /* what the buffer holds */
+   if (nested && left > 0)
+      own += 1000u * many_value((id + 1u) % count, count, nested, left - 1u, salt);
+   return own;
+}
+
+static double
+seconds(void)
+{
+   struct timespec t;
+   timespec_get(&t, TIME_UTC);
+   return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static void
+run_many(const struct ctx *c, const struct accel *tlas, uint32_t count,
+         bool nested)
+{
+   /* Its descriptors, buffers and layout, with a pipeline of its own */
+   struct small_pipe p = small_pipe_create(c, tlas, "many.rgen.spv", NULL, NULL,
+                                           nested ? 4 : 1);
+   vkDestroyPipeline(c->dev, p.pipe, NULL);
+
+   static uint32_t constants[MANY_MAX][4];
+   static VkSpecializationInfo specs[MANY_MAX];
+   static VkPipelineShaderStageCreateInfo stages[MANY_MAX + 1];
+   static VkRayTracingShaderGroupCreateInfoKHR groups[MANY_MAX + 1];
+   static const VkSpecializationMapEntry entries[4] = {
+      {0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+   const uint32_t salt = (uint32_t)(seconds() * 1000.0) & 0xffffffu;
+   VkShaderModule rgen = load_shader(c, "many.rgen.spv");
+   VkShaderModule rmiss = load_shader(c, "many.rmiss.spv");
+   stages[0] = stage_ci(VK_SHADER_STAGE_RAYGEN_BIT_KHR, rgen);
+   groups[0] = group_general(0);
+   for (uint32_t i = 0; i < count; i++) {
+      constants[i][0] = i;
+      constants[i][1] = count;
+      constants[i][2] = nested;
+      constants[i][3] = salt;
+      specs[i] = (VkSpecializationInfo){4, entries, 16, constants[i]};
+      stages[i + 1] = stage_ci(VK_SHADER_STAGE_MISS_BIT_KHR, rmiss);
+      stages[i + 1].pSpecializationInfo = &specs[i];
+      groups[i + 1] = group_general(i + 1);
+   }
+   const double start = seconds();
+   VK_CHECK(c->create_rt_pipelines(
+      c->dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1,
+      &(VkRayTracingPipelineCreateInfoKHR){
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+         .stageCount = count + 1,
+         .pStages = stages,
+         .groupCount = count + 1,
+         .pGroups = groups,
+         .maxPipelineRayRecursionDepth = nested ? 4 : 1,
+         .layout = p.layout,
+      },
+      NULL, &p.pipe));
+   const double took = seconds() - start;
+   vkDestroyShaderModule(c->dev, rgen, NULL);
+   vkDestroyShaderModule(c->dev, rmiss, NULL);
+
+   const uint32_t hsz = c->rt_props.shaderGroupHandleSize;
+   const uint32_t step = c->rt_props.shaderGroupBaseAlignment;
+   static uint8_t handles[(MANY_MAX + 1) * 64];
+   VK_CHECK(c->get_rt_handles(c->dev, p.pipe, 0, count + 1, (count + 1) * hsz,
+                              handles));
+   buf_destroy(c, &p.sbt);
+   p.sbt = sbt_alloc(c, step * (count + 1));
+   const uint64_t at = align_up(p.sbt.addr, step);
+   for (uint32_t i = 0; i <= count; i++)
+      memcpy((uint8_t *)p.sbt.map + (at - p.sbt.addr) + i * step,
+             handles + i * hsz, hsz);
+   p.rgen = (VkStridedDeviceAddressRegionKHR){at, step, step};
+   p.miss = (VkStridedDeviceAddressRegionKHR){at + step, step, step * count};
+   uint32_t *words = p.rays.map;
+   for (uint32_t i = 0; i < 64; i++)
+      words[i] = i * 7u;
+
+   const double run = seconds();
+   const uint32_t *out = small_pipe_run(c, &p, count, 1, 1);
+   const double first = seconds() - run;
+   for (uint32_t i = 0; i < count; i++) {
+      const uint32_t want = many_value(i, count, nested, 3, salt);
+      CHECK(out[i] == want, "many (%u%s): shader %u gave %u, expected %u", count,
+            nested ? ", nested" : "", i, out[i], want);
+   }
+   /* Metal's compiler may do its part only now. */
+   printf("%u shaders%s: %.2f s, first run %.2f s\n", count,
+          nested ? " that trace on" : "", took, first);
+   CHECK(took + first < 20.0, "many: %.1f s for one pipeline", took + first);
+   small_pipe_destroy(c, &p);
+}
+
+/* Every report of every intersection shader may call every any-hit shader. */
+static void
+run_many_boxes(const struct ctx *c, const struct accel *tlas)
+{
+   struct small_pipe p =
+      small_pipe_create(c, tlas, "many.rgen.spv", NULL, NULL, 1);
+   VkShaderModule m[3] = {load_shader(c, "many.rgen.spv"),
+                          load_shader(c, "many_box.rint.spv"),
+                          load_shader(c, "many_box.rahit.spv")};
+   VkPipelineShaderStageCreateInfo stages[1 + 8 + 20];
+   VkRayTracingShaderGroupCreateInfoKHR groups[1 + 20];
+   static const VkSpecializationMapEntry entry = {0, 0, 4};
+   uint32_t ids[20];
+   VkSpecializationInfo specs[20];
+   for (uint32_t i = 0; i < 20; i++) {
+      ids[i] = i;
+      specs[i] = (VkSpecializationInfo){1, &entry, 4, &ids[i]};
+   }
+   uint32_t n = 0;
+   stages[n++] = stage_ci(VK_SHADER_STAGE_RAYGEN_BIT_KHR, m[0]);
+   for (uint32_t i = 0; i < 8; i++) {
+      stages[n] = stage_ci(VK_SHADER_STAGE_INTERSECTION_BIT_KHR, m[1]);
+      stages[n++].pSpecializationInfo = &specs[i];
+   }
+   for (uint32_t i = 0; i < 20; i++) {
+      stages[n] = stage_ci(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, m[2]);
+      stages[n++].pSpecializationInfo = &specs[i];
+   }
+   groups[0] = group_general(0);
+   for (uint32_t i = 0; i < 20; i++)
+      groups[i + 1] = group_proc_hit(VK_SHADER_UNUSED_KHR, 9 + i, 1 + i % 8);
+   VkPipeline pipe;
+   const double start = seconds();
+   VK_CHECK(c->create_rt_pipelines(
+      c->dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1,
+      &(VkRayTracingPipelineCreateInfoKHR){
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+         .stageCount = n,
+         .pStages = stages,
+         .groupCount = 21,
+         .pGroups = groups,
+         .maxPipelineRayRecursionDepth = 1,
+         .layout = p.layout,
+      },
+      NULL, &pipe));
+   const double took = seconds() - start;
+   printf("8 intersection, 20 any-hit shaders: %.2f s\n", took);
+   CHECK(took < 20.0, "boxes: %.1f s for one pipeline", took);
+   vkDestroyPipeline(c->dev, pipe, NULL);
+   for (uint32_t i = 0; i < 3; i++)
+      vkDestroyShaderModule(c->dev, m[i], NULL);
+   small_pipe_destroy(c, &p);
+}
+
+/* Makes and drops the same pipeline over and over, for a look at the memory of
+ * whoever compiles it; not one of the cases that run.sh runs. */
+static void
+case_churn(const struct ctx *c, uint32_t rounds)
+{
+   struct accel empty = build_tlas(c, 0, NULL);
+   const double start = seconds();
+   for (uint32_t i = 0; i < rounds; i++) {
+      struct small_pipe p =
+         small_pipe_create(c, &empty, "many.rgen.spv", "many.rmiss.spv",
+                           "ignore_all.rahit.spv", 1);
+      small_pipe_run(c, &p, 1, 1, 1);
+      small_pipe_destroy(c, &p);
+   }
+   printf("%u pipelines in %.1f s\n", rounds, seconds() - start);
+   as_destroy(c, &empty);
+}
+
+/* `many N`: only N shaders that trace on, for a look at the compiler's time */
+static void
+case_many_of(const struct ctx *c, uint32_t count)
+{
+   struct accel empty = build_tlas(c, 0, NULL);
+   run_many(c, &empty, count < MANY_MAX ? count : MANY_MAX, true);
+   as_destroy(c, &empty);
+}
+
+static void
+case_many(const struct ctx *c)
+{
+   struct accel empty = build_tlas(c, 0, NULL);
+   static const uint32_t counts[] = {4, 32, MANY_MAX};
+   for (uint32_t i = 0; i < 3; i++) {
+      run_many(c, &empty, counts[i], false);
+      run_many(c, &empty, counts[i], true);
+   }
+   run_many_boxes(c, &empty);
+   as_destroy(c, &empty);
+}
+
+/* ============================================================================
  * Case 12: incoming-flags (gl_IncomingRayFlagsEXT with pipeline SKIP_AABBS /
  *          SKIP_TRIANGLES via flags and maintenance5 flags2 + repeated traces)
  * ============================================================================ */
@@ -4265,7 +4464,7 @@ main(int argc, char **argv)
       fprintf(stderr,
               "Usage: %s <raygen-miss|triangle-hit|sbt-records|anyhit|"
               "procedural-aabb|callable|recursion|indirect|"
-              "shaders-from-lib|as-serialize|watertightness|incoming-flags|limits|"
+              "shaders-from-lib|as-serialize|watertightness|incoming-flags|limits|many|"
               "--check-kill-switch|--check-default-on>\n",
               argv[0]);
       return 2;
@@ -4307,6 +4506,12 @@ main(int argc, char **argv)
       case_watertightness(&c);
    else if (strcmp(argv[1], "limits") == 0)
       case_limits(&c, argc > 2 ? argv[2] : NULL);
+   else if (strcmp(argv[1], "churn") == 0)
+      case_churn(&c, argc > 2 ? (uint32_t)atoi(argv[2]) : 1000);
+   else if (strcmp(argv[1], "many") == 0 && argc > 2)
+      case_many_of(&c, (uint32_t)atoi(argv[2]));
+   else if (strcmp(argv[1], "many") == 0)
+      case_many(&c);
    else if (strcmp(argv[1], "incoming-flags") == 0)
       case_incoming_flags(&c);
    else {

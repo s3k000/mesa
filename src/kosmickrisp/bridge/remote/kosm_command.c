@@ -1564,17 +1564,17 @@ mtl_compute_used_stages(mtl_compute_encoder *encoder)
 
 void
 mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
-                            mtl_counter_heap *heap, uint32_t index)
+                            mtl_counter_heap *heap, uint32_t index,
+                            bool precise)
 {
    struct kosm_counter_heap *ch = heap;
    if (!ch || !ch->h.id || index >= ch->count)
       return;
    struct kosm_cmdbuf *cb = CB_OF(encoder);
    struct kosm_s_timestamp *r = (void *)s_reserve(cb, sizeof(*r));
-   /* Precise: relaxed ones may all get the same time within one encoder,
-    * and a command buffer's dispatches usually share one. */
    r->hdr = KOSM_HDR(KOSM_OP_S_COMPUTE_TIMESTAMP,
-                     KOSM_WORDS(struct kosm_s_timestamp), 1u << 8);
+                     KOSM_WORDS(struct kosm_s_timestamp),
+                     precise ? 1u << 8 : 0);
    r->heap = ch->h.id;
    r->index = index;
    rec_retain_obj(cb, ch);

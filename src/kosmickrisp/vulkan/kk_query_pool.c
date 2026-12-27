@@ -228,12 +228,28 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       if (!pdev->settings.gpu_capture_enabled) {
          /* Timestamps are sampled into a Metal counter heap (one entry per
           * query) and resolved into `bo` after the GPU writes them. */
-         pool->ts.heap = mtl_new_timestamp_counter_heap(dev->mtl_handle,
-                                                        pool->vk.query_count);
-         if (pool->ts.heap == NULL) {
+         const uint32_t heaps =
+            DIV_ROUND_UP(pool->vk.query_count, KK_TS_HEAP_QUERIES);
+         pool->ts.heaps =
+            vk_zalloc2(&dev->vk.alloc, pAllocator,
+                       heaps * sizeof(*pool->ts.heaps), 8,
+                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (pool->ts.heaps == NULL) {
             kk_DestroyQueryPool(device, kk_query_pool_to_handle(pool),
                                 pAllocator);
-            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         pool->ts.heap_count = heaps;
+         for (uint32_t i = 0; i < heaps; i++) {
+            pool->ts.heaps[i] = mtl_new_timestamp_counter_heap(
+               dev->mtl_handle,
+               MIN2(pool->vk.query_count - i * KK_TS_HEAP_QUERIES,
+                    KK_TS_HEAP_QUERIES));
+            if (pool->ts.heaps[i] == NULL) {
+               kk_DestroyQueryPool(device, kk_query_pool_to_handle(pool),
+                                   pAllocator);
+               return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
          }
       } else {
          mesa_logw(
@@ -265,8 +281,9 @@ kk_DestroyQueryPool(VkDevice device, VkQueryPool queryPool,
          kk_query_table_remove(dev, &dev->occlusion_queries, remap_index[i]);
       }
    } else if (kk_pool_is_ts(pool)) {
-      if (pool->ts.heap)
-         mtl_release(pool->ts.heap);
+      for (uint32_t i = 0; i < pool->ts.heap_count; i++)
+         mtl_release(pool->ts.heaps[i]);
+      vk_free2(&dev->vk.alloc, pAllocator, pool->ts.heaps);
    }
 
    if (pool->bo)
@@ -511,12 +528,13 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       return;
    }
 
-   assert(pool->ts.heap);
+   assert(pool->ts.heaps);
+   mtl_counter_heap *heap = pool->ts.heaps[query / KK_TS_HEAP_QUERIES];
    uint32_t count = kk_mv_query_count(cmd);
    enum mtl_render_stages mtl_stage =
       kk_pipeline_stages_to_mtl_render_stage(stage);
 
-   uint32_t heap_index = query;
+   uint32_t heap_index = query % KK_TS_HEAP_QUERIES;
 
    if (cmd->metal.render) {
       /* If we've already issued a timestamp write for a render stage, reuse it
@@ -525,7 +543,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       bool reused = false;
       util_dynarray_foreach(&cmd->ts_stage_map, struct kk_ts_stage_entry,
                             entry) {
-         if (entry->stage == mtl_stage && entry->heap == pool->ts.heap) {
+         if (entry->stage == mtl_stage && entry->heap == heap) {
             heap_index = entry->index;
             reused = true;
             break;
@@ -533,32 +551,56 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       }
 
       if (!reused) {
-         struct kk_ts_stage_entry entry = {.heap = pool->ts.heap,
+         struct kk_ts_stage_entry entry = {.heap = heap,
                                            .stage = mtl_stage,
-                                           .index = query};
+                                           .index = heap_index};
          util_dynarray_append(&cmd->ts_stage_map, entry);
 
-         mtl_render_write_timestamp(cmd->metal.render, mtl_stage, pool->ts.heap,
-                                    query);
+         mtl_render_write_timestamp(cmd->metal.render, mtl_stage, heap,
+                                    heap_index);
       }
    } else {
       /* compute encoder active or nothing active. If the latter, the write will
-       * create a new compute encoder.  The timestamp write needs compute work
-       * in the encoder to trigger it.  Rewrite the low half of the sentinel the
-       * report already holds, which leaves the query unavailable until the
-       * resolve lands. */
+       * create a new compute encoder.
+       *
+       * A precise time costs some microseconds, for which the GPU runs dry.
+       * The others Metal has are no good even for a start: on an M6 the first
+       * ones of an encoder were milliseconds late. They do where a time is
+       * only wanted for the query to have one, as vkd3d-proton fills a heap. */
+      const bool precise = stage != VK_PIPELINE_STAGE_2_NONE;
+      const VkPipelineStageFlags2 waits =
+         stage & ~(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                   VK_PIPELINE_STAGE_2_HOST_BIT);
+      const enum mtl_stages render_stages =
+         waits ? kk_pipeline_stages_to_mtl_stages(waits, true, false) &
+                    MTL_STAGES_ALL_RENDER_ENCODER & kk_enabled_stages(dev)
+               : 0;
+      mtl_compute_encoder *enc = cs_get_compute(cmd);
+
+      /* It waits for its own encoder. The first in one lets that wait for the
+       * render passes before. */
+      if (render_stages && !cmd->ts_waited_for_render) {
+         mtl_barrier_after_queue_stages(enc, render_stages, MTL_STAGE_DISPATCH,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         cmd->ts_waited_for_render = true;
+      }
+
+      /* Metal writes no time without work in the encoder since the last one.
+       * Rewrite the low half of the sentinel the report already holds, which
+       * leaves the query unavailable until the resolve lands. */
       libkk_write_u32(cmd, kk_grid_1d(1), true,
                       kk_query_report_addr(dev, pool, query),
                       (uint32_t)LIBKK_QUERY_UNAVAILABLE);
 
-      mtl_compute_write_timestamp(cmd->metal.compute, pool->ts.heap, query);
+      mtl_compute_write_timestamp(cmd->metal.compute, heap, heap_index,
+                                  precise);
    }
 
    /* Resolve the Metal timestamp value to all multiview query indices so that
     * they all become available. */
    for (uint32_t i = 0; i < count; i++) {
       struct kk_ts_resolve resolve = {
-         .heap = pool->ts.heap,
+         .heap = heap,
          .index = heap_index,
          .dst_addr = kk_query_report_addr(dev, pool, query + i),
       };

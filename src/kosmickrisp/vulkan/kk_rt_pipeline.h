@@ -130,10 +130,21 @@ struct kk_rt_indirect_prep_args {
 static_assert(sizeof(struct kk_rt_indirect_prep_args) == 64,
               "kk_rt_indirect_prep_args layout");
 
+/* IDs of a shader and of the parts it is split into where it calls others.
+ * They are in the code of every pipeline with that shader. The same ones for
+ * the same shader give a program that makes a pipeline again the same code,
+ * which Metal has compiled already, in this run or an earlier one. */
+struct kk_rt_known_shader {
+   uint8_t key[32];
+   uint32_t id;
+   uint32_t resume_count, first_resume_id;
+};
+
 struct kk_rt_stage {
    struct nir_shader *nir;
    mesa_shader_stage stage;
    uint32_t shader_id;
+   struct kk_rt_known_shader *known;
    uint32_t stack_size;
    struct vk_pipeline_robustness_state robustness;
 };
@@ -174,6 +185,9 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
 #if KK_RAY_QUERY && KK_AIR
 void kk_rt_device_init(struct kk_device *dev);
 void kk_rt_device_finish(struct kk_device *dev);
+/* The ID of the first of `count` parts of a shader. */
+uint32_t kk_rt_resume_ids(struct kk_device *dev, struct kk_rt_known_shader *known,
+                          uint32_t count);
 
 /* Internal NIR lowering helpers (kk_nir_lower_rt.c) */
 void kk_rt_preprocess_stage(struct kk_device *dev, struct nir_shader *nir,

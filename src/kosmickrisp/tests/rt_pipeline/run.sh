@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 set -eu
 
-ALL_CASES="raygen-miss triangle-hit sbt-records anyhit procedural-aabb callable recursion indirect shaders-from-lib as-serialize watertightness incoming-flags limits"
+ALL_CASES="raygen-miss triangle-hit sbt-records anyhit procedural-aabb callable recursion indirect shaders-from-lib as-serialize watertightness incoming-flags limits many"
 
 check_kill_switch=0
 cases=""
@@ -43,6 +43,8 @@ shaders_for_case() {
             echo "tri_hit.rgen tri_hit.rmiss tri_hit.rchit" ;;
         watertightness)
             echo "watertight.rgen watertight.rmiss watertight.rchit watertight.rahit" ;;
+        many)
+            echo "many.rgen many.rmiss many_box.rint many_box.rahit" ;;
         limits)
             echo "limit_deep.rgen limit_deep.rmiss limit_narrow.rgen watertight.rgen watertight.rmiss ignore_all.rahit" ;;
         incoming-flags)

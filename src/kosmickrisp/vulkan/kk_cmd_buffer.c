@@ -735,6 +735,7 @@ cs_get_compute_from(struct kk_cmd_buffer *cmd, const char *who, int kernel)
    cs_suspend_render(cmd);
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+      cmd->ts_waited_for_render = false;
       if (cmd->profile)
          cmd->profile->counts.compute++;
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);

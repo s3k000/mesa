@@ -14,6 +14,7 @@ leaves that out.
 | `threads` | two threads record builds of either level at one address, 200 times |
 | `alternate` | 70000 builds of either level in turn at one address |
 | `max-vertex` | a triangle at the end of a buffer with `maxVertex` one too many, and other buffers around |
+| `size` | the size told of structures of 1000, 1100 and 10 instances at one address, and of their clones |
 
     glslang -V --target-env vulkan1.3 as_order.comp -o as_order.comp.spv
     cc -std=c11 as_order.c -lvulkan -lpthread -o as_order

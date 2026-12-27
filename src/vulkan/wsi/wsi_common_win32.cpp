@@ -114,8 +114,6 @@ struct wsi_win32_swapchain {
    uint64_t                     flip_sequence;
    VkResult                     status;
    VkExtent2D                 extent;
-   /* The window's inside when the swapchain was made */
-   VkExtent2D                 window_extent;
    HWND wnd;
    HDC chain_dc;
    bool is_d3d11;
@@ -345,6 +343,20 @@ wsi_win32_surface_get_capabilities2(VkIcdSurfaceBase *surface,
          wait->presentTimingSupported = VK_FALSE;
          wait->presentAtAbsoluteTimeSupported = VK_FALSE;
          wait->presentAtRelativeTimeSupported = VK_FALSE;
+         break;
+      }
+
+      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR: {
+         VkSurfaceCapabilitiesPresentId2KHR *id2 =
+            (VkSurfaceCapabilitiesPresentId2KHR *)ext;
+         id2->presentId2Supported = VK_TRUE;
+         break;
+      }
+
+      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR: {
+         VkSurfaceCapabilitiesPresentWait2KHR *wait2 =
+            (VkSurfaceCapabilitiesPresentWait2KHR *)ext;
+         wait2->presentWait2Supported = VK_TRUE;
          break;
       }
 
@@ -765,8 +777,10 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
 
    DeleteDC(chain->chain_dc);
 
+   mtx_lock(&chain->wsi->dxgi_mutex);
    if (chain->surface->current_swapchain == chain)
       chain->surface->current_swapchain = NULL;
+   mtx_unlock(&chain->wsi->dxgi_mutex);
 
    if (chain->dxgi)
       chain->dxgi->Release();
@@ -1052,10 +1066,18 @@ wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
 {
    if (chain->is_d3d11 && chain->base.fences[image_idx] != VK_NULL_HANDLE) {
       uint64_t fencing = wsi_wait_start(chain);
-      chain->wsi->wsi->WaitForFences(chain->base.device, 1,
-                                     &chain->base.fences[image_idx], false,
-                                     UINT64_MAX);
+      const VkResult drawn =
+         chain->wsi->wsi->WaitForFences(chain->base.device, 1,
+                                        &chain->base.fences[image_idx], false,
+                                        UINT64_MAX);
       wsi_wait_end(chain, WSI_WIN32_WAIT_PRESENT_FENCE, fencing);
+      if (drawn != VK_SUCCESS) {
+         mtx_lock(&chain->acquire_mutex);
+         image->state = WSI_IMAGE_QUEUED;
+         u_cnd_monotonic_broadcast(&chain->acquire_cond);
+         mtx_unlock(&chain->acquire_mutex);
+         return drawn;
+      }
    }
 
    DXGI_PRESENT_PARAMETERS params = {
@@ -1080,7 +1102,9 @@ wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
       mtx_unlock(&chain->acquire_mutex);
    }
    switch (hres) {
-   case DXGI_ERROR_DEVICE_REMOVED: return VK_ERROR_DEVICE_LOST;
+   case DXGI_ERROR_DEVICE_REMOVED:
+   case DXGI_ERROR_DEVICE_RESET:
+   case DXGI_ERROR_DEVICE_HUNG: return VK_ERROR_DEVICE_LOST;
    case E_OUTOFMEMORY: return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    default:
       if (FAILED(hres))
@@ -1088,11 +1112,13 @@ wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
       break;
    }
 
+   mtx_lock(&chain->wsi->dxgi_mutex);
    if (chain->surface->current_swapchain != chain) {
       chain->surface->visual->SetContent(chain->dxgi);
       chain->wsi->dxgi.dcomp->Commit();
       chain->surface->current_swapchain = chain;
    }
+   mtx_unlock(&chain->wsi->dxgi_mutex);
 
    return VK_SUCCESS;
 }
@@ -1153,8 +1179,11 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       RECT *rects = NULL;
       if (rect_count > 0) {
          rects = (RECT *)malloc(rect_count * sizeof(RECT));
-         if (!rects)
+         if (!rects) {
+            wsi_win32_signal_present_id(chain, present_id,
+                                        VK_ERROR_OUT_OF_HOST_MEMORY);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
          for (uint32_t r = 0; r < rect_count; r++) {
             rects[r].left = damage->pRectangles[r].offset.x;
             rects[r].top = damage->pRectangles[r].offset.y;
@@ -1215,30 +1244,23 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    return VK_SUCCESS;
 }
 
-static VkExtent2D
-wsi_win32_window_extent(HWND wnd)
-{
-   RECT rect;
-   if (!GetClientRect(wnd, &rect))
-      return {0, 0};
-   return {(uint32_t)(rect.right - rect.left),
-           (uint32_t)(rect.bottom - rect.top)};
-}
-
 /* DirectComposition shows the pictures at their own size in a window that has
- * grown or shrunk since. Programs find out from this alone, as vkd3d-proton
- * does. One that wants another size than the window's is left in peace, and a
- * minimized window has none.
+ * another. Programs find out from this alone, as vkd3d-proton does, and as on
+ * X11 they are told for as long as the sizes differ. A minimized window has
+ * none.
  */
 static VkResult
 wsi_win32_check_window(const struct wsi_win32_swapchain *chain, VkResult result)
 {
    if (result != VK_SUCCESS)
       return result;
-   const VkExtent2D now = wsi_win32_window_extent(chain->surface->base.hwnd);
-   if (!now.width || !now.height ||
-       (now.width == chain->window_extent.width &&
-        now.height == chain->window_extent.height))
+   RECT rect;
+   if (!GetClientRect(chain->surface->base.hwnd, &rect))
+      return VK_ERROR_SURFACE_LOST_KHR;
+   const uint32_t width = (uint32_t)(rect.right - rect.left);
+   const uint32_t height = (uint32_t)(rect.bottom - rect.top);
+   if (!width || !height ||
+       (width == chain->extent.width && height == chain->extent.height))
       return VK_SUCCESS;
    return VK_SUBOPTIMAL_KHR;
 }
@@ -1277,12 +1299,12 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
       ptr += image->base.row_pitches[0];
    }
    if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+      chain->status = VK_ERROR_SURFACE_LOST_KHR;
 
    wsi_win32_set_image_idle(chain, image);
    wsi_win32_signal_present_id(chain, present_id, chain->status);
 
-   return chain->status;
+   return wsi_win32_check_window(chain, chain->status);
 }
 
 /* Flip-model swapchains can't have sRGB formats, but sRGB views of their
@@ -1380,20 +1402,24 @@ wsi_win32_surface_create_swapchain_dxgi(
       swapchain1->Release();
    }
 
+   /* The device is shared with the present threads of all other windows. */
+   VkResult result = VK_SUCCESS;
+   mtx_lock(&wsi->dxgi_mutex);
    if (!surface->target &&
        FAILED(wsi->dxgi.dcomp->CreateTargetForHwnd(surface->base.hwnd, false, &surface->target)))
-      return VK_ERROR_INITIALIZATION_FAILED;
+      result = VK_ERROR_INITIALIZATION_FAILED;
 
-   if (!surface->visual) {
+   if (result == VK_SUCCESS && !surface->visual) {
       if (FAILED(wsi->dxgi.dcomp->CreateVisual(&surface->visual)) ||
           FAILED(surface->target->SetRoot(surface->visual)) ||
           FAILED(surface->visual->SetContent(chain->dxgi)) ||
           FAILED(wsi->dxgi.dcomp->Commit()))
-         return VK_ERROR_INITIALIZATION_FAILED;
-
-      surface->current_swapchain = chain;
+         result = VK_ERROR_INITIALIZATION_FAILED;
+      else
+         surface->current_swapchain = chain;
    }
-   return VK_SUCCESS;
+   mtx_unlock(&wsi->dxgi_mutex);
+   return result;
 }
 
 static bool
@@ -1465,8 +1491,19 @@ wsi_win32_surface_create_swapchain(
       { WSI_IMAGE_TYPE_CPU },
    };
 
-   bool supports_dxgi = wsi_win32_has_dxgi(wsi->wsi) &&
-                        wsi_win32_init_dxgi(wsi);
+   bool supports_dxgi = wsi_win32_has_dxgi(wsi->wsi);
+   if (supports_dxgi && !wsi_win32_init_dxgi(wsi)) {
+      /* GDI will do for a program that did not ask for what only DXGI has. */
+      supports_dxgi = false;
+      if (create_info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
+         u_cnd_monotonic_destroy(&chain->present_id_cond);
+         mtx_destroy(&chain->present_id_mutex);
+         u_cnd_monotonic_destroy(&chain->acquire_cond);
+         mtx_destroy(&chain->acquire_mutex);
+         vk_free(allocator, chain);
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+   }
    struct wsi_base_image_params *image_params = supports_dxgi ?
       &dxgi_image_params.base : &cpu_image_params.base;
 
@@ -1496,7 +1533,6 @@ wsi_win32_surface_create_swapchain(
    chain->status = VK_SUCCESS;
 
    chain->surface = surface;
-   chain->window_extent = wsi_win32_window_extent(surface->base.hwnd);
 
    if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
@@ -1539,11 +1575,14 @@ wsi_win32_surface_create_swapchain(
    return VK_SUCCESS;
 
 fail:
-   if (surface->visual) {
+   /* The window may still show the swapchain this was to replace. */
+   mtx_lock(&wsi->dxgi_mutex);
+   if (surface->visual && surface->current_swapchain == chain) {
       surface->visual->SetContent(NULL);
       surface->current_swapchain = NULL;
       wsi->dxgi.dcomp->Commit();
    }
+   mtx_unlock(&wsi->dxgi_mutex);
    wsi_win32_swapchain_destroy(&chain->base, allocator);
    return result;
 }
@@ -1555,14 +1594,21 @@ fail:
 extern "C" void *
 wsi_win32_load_system_library(const char *name)
 {
-   char path[MAX_PATH];
-   UINT len = GetSystemDirectoryA(path, sizeof(path));
-   if (!len || len + 1 + strlen(name) >= sizeof(path))
+   WCHAR path[MAX_PATH];
+   UINT len = GetSystemDirectoryW(path, MAX_PATH);
+   if (!len || len + 1 + strlen(name) >= MAX_PATH)
       return NULL;
 
-   path[len] = '\\';
-   strcpy(&path[len + 1], name);
-   return LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+   path[len++] = L'\\';
+   do {
+      path[len++] = (WCHAR)*name;
+   } while (*name++);
+
+   /* It stays loaded, whatever the program does with its own references. */
+   HMODULE module = NULL;
+   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, path, &module))
+      return module;
+   return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
 static IDXGIFactory4 *

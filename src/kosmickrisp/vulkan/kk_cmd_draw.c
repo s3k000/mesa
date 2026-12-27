@@ -4086,7 +4086,7 @@ kk_CmdDrawIndirectByteCount2EXT(
 }
 
 #if KK_REMOTE
-static bool
+bool
 kk_cmd_ensure_mesh_replay_event(struct kk_cmd_buffer *cmd)
 {
    if (!cmd->simultaneous_use || cmd->mesh_replay_event)

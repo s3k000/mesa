@@ -381,6 +381,9 @@ struct kk_cmd_buffer {
    /* Timestamps already sampled by the current render encoder. (struct
     * kk_ts_stage_entry). */
    struct util_dynarray ts_stage_map;
+   /* The current compute encoder has waited for all render passes before it,
+    * for a timestamp. */
+   bool ts_waited_for_render;
    /* Deferred writes due to being mid render encoder */
    struct util_dynarray post_render_writes;
 
@@ -702,6 +705,12 @@ kk_grid_is_indirect(struct kk_grid grid)
 {
    return grid.mode != KK_GRID_DIRECT;
 }
+
+#if KK_REMOTE
+/* For commands with memory of their own that the GPU writes: a submission of
+ * them waits for the last one, if there may be two at once. */
+bool kk_cmd_ensure_mesh_replay_event(struct kk_cmd_buffer *cmd);
+#endif
 
 void kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
                          bool pre_gfx, enum libkk_program idx, void *data,

@@ -12,11 +12,15 @@
 
 #include "vulkan/runtime/vk_query_pool.h"
 
+/* Metal makes no larger counter heap */
+#define KK_TS_HEAP_QUERIES 4096u
+
 struct kk_ts_state {
    /* Metal 4 counter heap backing VK_QUERY_TYPE_TIMESTAMP pools. Timestamps are
     * sampled into this heap and later resolved into `bo` (see kk_query_pool.c).
     * NULL for non-timestamp pools. */
-   mtl_counter_heap *heap;
+   mtl_counter_heap **heaps; /* of KK_TS_HEAP_QUERIES each, or less */
+   uint32_t heap_count;
 };
 
 struct kk_oq_state {

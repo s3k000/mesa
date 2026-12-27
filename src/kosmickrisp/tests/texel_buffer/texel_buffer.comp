@@ -1,0 +1,15 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform usamplerBuffer view;
+layout(buffer_reference, std430) writeonly buffer Out { uint size; uvec4 last; uvec4 past; };
+layout(push_constant) uniform Push { Out result; } pc;
+
+void main()
+{
+   int size = textureSize(view);
+   pc.result.size = uint(size);
+   pc.result.last = texelFetch(view, size - 1);
+   pc.result.past = texelFetch(view, size);
+}
