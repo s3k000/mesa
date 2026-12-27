@@ -35,8 +35,9 @@ def kernel(o, depth, stages, driver, form):
     os.makedirs(o, exist_ok=True)
     for f in os.listdir(o):
         if f.endswith('.metallib'): os.unlink(f'{o}/{f}')
-    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', **FORMS[form])
+    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', MallocScribble='1', MallocPreScribble='1', **FORMS[form])
     t = must(run([work + '/shape', str(depth)] + [re.sub(r'(\.r\w+)', r'\1.spv', s) for s in stages], env=env, cwd=work))
+    if 'device destroyed' not in t.stdout: raise RuntimeError('the device was not destroyed')
     return open(o + '/rt-001.metallib', 'rb').read(), t.stdout + t.stderr
 def build(shape, form, driver, name):
     depth, stages = SHAPES[shape][:2] if shape != 'endless' else (1, 'endless.rgen sky.rmiss hit.rchit'); o = f'{work}/{shape}-{form}-{name}'.replace(' ', '_')

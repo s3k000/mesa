@@ -189,10 +189,6 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
 static void
 check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
 {
-   kk_rt_report_bound(dev);
-#if KK_RAY_QUERY && KK_AIR
-   kk_rt_tables_report(dev);
-#endif
    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
 #if KK_REMOTE
       kk_device_set_lost(dev, "Kosmodrom command queue error %u: %s",
@@ -574,6 +570,12 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        * (bridge/remote/PROTOCOL.md 2): there it is committed as it is. */
       const bool rerecord = cmd_buffer->submitted && !KK_REMOTE;
 #if KK_RAY_QUERY && KK_AIR
+      /* What launches before this one had to say. Not from the callbacks of
+       * commits: those may still run when the device is gone. */
+      if (cmd_buffer->rt_used) {
+         kk_rt_report_bound(dev);
+         kk_rt_tables_report(dev);
+      }
       kk_rt_tables_submit(cmd_buffer);
 #endif
 #if KK_RAY_QUERY

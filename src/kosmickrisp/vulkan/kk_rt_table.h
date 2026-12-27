@@ -38,7 +38,7 @@ uint64_t kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
                                   uint64_t record);
 void kk_rt_tables_submit(struct kk_cmd_buffer *cmd);
 void kk_rt_tables_forget_cmd(struct kk_cmd_buffer *cmd, bool finish);
-/* For whenever work is done */
+/* When ray tracing work is submitted, and when the device goes */
 void kk_rt_tables_report(struct kk_device *dev);
 #endif
 
