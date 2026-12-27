@@ -29,3 +29,4 @@ ICD manifest to restrict the device.
 | vertex-formats | All 14 RT v2 vertex formats (`R8G8_*`, `R8G8B8A8_*`, `R16G16_*`, `R16G16B16A16_*`, `R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT`, `A2B10G10R10_UNORM_PACK32`), non-indexed, `UINT16`/`UINT32` indexed, 2-byte/1-byte unaligned addresses, and odd strides verified via hits and position fetch. |
 | multi-queue | Queue family verification (`family[0]` gfx/compute/transfer, `family[1]` transfer), timeline semaphore staging handoff, and `family[1]` AS build/copy with timeline handoff to `family[0]` compute & graphics ray queries. |
 | cache-viewport | `VkPipelineCache` serialize/deserialize + UUID mismatch invalidation, plus `VK_KHR_maintenance1` positive vs negative viewport height flip with fragment ray query. |
+| fixed-texel | A texture sampled at a constant place between two ray queries, which crashes Apple's shader compiler unless the driver hides the constant. |

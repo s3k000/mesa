@@ -3682,6 +3682,32 @@ emit_tex_buffer(struct air_ctx *ctx, nir_tex_instr *tex,
    ctx->defs[tex->def.index] = value;
 }
 
+/* Apple's compiler (macOS 27.3, M6) crashes on some shaders with ray queries
+ * that sample at a place it knows, as in sampling a small table at 0.5, 0.5.
+ * One known component is enough. The pipeline is lost then, and with it some
+ * of those that are compiled at the time. So the place goes through memory that the
+ * compiler may not look into. */
+static struct air_value *
+hide_known_coord(struct air_ctx *ctx, nir_tex_instr *tex, struct air_value *coord)
+{
+   if (!ctx->info->num_ray_queries)
+      return coord;
+
+   int src = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   bool known = false;
+   for (unsigned i = 0; i < tex->coord_components; i++)
+      known |= nir_scalar_is_const(
+         nir_scalar_resolved(tex->src[src].src.ssa, i));
+   if (!known)
+      return coord;
+
+   struct air_value *memory = entry_alloca(ctx, coord->type, 16);
+   air_build_store(&ctx->b, coord, memory, 16)->instr.is_volatile = true;
+   struct air_value *hidden = air_build_load(&ctx->b, coord->type, memory, 16);
+   hidden->instr.is_volatile = true;
+   return hidden;
+}
+
 static void
 emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
 {
@@ -3822,7 +3848,7 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
          layer = swizzle(ctx, coord, &last, 1);
       }
    } else {
-      coord = to_f32(ctx, coord);
+      coord = hide_known_coord(ctx, tex, to_f32(ctx, coord));
       where = swizzle(ctx, coord, first, kind.coords);
       if (kind.array) {
          /* The layer is the nearest whole number. */
