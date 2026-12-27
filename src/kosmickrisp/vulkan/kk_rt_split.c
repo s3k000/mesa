@@ -732,9 +732,11 @@ cover_hits(struct kk_rt_split *split, const struct split_stage *chits,
    if (!left)
       return false;
    memcpy(left, chits, count * sizeof(*left));
+   const unsigned before = k->hits.size;
    util_dynarray_foreach(&k->hits, struct kk_rt_split *, it) {
       struct kk_rt_split *hits = *it;
-      if (!old || hits->bad || !same_layout(hits->layout, split->layout))
+      if (!old || hits->bad || word_of(hits, hits->whole) == WORD_REFUSED ||
+          !same_layout(hits->layout, split->layout))
          continue;
       uint32_t kept = 0;
       for (uint32_t i = 0; i < count; i++) {
@@ -771,6 +773,9 @@ cover_hits(struct kk_rt_split *split, const struct split_stage *chits,
 
 fail:
    free(left);
+   /* Nobody has seen the new ones yet. */
+   while (k->hits.size > before)
+      kk_rt_split_unref(util_dynarray_pop(&k->hits, struct kk_rt_split *));
    while (split->hit_count)
       kk_rt_split_unref(split->hits[--split->hit_count]);
    return false;
@@ -1121,25 +1126,31 @@ wait_for_parts(struct kk_rt_split *split, const struct kk_rt_cut *cut,
                       split->hit_count);
          }
       }
-      const bool start_own = t && !own && !t->own_started &&
-                             debug_get_option_rt_parts() < 2 &&
-                             (parts || failed);
+      /* Without parts the caller makes it itself. */
+      const bool start_own =
+         parts && !t->own_started && debug_get_option_rt_parts() < 2;
       if (start_own)
          t->own_started = true;
       mtx_unlock(&k->lock);
-      if (start_own && parts)
+      if (start_own)
          queue_ahead(split, raygen, KK_RT_PART_NONE, true);
       if (own || parts || failed || is_lost(dev) || ready_whole(split))
          return parts;
    }
 }
 
-/* Says once when a shader no longer runs in parts */
+/* Puts a shader's own kernel among the tries: later launches name it, and none
+ * runs in parts any more once it is ready. Says so once. */
 static void
-say_own(struct kk_rt_split *split, uint32_t raygen)
+keep_own(struct kk_rt_split *split, uint32_t raygen,
+         mtl_compute_pipeline_state *pso)
 {
    struct kk_rt_kernels *k = split->dev->rt.kernels;
    mtx_lock(&k->lock);
+   for (uint32_t i = 0; pso && i < split->try_count; i++) {
+      if (split->tries[i] == raygen)
+         split->kernels[i] = pso;
+   }
    struct split_try *t = find_try(split, raygen);
    if (t && t->launches && !t->own_said) {
       t->own_said = true;
@@ -1206,7 +1217,7 @@ kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
       }
       if (ours) {
          pso = get_kernel(split, id, KK_RT_PART_NONE, false);
-         say_own(split, id);
+         keep_own(split, id, pso);
       }
       /* Metal may refuse it, and nothing would run. When that takes too long to
        * tell, the helper gets it as it is, and the commands wait for it there. */

@@ -493,6 +493,12 @@ launch_many(void *data)
    return 0;
 }
 
+static bool
+refused_hits(struct kk_rt_split *split)
+{
+   return word_of(split, split->hits[0]->whole) == WORD_REFUSED;
+}
+
 static void
 in_parts(void)
 {
@@ -590,30 +596,64 @@ in_parts(void)
 
    /* A head that cannot be made, a hit kernel that Metal refuses: its own, and
     * the launch waits for it */
-   failing_part = KK_RT_PART_HEAD;
+   p_atomic_set(&failing_part, KK_RT_PART_HEAD);
    int64_t from = os_time_get_nano();
    CHECK(launch(&l, c, 110) == KK_RT_CLOSED && kinds[l.place].raygen == 110 && !kinds[l.place].part);
    CHECK(os_time_get_nano() - from < KK_RT_ANSWER_NS / 2); /* seen at once */
-   failing_part = 0;
+   p_atomic_set(&failing_part, 0);
    settle(&w);
-   was = built;
    struct kk_rt_split *d = big(&w, 48, 51, 100);
-   refused = was + 1;
    for (uint32_t i = 0; i < 2; i++) {
-      uint32_t hit = 0;
       from = os_time_get_nano();
       const enum kk_rt_closed closed = launch(&l, d, 111 + i);
       const bool quick = os_time_get_nano() - from < KK_RT_ANSWER_NS / 2;
       settle(&w);
-      for (uint32_t n = was + 1; n <= built; n++)
-         hit = kinds[n].part == KK_RT_PART_HITS ? n : hit;
       if (i) {
          CHECK(quick && closed == KK_RT_CLOSED && kinds[l.place].raygen == 112 && !kinds[l.place].part);
       } else {
-         refused = hit;
+         refused = *(uint32_t *)d->hits[0]->whole;
       }
    }
+   /* Another pipeline with one shader of a refused kernel does not take that. One
+    * with too many shaders leaves nothing behind. */
+   struct split_stage both[2] = {d->hits[0]->stages[0], d->hits[0]->stages[1]};
+   CHECK(d->hits[0]->stage_count == 2 && refused_hits(d));
+   struct kk_rt_split one = {.dev = &w.dev, .layout = &layout};
+   mtx_lock(&w.dev.rt.kernels->lock);
+   CHECK(cover_hits(&one, &both[1], 1, KK_RT_HITS_BYTES, true));
+   CHECK(one.hit_count == 1 && one.hits[0] != d->hits[0] && one.hits[0]->stage_count == 1);
+   const uint32_t kept = util_dynarray_num_elements(&w.dev.rt.kernels->hits, struct kk_rt_split *);
+   struct split_stage lots[20];
+   for (uint32_t i = 0; i < 20; i++)
+      lots[i] = (struct split_stage){w.known[RAYGENS + 20 + i], MESA_SHADER_CLOSEST_HIT};
+   struct kk_rt_split many_ = {.dev = &w.dev, .layout = &layout};
+   CHECK(!cover_hits(&many_, lots, 20, 1, false) && !many_.hit_count);
+   CHECK(util_dynarray_num_elements(&w.dev.rt.kernels->hits, struct kk_rt_split *) == kept);
+   mtx_unlock(&w.dev.rt.kernels->lock);
+   kk_rt_split_unref(one.hits[0]);
    refused = 0;
+
+   /* Its own kernel takes over, whatever became of the parts: when they are
+    * late, and are there for the next launch, and when they fail */
+   struct kk_rt_split *late = big(&w, 0, 9, 100);
+   settle(&w);
+   p_atomic_set(&pause_us, 400000); /* longer than a launch waits */
+   CHECK(launch(&l, late, 130) == KK_RT_CLOSED && kinds[l.place].raygen == 130);
+   settle(&w);
+   p_atomic_set(&pause_us, 1000);
+   CHECK(launch(&l, late, 130) == KK_RT_CLOSED && kinds[l.place].raygen == 130 && !kinds[l.place].part);
+   p_atomic_set(&failing_part, KK_RT_PART_HEAD);
+   CHECK(launch(&l, late, 131) == KK_RT_CLOSED && kinds[l.place].raygen == 131);
+   p_atomic_set(&failing_part, 0);
+   struct kk_rt_kernel_set set;
+   CHECK(kk_rt_split_kernels(late, true, &set));
+   uint32_t named = 0;
+   for (uint32_t i = 0; i < KK_RT_TRIES; i++)
+      named += set.tries[i] == 130 || set.tries[i] == 131;
+   CHECK(named == 2); /* later commands name them */
+   settle(&w);
+   kk_rt_split_unref(late);
+
    /* The device goes meanwhile, also between two rounds */
    CHECK(launch(&l, huge, 112) == KK_RT_CLOSED_PARTS);
    completed = 0;
