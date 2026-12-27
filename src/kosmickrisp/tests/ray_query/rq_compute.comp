@@ -28,6 +28,7 @@ struct HitOut {
    vec4 obj_dir_aabb_opaque;
    vec4 otw_col3_wto_col3x;
    vec4 wto_col3yz_world_ox_oy;
+   vec4 world_dir_oz;
 };
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
@@ -120,5 +121,8 @@ void main() {
       o.otw_col3_wto_col3x = vec4(0.0);
       o.wto_col3yz_world_ox_oy = vec4(0.0, 0.0, w_orig.x, w_orig.y);
    }
+   /* The ray stays readable when the traversal is over, hit or not. */
+   o.world_dir_oz = vec4(rayQueryGetWorldRayDirectionEXT(rq),
+                         rayQueryGetWorldRayOriginEXT(rq).z);
    results[idx] = o;
 }

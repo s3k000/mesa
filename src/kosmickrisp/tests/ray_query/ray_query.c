@@ -101,6 +101,7 @@ struct hit_out {
    float obj_dir_aabb_opaque[4];
    float otw_col3_wto_col3x[4];
    float wto_col3yz_world_ox_oy[4];
+   float world_dir_oz[4];
 };
 
 struct pos_hit_out {
@@ -121,7 +122,7 @@ struct pos_hit_out {
 };
 
 _Static_assert(sizeof(struct ray_in) == 48, "ray_in layout");
-_Static_assert(sizeof(struct hit_out) == 112, "hit_out layout");
+_Static_assert(sizeof(struct hit_out) == 128, "hit_out layout");
 _Static_assert(sizeof(struct pos_hit_out) == 128, "pos_hit_out layout");
 
 struct buf {
@@ -856,6 +857,7 @@ struct comp_runner {
    VkPipeline pipe;
    VkDescriptorPool pool;
    VkDescriptorSet ds;
+   bool world_ray; /* it writes struct hit_out, with the ray in it */
 };
 
 static struct comp_runner
@@ -863,6 +865,7 @@ comp_runner_create(const struct ctx *c, const char *spv_path,
                    VkPipelineCache cache)
 {
    struct comp_runner r = {0};
+   r.world_ray = strncmp(spv_path, "rq_compute", 10) == 0;
    VkDescriptorSetLayoutBinding bindings[3] = {
       {.binding = 0,
        .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
@@ -996,6 +999,19 @@ comp_runner_exec(const struct ctx *c, const struct comp_runner *r,
    cmd_submit_wait(c, cmd);
 
    memcpy(out_host, out_b.map, count * out_elem_size);
+   for (uint32_t i = 0; r->world_ray && i < count; i++) {
+      const struct hit_out *h = (const struct hit_out *)out_b.map + i;
+      CHECK(memcmp(h->world_dir_oz, rays[i].dir, 12) == 0 &&
+               memcmp(&h->wto_col3yz_world_ox_oy[2], rays[i].origin, 8) == 0 &&
+               h->world_dir_oz[3] == rays[i].origin[2],
+            "ray %u (hit type %u): origin (%g %g %g) direction (%g %g %g), "
+            "not (%g %g %g) (%g %g %g)",
+            i, h->hit_type, h->wto_col3yz_world_ox_oy[2],
+            h->wto_col3yz_world_ox_oy[3], h->world_dir_oz[3],
+            h->world_dir_oz[0], h->world_dir_oz[1], h->world_dir_oz[2],
+            rays[i].origin[0], rays[i].origin[1], rays[i].origin[2],
+            rays[i].dir[0], rays[i].dir[1], rays[i].dir[2]);
+   }
    buf_destroy(c, &out_b);
    buf_destroy(c, &in_b);
 }
@@ -4052,6 +4068,193 @@ test_cache_viewport(void)
    ctx_fini(&c);
 }
 
+/* Case 10: a texture sampled at a known place between two ray queries */
+static void
+test_fixed_texel(void)
+{
+   struct ctx c;
+   ctx_init(&c, false, false, false);
+
+   const float tri[9] = {-1, -1, 0, 1, -1, 0, 0, 1, 0};
+   struct accel blas = build_simple_tri_blas(&c, 0, tri, VK_GEOMETRY_OPAQUE_BIT_KHR);
+   VkAccelerationStructureInstanceKHR inst =
+      make_inst(mat_translate(0, 0, 0), 0, 0xff, 0, 0, blas.addr);
+   struct accel tlas = build_tlas(&c, 0, 1, &inst, false);
+
+   VkImageCreateInfo ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+      .extent = {4, 4, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   VkImage img;
+   VK_CHECK(vkCreateImage(c.dev, &ici, NULL, &img));
+   VkMemoryRequirements mr;
+   vkGetImageMemoryRequirements(c.dev, img, &mr);
+   VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = find_mem_type(&c, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+   };
+   VkDeviceMemory mem;
+   VK_CHECK(vkAllocateMemory(c.dev, &mai, NULL, &mem));
+   VK_CHECK(vkBindImageMemory(c.dev, img, mem, 0));
+   const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+   VkImageViewCreateInfo ivci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = ici.format,
+      .subresourceRange = all,
+   };
+   VkImageView view;
+   VK_CHECK(vkCreateImageView(c.dev, &ivci, NULL, &view));
+   VkSamplerCreateInfo smci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+   VkSampler sampler;
+   VK_CHECK(vkCreateSampler(c.dev, &smci, NULL, &sampler));
+
+   VkDescriptorSetLayoutBinding bindings[3] = {
+      {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1,
+       VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+       VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+       NULL},
+   };
+   VkDescriptorSetLayoutCreateInfo dslci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 3,
+      .pBindings = bindings,
+   };
+   VkDescriptorSetLayout dsl;
+   VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &dslci, NULL, &dsl));
+   VkPipelineLayoutCreateInfo plci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VkPipelineLayout layout;
+   VK_CHECK(vkCreatePipelineLayout(c.dev, &plci, NULL, &layout));
+   VkShaderModule sm = load_shader(&c, "rq_fixed_texel.comp.spv");
+   VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = sm,
+                .pName = "main"},
+      .layout = layout,
+   };
+   VkPipeline pipe;
+   VK_CHECK(vkCreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &cpci, NULL,
+                                     &pipe));
+   vkDestroyShaderModule(c.dev, sm, NULL);
+
+   VkDescriptorPoolSize sizes[3];
+   for (uint32_t i = 0; i < 3; i++)
+      sizes[i] = (VkDescriptorPoolSize){bindings[i].descriptorType, 1};
+   VkDescriptorPoolCreateInfo dpci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1,
+      .poolSizeCount = 3,
+      .pPoolSizes = sizes,
+   };
+   VkDescriptorPool pool;
+   VK_CHECK(vkCreateDescriptorPool(c.dev, &dpci, NULL, &pool));
+   VkDescriptorSetAllocateInfo dsai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VkDescriptorSet ds;
+   VK_CHECK(vkAllocateDescriptorSets(c.dev, &dsai, &ds));
+
+   struct buf out = buf_create(&c, 8 * 4,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+   memset(out.map, 0xff, 8 * 4);
+   VkWriteDescriptorSetAccelerationStructureKHR was = {
+      .sType =
+         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+      .accelerationStructureCount = 1,
+      .pAccelerationStructures = &tlas.handle,
+   };
+   VkDescriptorImageInfo ii = {sampler, view, VK_IMAGE_LAYOUT_GENERAL};
+   VkDescriptorBufferInfo bi = {out.handle, 0, VK_WHOLE_SIZE};
+   VkWriteDescriptorSet writes[3];
+   for (uint32_t i = 0; i < 3; i++)
+      writes[i] = (VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds,
+         .dstBinding = i,
+         .descriptorCount = 1,
+         .descriptorType = bindings[i].descriptorType,
+      };
+   writes[0].pNext = &was;
+   writes[1].pImageInfo = &ii;
+   writes[2].pBufferInfo = &bi;
+   vkUpdateDescriptorSets(c.dev, 3, writes, 0, NULL);
+
+   VkCommandBuffer cmd = cmd_begin(&c);
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = img,
+      .subresourceRange = all,
+   };
+   vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   });
+   vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_GENERAL,
+                        &(VkClearColorValue){.float32 = {0.25f, 0.5f, 1.5f, 1}},
+                        1, &all);
+   cmd_mem_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                   VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
+                           &ds, 0, NULL);
+   vkCmdDispatch(cmd, 1, 1, 1);
+   cmd_mem_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+   cmd_submit_wait(&c, cmd);
+
+   /* Four rays hit and find the triangle again from 3 behind it; four miss and
+    * give the texel's 1.5 as a half. */
+   const uint32_t *got = out.map;
+   for (uint32_t i = 0; i < 8; i++) {
+      const uint32_t want = i < 4 ? 0x40400000u : 0x3e00u;
+      CHECK(got[i] == want, "fixed texel: ray %u gave 0x%x, expected 0x%x", i,
+            got[i], want);
+   }
+
+   buf_destroy(&c, &out);
+   vkDestroyDescriptorPool(c.dev, pool, NULL);
+   vkDestroyPipeline(c.dev, pipe, NULL);
+   vkDestroyPipelineLayout(c.dev, layout, NULL);
+   vkDestroyDescriptorSetLayout(c.dev, dsl, NULL);
+   vkDestroySampler(c.dev, sampler, NULL);
+   vkDestroyImageView(c.dev, view, NULL);
+   vkDestroyImage(c.dev, img, NULL);
+   vkFreeMemory(c.dev, mem, NULL);
+   as_destroy(&c, &tlas);
+   as_destroy(&c, &blas);
+   ctx_fini(&c);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4078,6 +4281,8 @@ main(int argc, char **argv)
       test_multi_queue();
    else if (strcmp(m, "cache-viewport") == 0)
       test_cache_viewport();
+   else if (strcmp(m, "fixed-texel") == 0)
+      test_fixed_texel();
    else {
       fprintf(stderr, "Unknown case: %s\n", m);
       return 2;

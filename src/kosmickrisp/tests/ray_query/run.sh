@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 set -eu
 
-ALL_CASES="compute render-stages position-fetch sbt-directory copy-compact refit vertex-formats multi-queue cache-viewport"
+ALL_CASES="compute render-stages position-fetch sbt-directory copy-compact refit vertex-formats multi-queue cache-viewport fixed-texel"
 
 if [ "$#" -eq 0 ]; then
     # shellcheck disable=SC2086
@@ -24,6 +24,8 @@ shaders_for_case() {
             echo "rq_compute.comp rq_frag.vert rq_frag.frag" ;;
         cache-viewport)
             echo "rq_compute.comp rq_viewport.vert rq_viewport.frag" ;;
+        fixed-texel)
+            echo "rq_fixed_texel.comp" ;;
         *)
             echo "unknown case: $1" >&2
             exit 2 ;;
