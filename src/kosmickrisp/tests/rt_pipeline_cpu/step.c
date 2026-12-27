@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: MIT
 //
 // The step before a launch of a pipeline that is split (choose_kernel), as the driver made it, against a model: whatever the record, the tries, the
-// size and the condition are, exactly one kernel has the whole launch, the one of the record's shader or else the one of all shaders.
+// size and the condition are, exactly one kernel has the whole launch, the one of the record's shader or else the one of all shaders. When the driver
+// put the kernel of one shader in the place of that and the record names another, the launch has its kernel among the tries or none, and that is told.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 enum { TRIES = 16, SEEN = 256, MAGIC = 0x4b4b5254 };
-struct args { uint64_t dims, out, cond; uint32_t max_groups, local, cond_on, cond_inv; uint64_t tables, params; uint32_t per_slot, pad; uint64_t record, seen; uint32_t tries[TRIES]; uint64_t found; };
+struct args { uint64_t dims, out, cond; uint32_t max_groups, local, cond_on, cond_inv; uint64_t tables, params; uint32_t per_slot, pad; uint64_t record, seen; uint32_t tries[TRIES]; uint64_t found, wrong; uint32_t expected, pad2; };
 extern void main_entrypoint(void *);
 void tick(void) {}
 void dirt(void *p, uint64_t n) { memset(p, 0xa5, n); }
@@ -20,7 +21,7 @@ static uint32_t s = 1; static uint32_t rnd(uint32_t n) { s ^= s << 13; s ^= s >>
 int main(void) {
    uint8_t *no = mmap(0, 1 << 16, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0); // must not be read
    uint32_t kinds[4] = {0};
-   uint32_t nobodys = 0, bad = 0, small = 0, whole = 0, empty = 0;
+   uint32_t nobodys = 0, bad = 0, small = 0, whole = 0, empty = 0, others = 0, lefts = 0, rights = 0;
    for (int n = 0; n < 300000; n++) {
       static _Alignas(64) uint32_t record[8], dims[3], cond, params[48]; static _Alignas(16) uint32_t space[27]; uint32_t out[3 * (TRIES + 3)]; static uint32_t seen[SEEN + 2], old[SEEN + 2]; // a word before and behind that must stay
       static const uint32_t sizes[] = {0, 1, 2, 31, 32, 33, 1920, 1080, 65536, 0x7fffffff, 0xffffffff}; for (int i = 0; i < 3; i++) dims[i] = sizes[rnd(rnd(4) ? 8 : 11)];
@@ -33,16 +34,19 @@ int main(void) {
       else a.record = len < 32 ? 0 : at; // as kk_rt_trace_indirect does it
       static uint32_t answer[3]; const int ask = rnd(2); answer[0] = answer[1] = answer[2] = 0; a.found = ask ? (uintptr_t)&answer[1] : 0;
       a.seen = learn ? (uintptr_t)(seen + 1) : 0; const uint32_t id = !none && !hidden && record[0] == MAGIC && record[1] < 0xfffffff0 ? record[1] : 0; memcpy(old, seen, sizeof seen); if (learn && id) old[1 + id % SEEN] = id; memset(out, 0xee, sizeof out);
+      static uint32_t wrong[4]; const int tell = rnd(6) != 0; for (int i = 0; i < 4; i++) wrong[i] = 0x55; a.expected = rnd(2) ? 0 : rnd(3) ? ids[1 + rnd(9)] : record[1]; a.wrong = tell ? (uintptr_t)&wrong[1] : 0;
       main_entrypoint(&a);
       const uint64_t limit = (uint64_t)a.max_groups * 32; unsigned __int128 all = (unsigned __int128)dims[0] * dims[1] * dims[2]; const uint32_t threads = all < limit ? all : limit, groups = go && id ? (threads + 31) / 32 : 0;
       int want = 0; for (int i = TRIES; i-- > 0;) if (id && a.tries[i] == id) want = 1 + i;
+      const int other = id && a.expected && a.expected != id, left = other && !want; if (left) want = -1; others += other; lefts += left && groups; rights += id && a.expected == id && !want && groups;
       int ok = 1; for (int i = 0; i <= TRIES; i++) { const uint32_t *c = out + 3 + 3 * i, g = i == want ? groups : 0; ok &= c[0] == g && c[1] == (g != 0) && c[2] == (g != 0); }
       ok &= out[2] == 0xeeeeeeee && out[3 * (TRIES + 2)] == 0xeeeeeeee; // nothing beside them
       ok &= !memcmp(old, seen, sizeof seen);
       ok &= !answer[0] && !answer[2] && answer[1] == (!ask ? 0 : id ? id : 0xffffffff);
+      ok &= wrong[0] == 0x55 && wrong[3] == 0x55 && wrong[1] == (tell && other ? id : 0x55) && wrong[2] == (tell && left ? id : 0x55);
       if (!ok && bad++ < 4) printf("case %d: id %x want %d groups %u, got %u %u %u\n", n, id, want, groups, out[3], out[6], out[9]);
       if (record[0] == MAGIC && record[1] >= 0xfffffff0 && !hidden && !none) nobodys++;
-      if (!groups) empty++; else if (want) small++; else whole++; }
-   printf("%u to a small kernel, %u to the one of all, %u empty, %u with a record that must not be read, %u with an ID of nobody\n%s\n", small, whole, empty, kinds[1] + kinds[2] + kinds[3], nobodys, bad ? "BAD" : "OK");
-   if (small < 9999 || whole < 9999 || empty < 9999 || nobodys < 9999 || !kinds[1] || !kinds[2] || !kinds[3]) { puts("BAD: a kind of launch is missing"); return 1; } // the test itself
+      if (!groups || left) empty++; else if (want) small++; else whole++; }
+   printf("%u to a small kernel, %u to the one of all, %u empty, %u with a record that must not be read, %u with an ID of nobody; the driver expected another shader for %u, of which %u had no kernel, and the right one for %u\n%s\n", small, whole, empty, kinds[1] + kinds[2] + kinds[3], nobodys, others, lefts, rights, bad ? "BAD" : "OK");
+   if (small < 9999 || whole < 9999 || empty < 9999 || nobodys < 9999 || others < 9999 || lefts < 9999 || rights < 999 || !kinds[1] || !kinds[2] || !kinds[3]) { puts("BAD: a kind of launch is missing"); return 1; } // the test itself
    return bad != 0; }
