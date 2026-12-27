@@ -116,17 +116,9 @@ libkk_dgc_indices(global const uint32_t *stream, global uint32_t *draws,
 
    local uint out_offs;
    if (tid == 0) {
-      /* A draw the heap has no room for is dropped and gives its place back */
-      out_offs = LIBKK_DGC_NONE;
-      if (count < heap->size / 4) {
-         uint alloc_B = count * 4 + 16;
-         uint offs = atomic_fetch_add((volatile atomic_uint *)&heap->bottom,
-                                      alloc_B);
-         if (offs < heap->size && alloc_B < heap->size - offs)
-            out_offs = align(offs, 16);
-         else
-            atomic_fetch_sub((volatile atomic_uint *)&heap->bottom, alloc_B);
-      }
+      /* A draw the heap has no room for is dropped */
+      out_offs = count <= heap->size / 4 ? libkk_dgc_heap_take(heap, count * 4)
+                                         : LIBKK_DGC_NONE;
    }
    barrier(CLK_LOCAL_MEM_FENCE);
 
