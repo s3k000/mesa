@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Copyright 2026 Guesthouse contributors
+SPDX-License-Identifier: MIT
+
+run.py DRIVER HOST GLSLANG VULKAN_HEADERS WORK [REFERENCE_DRIVER]
+
+The kernels the driver makes of ray tracing pipelines, run on this CPU: the driver writes them, llvm-dis prints them, tocpu.py makes them functions
+for the CPU. No work is given to a GPU. Each shape, on the stack and as programs get it, has to end by itself, report no bound, and print the same
+whatever unwritten memory holds; with REFERENCE_DRIVER also the same as that one. A launch that never ends has to reach its bound and say so. And
+a pipeline has to have the same bytes in whatever order its shaders come. It says nothing about what Metal's compiler or a GPU make of a kernel."""
+import os, random, re, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+drv, host, glslang, vkh, work = map(os.path.abspath, sys.argv[1:6]); ref = os.path.abspath(sys.argv[6]) if len(sys.argv) > 6 else None
+here = os.path.dirname(os.path.abspath(__file__)); L = os.environ.get('LLVM', '/opt/homebrew/opt/llvm/bin/'); os.makedirs(work, exist_ok=True)
+bound = 1 << int(re.search(r'define KK_RT_MAX_STEPS \(1u << (\d+)\)', open(here + '/../../vulkan/kk_rt_pipeline.h').read())[1])
+WALLS = '0,3,1,0,1,0,0/2,6,2,0,1,1,0/1,8,3,0,1,0,1'; SOFT = '0,3,1,0,0,0,0/2,6,2,0,0,1,0/1,8,3,0,0,0,1/0,5,4,0,0,1,1'; BOX = '0,3,1,1,1,0,0/2,6,2,1,0,1,0/5,8,3,0,1,0,0'
+SHAPES = {  # name: depth, stages, scene, table record that is empty, launch
+ 'raygen only': (1, 'only.rgen', '-', ''), 'miss': (1, 'plain.rgen sky.rmiss', '-', ''), 'two misses': (1, 'two.rgen sky.rmiss sky2.rmiss', WALLS, ''),
+ 'closest hit': (1, 'plain.rgen sky.rmiss hit.rchit', WALLS, ''), 'any hit': (1, 'plain.rgen sky.rmiss hit.rchit +skip.rahit hit2.rchit +skip.rahit', SOFT, ''),
+ 'any hit stops': (1, 'plain.rgen sky.rmiss hit.rchit +stop.rahit hit2.rchit +skip.rahit', SOFT, ''), 'callable': (1, 'call.rgen leaf.rcall nest.rcall', '-', ''),
+ 'recursion': (3, 'plain.rgen sky.rmiss more.rchit more.rchit', WALLS, ''), 'recursion too deep': (2, 'plain.rgen sky.rmiss more.rchit more.rchit', WALLS, ''),
+ 'several hit groups': (3, 'two.rgen sky.rmiss sky2.rmiss hit.rchit more.rchit +skip.rahit', SOFT, ''), 'equal shaders': (1, 'plain.rgen sky.rmiss same1.rchit:1 same2.rchit:2', WALLS, ''),
+ 'intersection': (1, 'plain.rgen sky.rmiss hit.rchit +box.rint hit2.rchit +box.rint +skip.rahit', BOX, ''), 'many traces': (1, 'loop.rgen sky.rmiss hit.rchit hit2.rchit', WALLS, ''),
+ 'empty miss record': (1, 'plain.rgen sky.rmiss hit.rchit hit2.rchit', WALLS, 'm'), 'empty hit records': (1, 'plain.rgen sky.rmiss hit.rchit +skip.rahit hit2.rchit', SOFT, 'h'),
+ 'empty raygen record': (1, 'plain.rgen sky.rmiss', '-', 'r'),
+ # legal launches that take long
+ '31 levels': (31, 'plain.rgen sky.rmiss deep.rchit', 'deep:40', ''), '8000 any hits a ray': (1, 'plain.rgen sky.rmiss hit.rchit +count.rahit', 'many:8000', ''),
+ '300000 traces a pixel': (1, 'long.rgen sky.rmiss hit.rchit', WALLS, '', (1, 1)), '12 levels of two rays': (12, 'plain.rgen sky.rmiss fork.rchit', 'deep:40', '', (2, 1))}
+FORMS = {'stack': {'KK_KOSM_RT_INLINE': '0'}, 'default': {}}
+run = lambda a, **k: subprocess.run(a, capture_output=True, text=True, **k)
+def must(r):
+    if r.returncode: raise RuntimeError(' '.join(map(str, r.args))[:200] + '\n' + (r.stdout + r.stderr)[-900:])
+    return r
+def kernel(o, depth, stages, driver, form):
+    os.makedirs(o, exist_ok=True)
+    for f in os.listdir(o):
+        if f.endswith('.metallib'): os.unlink(f'{o}/{f}')
+    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', **FORMS[form])
+    t = must(run([work + '/shape', str(depth)] + [re.sub(r'(\.r\w+)', r'\1.spv', s) for s in stages], env=env, cwd=work))
+    return open(o + '/rt-001.metallib', 'rb').read(), t.stdout + t.stderr
+def build(shape, form, driver, name):
+    depth, stages = SHAPES[shape][:2] if shape != 'endless' else (1, 'endless.rgen sky.rmiss hit.rchit'); o = f'{work}/{shape}-{form}-{name}'.replace(' ', '_')
+    d, t = kernel(o, depth, stages.split(), driver, form); open(o + '/k.bc', 'wb').write(d[d.index(b'\xde\xc0\x17\x0b'):])
+    must(run([L + 'llvm-dis', o + '/k.bc', '-o', o + '/k.ll'])); must(run([sys.executable, '-I', here + '/tocpu.py', o + '/k.ll', o + '/cpu.ll']))
+    open(o + '/handles', 'w').write(t + 'stack %d depth %d\n' % (int(re.search(r'stack (\d+)', t)[1]) + 64, depth))
+    must(run([L + 'clang', '-O1', '-w', '-fsanitize=address,undefined', '-Wno-override-module', o + '/cpu.ll', here + '/cpu.c', '-o', o + '/run', '-isysroot', sdk])); return o, 'inlined, ' in t
+def launch(o, scene, empty, size, **env):
+    e = dict(os.environ, STEPS=str(bound), **env)
+    if empty: e['EMPTY'] = empty
+    try: r = run([o + '/run', o + '/handles', str(size[0]), str(size[1]), scene], env=e, timeout=50)
+    except subprocess.TimeoutExpired: return 'TIME LIMIT', 1
+    m = re.search(r'ENDLESS|BAD \w+|AddressSanitizer: [\w-]+|runtime error: .*', r.stdout + r.stderr)
+    return (m[0] if r.returncode and m else 'code %d' % r.returncode if r.returncode else r.stdout), r.returncode
+def one(shape):
+    out = []; bad = 0; _, _, scene, empty = SHAPES[shape][:4]; size = SHAPES[shape][4] if len(SHAPES[shape]) > 4 else (8, 4); words = 0; how = []
+    try:
+        for form in FORMS:
+            o, inl = build(shape, form, drv, 'new'); how.append('inlined' if inl else 'stack'); want = launch(build(shape, form, ref, 'ref')[0] if ref else o, scene, empty, size, DIRT='1')
+            for dirt in '12':
+                got = launch(o, scene, empty, size, DIRT=dirt)
+                if got != want or got[1] or 'report 0' not in got[0]: bad += 1; out.append(f'  {form}, memory {dirt}: ' + (got[0] if got[1] else 'cut off' if 'report 1' in got[0] else 'other output'))
+            words += len(re.findall(r'\d+:[0-9a-f]{8}', want[0]))
+    except Exception as e: bad += 1; out.append('  ' + str(e)[-700:])
+    return bad, f'{"FAIL" if bad else "PASS"} {shape}: {" and ".join(how)}, {words} words' + ''.join('\n' + x for x in out)
+def endless():
+    try:
+        o, _ = build('endless', 'stack', drv, 'new')
+        r = run([o + '/run', o + '/handles', '8', '4', WALLS, '1000000'], env=dict(os.environ, STEPS='4096'), timeout=50); t = r.stdout
+        ok = r.returncode == 0 and 'report 1' in t and len(re.findall(r'\d+:00000005', t)) == 32 and '00000006' not in t
+        t0 = time.time(); r = run([o + '/run', o + '/handles', '1', '1', '-', '1000000000'], env=dict(os.environ, STEPS=str(bound)), timeout=50); full = r.returncode == 0 and 'report 1' in r.stdout
+        return not (ok and full), f'{"PASS" if ok and full else "FAIL"} a launch that never ends: cut off at 4096 steps {ok}, at the real bound of {bound} {full} ({time.time() - t0:.1f} s on the CPU)'
+    except Exception as e: return 1, 'FAIL a launch that never ends: ' + str(e)[-400:]
+def order(driver, name):
+    st = 'plain.rgen sky.rmiss sky2.rmiss hit.rchit +skip.rahit hit2.rchit more.rchit +stop.rahit leaf.rcall nest.rcall'.split(); units = []
+    for s in st:
+        if s[0] == '+': units[-1].append(s)
+        else: units.append([s])
+    n = {}; R = random.Random(1); forms = []
+    for form, u0 in (('stack', units), ('default', units[:5])):
+        seen = set()
+        for k in range(6):
+            u = u0[:]; R.shuffle(u) if k else None; seen.add(kernel(f'{work}/order-{name}', 3 if form == 'stack' else 1, sum(u, []), driver, form)[0])
+        forms.append(len(seen))
+    return forms
+for f in sorted(os.listdir(here)):
+    if f.split('.')[-1] in ('rgen', 'rmiss', 'rchit', 'rahit', 'rint', 'rcall'): must(run([glslang, '-V', '--target-env', 'vulkan1.3', f'{here}/{f}', '-o', f'{work}/{f}.spv']))
+must(run(['cc', '-std=c11', '-O1', '-w', '-I' + vkh, '-I' + here + '/..', here + '/shape.c', '-o', work + '/shape'])); sdk = must(run(['xcrun', '--show-sdk-path'])).stdout.strip()
+with ThreadPoolExecutor(4) as pool:
+    e = pool.submit(endless); a = pool.submit(order, drv, 'new'); b = pool.submit(order, ref, 'ref') if ref else None; res = list(pool.map(one, SHAPES)); res.append(e.result()); a = a.result()
+    res.append((a != [1, 1], f'{"PASS" if a == [1, 1] else "FAIL"} the same bytes in six orders of the shaders: {a[0]} different kernels on the stack, {a[1]} by default' + (f' (reference: {b.result()})' if b else '')))
+for _, t in res: print(t)
+n = sum(1 for x, _ in res if x); print(f'{len(res) - n} of {len(res)} pass'); sys.exit(n != 0)

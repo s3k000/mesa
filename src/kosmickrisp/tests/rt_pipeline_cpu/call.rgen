@@ -1,0 +1,8 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer Out { uint o[]; };
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D img;
+struct P { uint a, b, c, depth; vec4 v; };
+layout(location = 0) callableDataEXT uvec4 c;
+void main() { uint i = gl_LaunchIDEXT.x + gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x; c = uvec4(i, 1, 2, 3); executeCallableEXT(i & 1, 0); executeCallableEXT(1, 0); o[i * 2] = c.x; o[i * 2 + 1] = c.y; }
