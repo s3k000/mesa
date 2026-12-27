@@ -1370,7 +1370,7 @@ kk_init_heap(const void *data)
    };
 }
 
-static uint64_t
+uint64_t
 kk_heap(struct kk_cmd_buffer *cmd)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
@@ -1419,7 +1419,7 @@ kk_heap(struct kk_cmd_buffer *cmd)
 }
 
 /* GPU-generated indices are allocated from the heap, past its header */
-static struct kk_addr_range
+struct kk_addr_range
 kk_heap_indices(struct kk_cmd_buffer *cmd)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
@@ -2142,7 +2142,7 @@ kk_flush_occlusion_count(struct kk_cmd_buffer *cmd)
 }
 #endif
 
-static void
+void
 kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
 {
    struct kk_graphics_state *gfx = &cmd->state.gfx;

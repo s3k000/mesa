@@ -529,10 +529,31 @@ pending_dynarray_reset(struct util_dynarray *a)
    }
 }
 
+/* The helper leaves out draws and dispatches whose pipeline Metal refused and
+ * goes on. No call of Vulkan tells the program, so the log does: at the first,
+ * then each time there are twice as many. */
+static void
+say_refusals(struct kosm_device *dev)
+{
+   const uint64_t count = LOAD_ACQ(&dev->k.header->refusals);
+   uint64_t said = LOAD_ACQ(&dev->refusals_said);
+   if (likely(count == 0 || count < said) ||
+       !__atomic_compare_exchange_n(&dev->refusals_said, &said, count * 2, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return;
+   fprintf(stderr,
+           "kosm: %llu draws or dispatches left out so far, most likely because "
+           "Metal refused a pipeline; host.out on the Mac says why\n",
+           (unsigned long long)count);
+}
+
 static void
 pending_free(struct kosm_device *dev, struct kosm_pending *p,
              enum mtl_command_queue_error error)
 {
+   if (dev->k.header)
+      say_refusals(dev);
+
    /* a command buffer that could not be recorded whole ran as an empty
     * stream (mtl_command_queue_commit): the device is lost for Vulkan */
    if (!error && p->failed)

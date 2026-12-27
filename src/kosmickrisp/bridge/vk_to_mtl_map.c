@@ -372,7 +372,8 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
       } else if (stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT ||
                  stage == VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT) {
          result |= MTL_STAGE_DISPATCH;
-      } else if (stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) {
+      } else if (stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT ||
+                 stage == VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT) {
          /* Object/Mesh bits are masked out by kk_enabled_stages() when mesh
           * shaders are not enabled. */
          result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX |

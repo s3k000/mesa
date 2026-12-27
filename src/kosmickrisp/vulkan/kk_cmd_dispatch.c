@@ -18,7 +18,7 @@
 
 #include "vk_common_entrypoints.h"
 
-static void
+void
 kk_flush_compute_state(struct kk_cmd_buffer *cmd)
 {
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
