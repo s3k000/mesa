@@ -61,6 +61,15 @@ main(void)
          CHECK(entries(dev) == given); /* each was new */
       }
    }
+   /* The last places there are, and the start behind them */
+   for (unsigned c = 3; c < 40; c += 11) {
+      const uint32_t places = KK_RT_SHADER_ID_END - KK_RT_SHADER_ID_FIRST - c + 1u;
+      _mesa_hash_table_u64_destroy(dev->rt.shader_ids);
+      dev->rt.shader_ids = NULL;
+      CHECK(take_shader_ids(dev, places - 1u, c) == KK_RT_SHADER_ID_END - c);
+      CHECK(take_shader_ids(dev, places, c) == KK_RT_SHADER_ID_FIRST);
+      given = 2 * c;
+   }
    CHECK(take_shader_ids(dev, 5, 0) == 0 && take_shader_ids(dev, 5, UINT32_MAX) == 0);
 
    /* As many as no program has, half of them wanting what another has */

@@ -13,7 +13,7 @@
 static uint8_t found[KK_RT_LAUNCH_SLOTS * 4];
 static struct kk_bo found_bo = {.cpu = found, .gpu = 0x9000000};
 static bool stats = true;
-static char last[1024], about[1024];
+static char last[1024], about[1024]; static int nothing;
 
 bool kk_rt_stats(void) { return stats; }
 static bool gpu_says = true;
@@ -23,7 +23,7 @@ void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo) {}
 /* The test's Metal buffers are their bytes; one address stands for memory without. */
 static uint8_t none[1];
 void *mtl_get_contents(mtl_buffer *b) { return b == (void *)none ? NULL : (void *)b; }
-void mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...) { va_list a; va_start(a, format); char t[1024]; vsnprintf(t, sizeof(t), format, a); va_end(a); if (strstr(t, "pipeline 5 ") || strstr(t, "pipeline 6 ")) snprintf(about, sizeof(about), "%s", t); else if (strstr(t, "launched for the first")) snprintf(last, sizeof(last), "%s", t); else if (getenv("LOUD")) puts(t); }
+void mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...) { va_list a; va_start(a, format); char t[1024]; vsnprintf(t, sizeof(t), format, a); va_end(a); if (strstr(t, "pipeline 5 ") || strstr(t, "pipeline 6 ") || strstr(t, "pipeline 7 ")) nothing += strstr(t, "pipeline 7 of 11 stages had 0 launches") != NULL, snprintf(about, sizeof(about), "%s", t); else if (strstr(t, "launched for the first")) snprintf(last, sizeof(last), "%s", t); else if (getenv("LOUD")) puts(t); }
 
 static int bad, checks;
 #define CHECK(c) do { checks++; if (!(c)) { bad++; printf("line %d: %s | %s\n", __LINE__, #c, last); } } while (0)
@@ -112,11 +112,12 @@ int main(void)
    kk_rt_tables_note_buffer(dev, &upload);
 
    /* Pipelines: when they are made and launched, and the one that never is */
-   struct kk_rt_pipeline part = {.is_library = true}, five = {.pipeline_cookie = 5, .stage_count = 9}, six = {.pipeline_cookie = 6, .stage_count = 10};
+   struct kk_rt_pipeline part = {.is_library = true}, five = {.pipeline_cookie = 5, .stage_count = 9}, six = {.pipeline_cookie = 6, .stage_count = 10}, seven = {.pipeline_cookie = 7, .stage_count = 11};
    const int64_t begin = os_time_get_nano(), ago = 70 * 1000000ll;
    kk_rt_tables_note_pipeline(dev, &part, begin - ago); kk_rt_tables_note_pipeline(dev, &part, begin); kk_rt_tables_note_pipeline(dev, &five, begin);
    CHECK(strstr(about, "pipeline 5 of 9 stages made in ") && strstr(about, "2 new parts since the last one, the first 70 ms before it"));
    kk_rt_tables_note_pipeline(dev, &six, os_time_get_nano()); CHECK(strstr(about, "pipeline 6 of 10 stages") && strstr(about, "0 new parts"));
+   kk_rt_tables_note_pipeline(dev, &seven, os_time_get_nano()); /* never launched */
    kk_rt_tables_note_launch(cmd, &five, 0); CHECK(strstr(about, "pipeline 5 of 9 stages: first launch recorded")); about[0] = 0;
    kk_rt_tables_note_launch(cmd, &five, 0); CHECK(!about[0]); kk_rt_tables_note_launch(cmd, &six, 0); CHECK(strstr(about, "Until now pipeline 5 had 2 launches")); next();
 
@@ -125,7 +126,7 @@ int main(void)
    for (uint32_t k = 0; k < 3 * KK_RT_LAUNCH_SLOTS + 7; k++) { w = kk_rt_tables_note_launch(cmd, &pipe_, 0x10000 + 64); kk_rt_tables_submit(cmd); if (k % 5) { gpu(w, 101); answered++; } next(); if (k % 97 == 0) kk_rt_tables_report(dev); }
    CHECK(strstr(about, " launches") && !strstr(about, "first")); /* the counts come meanwhile, too */ about[0] = 0;
    kk_rt_tables_report(dev); CHECK(dev->rt.tables->launches == before + answered); CHECK(dev->rt.tables->by_none == 5);
-   kk_rt_tables_finish(dev); CHECK(!dev->rt.tables); CHECK(strstr(about, " had 1 launches") || strstr(about, " had 2 launches"));
+   kk_rt_tables_finish(dev); CHECK(!dev->rt.tables); CHECK(nothing == 1); /* at the end, and only then */
 
    /* Without the GPU's word: the kernels are asked nothing, and the CPU names the shader if it can */
    gpu_says = false; kk_rt_tables_init(dev); CHECK(dev->rt.tables); for (uint32_t id = 100; id < 200; id++) kk_rt_tables_note_raygen(dev, id);

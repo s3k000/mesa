@@ -22,6 +22,8 @@ static int bad, checks;
 
 static uint32_t built, failing, released, pause_us = 2000, logged;
 static bool failing_whole;
+static _Thread_local bool makes_whole;
+static uint32_t whole_number;
 static uint32_t objects[4096];
 
 static nir_shader *
@@ -33,6 +35,7 @@ test_deserialize(void *ctx, const nir_shader_compiler_options *o, struct blob_re
 VkResult
 kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *p, const struct vk_pipeline_layout *l, VkPipelineCreateFlags2KHR f, nir_shader **out)
 {
+   makes_whole = !p->only_raygen;
    os_time_sleep(p_atomic_read(&pause_us));
    if (p->only_raygen ? p->only_raygen == p_atomic_read(&failing)
                       : p_atomic_read(&failing_whole))
@@ -43,7 +46,10 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *p, const s
 VkResult
 kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir, bool rq, bool later, mtl_compute_pipeline_state **out)
 {
+   CHECK(later == makes_whole); /* nobody waits soon for that one alone */
    const uint32_t n = p_atomic_inc_return(&built);
+   if (makes_whole)
+      p_atomic_set(&whole_number, n);
    objects[n] = n;
    *out = (void *)&objects[n];
    ralloc_free(nir);
@@ -62,7 +68,8 @@ static uint32_t lost;
 static uint32_t unfinished_from = ~0u;
 bool kosm_device_tells_ready(mtl_device *d) { return tells; }
 static uint32_t refused; /* the number of a kernel that Metal refuses */
-enum kosm_pipeline_state kosm_compute_pipeline_state(mtl_compute_pipeline_state *p) { const uint32_t n = *(uint32_t *)p; return n && n == p_atomic_read(&refused) ? KOSM_PIPELINE_REFUSED : n < p_atomic_read(&unfinished_from) ? KOSM_PIPELINE_BUILT : KOSM_PIPELINE_BUILDING; }
+static bool refuse_whole;
+enum kosm_pipeline_state kosm_compute_pipeline_state(mtl_compute_pipeline_state *p) { const uint32_t n = *(uint32_t *)p; return n >= p_atomic_read(&unfinished_from) ? KOSM_PIPELINE_BUILDING : (n && n == p_atomic_read(&refused)) || (p_atomic_read(&refuse_whole) && n == p_atomic_read(&whole_number)) ? KOSM_PIPELINE_REFUSED : KOSM_PIPELINE_BUILT; }
 static uint32_t open_queue, completed;
 bool kosm_queue_is_open(mtl_command_queue *q) { return p_atomic_read(&open_queue); }
 uint64_t kosm_queue_last_commit(mtl_command_queue *q) { return 1; }
@@ -206,6 +213,19 @@ close_cut(struct kk_rt_split *split, uint32_t *word, uint32_t value)
    return place;
 }
 
+/* As close_cut with an answer, and 60 ms after the start a word changes: while
+ * the shader's own kernel is waited for. */
+static uint32_t
+close_while(struct kk_rt_split *split, uint32_t id, uint32_t *word, uint32_t value)
+{
+   struct later change = {word, value, 60000};
+   thrd_t t;
+   thrd_create(&t, write_later, &change);
+   const uint32_t kernel = close_cut(split, NULL, id);
+   thrd_join(t, NULL);
+   return kernel;
+}
+
 static int
 record_many(void *data)
 {
@@ -217,6 +237,112 @@ record_many(void *data)
       runs(splits[i % 2], 100 + i % 22);
    }
    return 0;
+}
+
+static void
+many_threads(void)
+{
+   static struct world w;
+   /* Eight threads record launches of two equal pipelines, and the GPU finds
+    * twenty shaders meanwhile. */
+   start(&w);
+   struct kk_rt_split *ab[2] = {pipeline(&w, 2), pipeline(&w, 2)};
+   thrd_t threads[8];
+   for (int i = 0; i < 8; i++)
+      thrd_create(&threads[i], record_many, ab);
+   for (int i = 0; i < 8; i++)
+      thrd_join(threads[i], NULL);
+   kk_rt_split_heed(&w.dev);
+   whole(ab[0]), whole(ab[1]);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   const uint32_t made = p_atomic_read(&built);
+   CHECK(made >= 1 + KK_RT_TRIES && made <= 21); /* the one of all is one of them */
+   uint32_t small = 0;
+   for (uint32_t id = 100; id < 120; id++)
+      small += runs(ab[0], id) != whole(ab[0]);
+   CHECK(small == KK_RT_TRIES); /* the others run the one of all */
+   CHECK(whole(ab[0]) == whole(ab[1]) && p_atomic_read(&published) >= made);
+
+   /* A grown one: made ahead for what was launched before, and no more */
+   struct kk_rt_split *c = pipeline(&w, 3);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   CHECK(whole(c) != whole(ab[0]) && built == made + 1 + KK_RT_TRIES);
+   kk_rt_split_unref(ab[0]);
+   kk_rt_split_unref(ab[1]);
+   kk_rt_split_unref(c);
+   stop(&w);
+}
+
+static void
+early_ends(void)
+{
+   static struct world w;
+   /* The pipeline and the device go while kernels are made ahead: at once, and
+    * after some time. More jobs than threads. */
+   struct kk_rt_split *a;
+   for (uint32_t round = 0; round < 12; round++) {
+      start(&w);
+      a = pipeline(&w, 1);
+      for (uint32_t i = 0; i < KK_RT_TRIES; i++)
+         found(100 + i);
+      kk_rt_split_heed(&w.dev);
+      p_atomic_set(&pause_us, 1500);
+      b_split(&w, round);
+      kk_rt_split_unref(a);
+      os_time_sleep(round * 700);
+      stop(&w);
+      CHECK(built <= 2 + 3 * (1 + KK_RT_TRIES));
+   }
+}
+
+/* Launches from several threads while nothing is ready: each gets its shader's
+ * own kernel, and the one of all is started once for all of them. */
+struct cutter {
+   struct kk_rt_split *split;
+   uint32_t raygen, got[6];
+};
+
+static int
+cut_many(void *data)
+{
+   struct cutter *c = data;
+   for (uint32_t i = 0; i < 6; i++) {
+      struct kk_rt_kernel_set set;
+      CHECK(kk_rt_split_kernels(c->split, true, &set) && !set.whole);
+      uint32_t answer = c->raygen, place = 0;
+      struct kk_rt_cut cut = {.split = c->split, .found = &answer, .place = &place, .idle = (void *)&idle_kernel};
+      CHECK(kk_rt_cut_close(c->split->dev, NULL, &cut));
+      c->got[i] = place;
+   }
+   return 0;
+}
+
+static void
+cuts_with_threads(void)
+{
+   static struct world w;
+   start(&w);
+   p_atomic_set(&pause_us, 1000);
+   struct kk_rt_split *a = pipeline(&w, 1);
+   /* The one of all never gets ready: whichever number it has is refused */
+   p_atomic_set(&refuse_whole, true);
+   struct cutter c[8];
+   thrd_t t[8];
+   for (uint32_t i = 0; i < 8; i++) {
+      c[i] = (struct cutter){a, 100 + i / 2};
+      thrd_create(&t[i], cut_many, &c[i]);
+   }
+   for (uint32_t i = 0; i < 8; i++)
+      thrd_join(t[i], NULL);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   CHECK(built == 5);
+   for (uint32_t i = 0; i < 8; i++) {
+      for (uint32_t k = 0; k < 6; k++)
+         CHECK(c[i].got[k] && c[i].got[k] == c[i & ~1u].got[0] && (i < 2 || c[i].got[k] != c[i - 2].got[0]));
+   }
+   p_atomic_set(&refuse_whole, false);
+   kk_rt_split_unref(a);
+   stop(&w);
 }
 
 /* The kernel of all shaders is made when the first launch is recorded. */
@@ -239,6 +365,7 @@ only_when_launched(void)
    kk_rt_split_kernels(a, true, &set);
    util_queue_finish(&w.dev.rt.kernels->queue);
    CHECK(built == 1 && kk_rt_split_kernels(a, true, &set) && set.whole);
+   CHECK(w.dev.rt.kernels->reused == 0); /* asked for once, not at each launch */
    /* A grown one has the launched shader's kernel ahead, and that alone */
    found(102);
    kk_rt_split_heed(&w.dev);
@@ -266,6 +393,9 @@ main(int argc, char **argv)
    static struct world w;
    if (argc > 1) {
       only_when_launched();
+      many_threads();
+      early_ends();
+      cuts_with_threads();
       printf("%s, %d checks, kernel of all at the first launch\n",
              bad ? "FAIL" : "PASS", checks);
       return bad != 0;
@@ -279,34 +409,7 @@ main(int argc, char **argv)
    CHECK(!w.dev.rt.kernels);
    tells = true;
 
-   /* Eight threads record launches of two equal pipelines, and the GPU finds
-    * twenty shaders meanwhile. */
-   start(&w);
-   struct kk_rt_split *ab[2] = {pipeline(&w, 2), pipeline(&w, 2)};
-   thrd_t threads[8];
-   for (int i = 0; i < 8; i++)
-      thrd_create(&threads[i], record_many, ab);
-   for (int i = 0; i < 8; i++)
-      thrd_join(threads[i], NULL);
-   kk_rt_split_heed(&w.dev);
-   whole(ab[0]), whole(ab[1]);
-   util_queue_finish(&w.dev.rt.kernels->queue);
-   const uint32_t made = p_atomic_read(&built);
-   CHECK(made >= 1 + KK_RT_TRIES && made <= 21); /* the one of all is one of them */
-   uint32_t small = 0;
-   for (uint32_t id = 100; id < 120; id++)
-      small += runs(ab[0], id) != whole(ab[0]);
-   CHECK(small == KK_RT_TRIES); /* the others run the one of all */
-   CHECK(whole(ab[0]) == whole(ab[1]) && p_atomic_read(&published) >= made);
-
-   /* A grown one: made ahead for what was launched before, and no more */
-   struct kk_rt_split *c = pipeline(&w, 3);
-   util_queue_finish(&w.dev.rt.kernels->queue);
-   CHECK(built == made + 1 + KK_RT_TRIES && whole(c) != whole(ab[0]));
-   kk_rt_split_unref(ab[0]);
-   kk_rt_split_unref(ab[1]);
-   kk_rt_split_unref(c);
-   stop(&w);
+   many_threads();
 
    /* A shader is launched: the one of all runs until its own is made */
    start(&w);
@@ -354,12 +457,10 @@ main(int argc, char **argv)
    util_queue_finish(&w.dev.rt.kernels->queue);
    CHECK(built == 1 && kk_rt_split_kernels(a, true, &set) && !set.whole && !set.tries[0]);
    /* The step answers: that shader's own kernel, once Metal has built it */
-   struct later built_now = {&unfinished_from, 100, 60000};
-   thrd_t t;
-   thrd_create(&t, write_later, &built_now);
    refused = 1; /* so the one of all never is ready */
-   const uint32_t own = close_cut(a, NULL, 103);
-   thrd_join(t, NULL);
+   int64_t from = os_time_get_nano();
+   const uint32_t own = close_while(a, 103, &unfinished_from, 100);
+   CHECK(os_time_get_nano() - from >= 55 * 1000000ll); /* not before that */
    CHECK(own == 2 && built == 2 && close_cut(a, NULL, 103) == own);
    /* Metal refused the one of all: the commands are cut for good, and tries go on */
    found(103);
@@ -378,9 +479,10 @@ main(int argc, char **argv)
    refused = 1;
    p_atomic_set(&failing, 104);
    CHECK(close_cut(a, NULL, 104) == 1);
+   /* Metal refuses it only after a while. Not even then it is handed over. */
    refused = 3;
    unfinished_from = 1;
-   CHECK(close_cut(a, NULL, 106) == 1 && built == 3);
+   CHECK(close_while(a, 106, &unfinished_from, 100) == 1 && built == 3);
    unfinished_from = 100;
    found(106);
    kk_rt_split_heed(&w.dev);
@@ -395,7 +497,7 @@ main(int argc, char **argv)
    /* No answer comes: from a part that was left out, behind a wait that this
     * thread may have to end, and in no time at all */
    uint32_t nowhere;
-   int64_t from = os_time_get_nano();
+   from = os_time_get_nano();
    unfinished_from = 1;
    CHECK(close_cut(a, &completed, 1) == 1 && os_time_get_nano() - from < KK_RT_ANSWER_NS / 2);
    completed = 0;
@@ -409,10 +511,13 @@ main(int argc, char **argv)
     * gets it unfinished */
    const uint32_t made_before = built;
    from = os_time_get_nano();
-   CHECK(close_cut(a, NULL, 112) == made_before + 1 && os_time_get_nano() - from < 2 * KK_RT_ANSWER_NS);
+   CHECK(close_cut(a, NULL, 112) == made_before + 1);
+   CHECK(os_time_get_nano() - from >= KK_RT_ANSWER_NS && os_time_get_nano() - from < 2 * KK_RT_ANSWER_NS);
    /* The device is lost, also while Metal builds */
    CHECK(close_cut(a, &lost, 1) == 0);
-   CHECK(close_cut(a, NULL, 110) == 0);
+   p_atomic_set(&lost, 0);
+   from = os_time_get_nano();
+   CHECK(close_while(a, 110, &lost, 1) == 0 && os_time_get_nano() - from < KK_RT_ANSWER_NS / 2);
    p_atomic_set(&lost, 0);
    p_atomic_set(&unfinished_from, ~0u);
    kk_rt_split_unref(a);
@@ -431,21 +536,7 @@ main(int argc, char **argv)
    kk_rt_split_unref(a);
    stop(&w);
 
-   /* The pipeline and the device go while kernels are made ahead: at once, and
-    * after some time. More jobs than threads. */
-   for (uint32_t round = 0; round < 12; round++) {
-      start(&w);
-      a = pipeline(&w, 1);
-      for (uint32_t i = 0; i < KK_RT_TRIES; i++)
-         found(100 + i);
-      kk_rt_split_heed(&w.dev);
-      p_atomic_set(&pause_us, 1500);
-      b_split(&w, round);
-      kk_rt_split_unref(a);
-      os_time_sleep(round * 700);
-      stop(&w);
-      CHECK(built <= 2 + 3 * (1 + KK_RT_TRIES));
-   }
+   early_ends();
    printf("%s, %d checks\n", bad ? "FAIL" : "PASS", checks);
    return bad != 0;
 }
