@@ -26,15 +26,15 @@ struct kk_sampled_image_descriptor {
    uint16_t image_min_lod_fp16;
    uint16_t image_min_lod_uint16;
 
-   /* Of a view that Metal gives wrong residency codes for (kk_image_view.c):
-    * its first level, and above in 8 bits its last, both in the image. Else 0. */
-   uint16_t residency_levels;
+   uint16_t pad;
    uint32_t border[4];
    /* Zero for unsupported views and samplers. These can be bound separately. */
    uint32_t bilinear_size[2];
    uint32_t bilinear_sampler;
    uint32_t pad_to_64_bits;
-   uint64_t residency_gpu_resource_id; /* the same view with every level */
+   /* The same view of the image's twin that has its residency codes, or 0
+    * (kk_tiled.h). */
+   uint64_t residency_gpu_resource_id;
 };
 
 static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
@@ -57,10 +57,8 @@ struct kk_storage_image_descriptor {
    uint32_t sparse_extent;
 #endif
 #if KK_REMOTE
-   /* As in the sampled image's: the view's level, or 0, and the texture. */
-   uint64_t residency_gpu_resource_id;
-   uint32_t residency_level;
-   uint32_t pad_to_32[KK_SHADER_2D_VIEW_OF_3D ? 1 : 3];
+   uint64_t residency_gpu_resource_id; /* as in the sampled image's */
+   uint32_t pad_to_32[KK_SHADER_2D_VIEW_OF_3D ? 2 : 4];
 #if KK_SPARSE_R64
    struct kk_sparse_descriptor sparse;
    uint64_t pad_to_64[2];

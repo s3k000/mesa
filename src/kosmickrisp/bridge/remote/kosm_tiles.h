@@ -28,6 +28,22 @@
  * or cube array, one sample; memory is KOSM_REGION_PRIVATE and 0. */
 #define KOSM_TEXTURE_TILED (1u << 3)
 
+/* Beside it: the bytes of each tile are in the order that a compressed texture
+ * with blocks of 8 bytes has its blocks in, so that the two show the same with
+ * the same tiles. 2D or 2D array, one level, a colour format of 8 bytes that is
+ * not compressed, whole tiles (128 by 64 texels). For blocks of 16 bytes any
+ * texture of such a format has that order. */
+#define KOSM_TEXTURE_BLOCKS (1u << 4)
+
+/* Beside KOSM_TEXTURE_TILED and with write usage: a twin of the texture these fields
+ * would make without this flag, with the same tiles and levels. Its texels mean
+ * nothing and no one writes them, but a shader's read of it has the right residency
+ * code when every operation on the first is done to it too. A guest's shaders must
+ * not ask a tiled texture with write usage itself: Metal has wrong codes for it, and
+ * the GPU may look for them where there is no memory (M6, macOS 27.3), a page fault
+ * that ends the context. Reads that do not ask are not affected. */
+#define KOSM_TEXTURE_CODES (1u << 5)
+
 /* COMMIT flag: no streams, but 1 to KOSM_TILE_OPS_MAX struct kosm_tile_op
  * behind the header, done in their order at the commit's place in its queue.
  * The count nibble is 0. */

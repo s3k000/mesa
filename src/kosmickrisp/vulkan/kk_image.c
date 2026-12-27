@@ -613,7 +613,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
     * texture laid over the image's memory (kk_image_view.c). A guest's
     * texture has its content on the host, each in memory of its own, so the
     * two would not be one picture. */
-   if (vk_format_is_compressed(pImageFormatInfo->format) &&
+   if (vk_format_is_compressed(pImageFormatInfo->format) && !tiled &&
        (pImageFormatInfo->flags &
         VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -714,6 +714,8 @@ kk_GetPhysicalDeviceImageFormatProperties2(
    }
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
       maxArraySize = 1;
+   if (tiled && (pImageFormatInfo->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
+      maxMipLevels = 1; /* kk_tiled_image_init() */
 
    if (ycbcr_info != NULL || pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
       maxMipLevels = 1;
@@ -1266,6 +1268,10 @@ kk_image_finish(struct kk_device *dev, struct kk_image *image,
    if (image->sparse_buffer)
       mtl_release(image->sparse_buffer);
 #endif
+   if (image->tiles && image->tiles->blocks)
+      mtl_release(image->tiles->blocks);
+   if (image->tiles && image->tiles->codes)
+      mtl_release(image->tiles->codes);
    vk_free(&dev->vk.alloc, image->tiles);
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       kk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,

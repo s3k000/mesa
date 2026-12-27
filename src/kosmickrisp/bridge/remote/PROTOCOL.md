@@ -765,6 +765,8 @@ the bit refuses the new ones, and a guest that does not know it never sends them
 | `CREATE_HEAP`, kind `KOSM_HEAP_TILES` | a private placement heap, in which buffers can also be placed as in kind 0 | not whole tiles, more than `max_buffer_length`, not private |
 | `CREATE_BUFFER`, arg `KOSM_BUFFER_TILED` | addresses with nothing behind them | a heap or an offset, not whole tiles |
 | `CREATE_TEXTURE`, flag `KOSM_TEXTURE_TILED` | a 2D, 2D array, cube or cube array texture with nothing behind it | other types, more than one sample, stencil, memory, LINEAR |
+| ... with `KOSM_TEXTURE_BLOCKS` too | one of 8 bytes a texel whose tiles show the same as those of a texture compressed in blocks of 8 bytes | more than one level, a tile that is not full, other formats, a cube |
+| ... with `KOSM_TEXTURE_CODES` too | a read-only twin of a texture shaders write, for its residency codes | no write usage |
 | `QUERY_TILED_TEXTURE` (0x98) | in a value slot: tile size, first level of the mip tail, tiles of one slice's tail | as the texture |
 | `COMMIT`, flag `KOSM_COMMIT_TILES` | 1 to 32 operations: a box of tiles gets tiles of a heap, or loses what it has | a box not inside its level, heap tiles not inside the heap, a commit number out of turn |
 
@@ -781,7 +783,10 @@ sample or gather of a texture says that it was not resident. Writes are dropped,
 barrier: until then the same address can read back what was written there. Direct3D 12 allows that at
 tier 2. The contents of a heap's tile stay when it leaves a resource. Two resources with the same
 tile see the same bytes if both are buffers (placed ones too), or both textures of the same tile shape,
-format size and level kind, with a barrier between.
+format size and level kind, with a barrier between. A compressed texture and one of its blocks' size do too
+where every tile is full: with 16 bytes a block as they are, with 8 bytes if the other one has
+`KOSM_TEXTURE_BLOCKS`. The GPU has the middle two quarters of a tile the other way round then, and the helper
+maps that texture in pages of 16 KiB. Operations count tiles of 64 KiB all the same.
 
 **Lives.** The helper keeps a table of what is behind each tile. A heap the guest destroys lives until the last
 tile of it was taken away, or given again elsewhere, by a completed commit, or its resource is gone. If a tile is
@@ -799,6 +804,13 @@ last, and the heap that was there stays until the resource is gone.
 - A texel buffer over a tiled buffer needs the page size in its descriptor.
 - Aliases are only consistent behind barriers with `MTL4VisibilityOptionResourceAlias`, which all of a
   stream's are.
+
+- **A shader must not ask a tiled texture with write usage for residency codes.** Metal's are wrong there: with
+  2 and 8 bytes a texel for half of the tiles, with other sizes for some holes and for the mip tail. The place
+  the GPU looks at can be outside of all memory, and then it is a page fault, the context is lost and the GPU
+  restarted. Read-only ones were right in 38,000 of 38,000 tiles. So the guest's driver makes a twin with
+  `KOSM_TEXTURE_CODES`, does every operation to both, reads the value from the one and the code from the other.
+  The helper maps the twin in pages of 16 KiB, as its mip tail then never begins before the first one's.
 
 `kosm_host_fuzz tiles` compares what the GPU reads with a model of all this.
 

@@ -9,7 +9,7 @@
 
 #define ST_HEAP     300u              /* 4 of 64 tiles */
 #define ST_BUFFER   310u              /* 4 of 32 */
-#define ST_TEXTURE  320u              /* 4: 2D, array, cube, depth */
+#define ST_TEXTURE  320u              /* 6: 2D, array, cube, depth, blocks, a twin */
 
 static void
 st_heap(struct sb *b, uint32_t i)
@@ -32,14 +32,15 @@ st_buffer(struct sb *b, uint32_t i)
 static struct kosm_create_texture
 st_texture_rec(uint32_t i)
 {
-   static const uint8_t type[4] = {MTL_TEXTURE_TYPE_2D, MTL_TEXTURE_TYPE_2D_ARRAY, MTL_TEXTURE_TYPE_CUBE,
-                                   MTL_TEXTURE_TYPE_2D};
-   static const uint16_t format[4] = {70, 130 /* BC1 */, 115, 252 /* depth */};
+   static const uint8_t type[6] = {MTL_TEXTURE_TYPE_2D, MTL_TEXTURE_TYPE_2D_ARRAY, MTL_TEXTURE_TYPE_CUBE,
+                                   MTL_TEXTURE_TYPE_2D, MTL_TEXTURE_TYPE_2D, MTL_TEXTURE_TYPE_2D};
+   static const uint16_t format[6] = {70, 130 /* BC1 */, 115, 252 /* depth */, 103 /* RG32Uint */, 70};
    return (struct kosm_create_texture){
       .hdr = KOSM_HDR(KOSM_OP_CREATE_TEXTURE, KOSM_WORDS(struct kosm_create_texture), 0),
       .id = ST_TEXTURE + i, .serial = i + 1, .memory = {KOSM_REGION_PRIVATE, 0}, .type = type[i],
       .pixel_format = format[i], .width = 512, .height = 512, .depth = 1, .layers = i == 1 ? 3 : 1,
-      .levels = 10, .samples = 1, .usage = i == 1 ? 1 : 5, .flags = KOSM_TEXTURE_TILED};
+      .levels = i == 4 ? 1 : 10, .samples = 1, .usage = i == 1 ? 1 : i >= 4 ? 3 : 5,
+      .flags = KOSM_TEXTURE_TILED | (i == 4 ? KOSM_TEXTURE_BLOCKS : i == 5 ? KOSM_TEXTURE_CODES : 0)};
 }
 
 static struct kosm_tile_op
@@ -50,13 +51,13 @@ st_op(uint64_t *s)
       op.resource = ST_BUFFER + below(s, 4);
       op.x = below(s, 32 - op.width + 1);
    } else {
-      const uint32_t i = below(s, 4);
+      const uint32_t i = below(s, 6);
       op.resource = ST_TEXTURE + i;
       op.slice = (uint16_t)(i == 1 ? below(s, 3) : i == 2 ? below(s, 6) : 0);
       if (i == 1) { /* one tile by two */
          op.width = 1;
          op.y = (uint16_t)below(s, 2);
-      } else if (below(s, 4)) {
+      } else if (i == 4 || below(s, 4)) {
          op.y = (uint16_t)below(s, 3);
          op.height = (uint16_t)(1 + below(s, 2));
       } else {
@@ -93,6 +94,9 @@ seed_tiles(void)
 {
    uint64_t s = 77;
    struct sb *b = sb_new();
+   const struct kosm_create_texture blocks = st_texture_rec(4), twin = st_texture_rec(5);
+   SB_RING(b, blocks);
+   SB_RING(b, twin);
    for (uint32_t i = 0; i < 4; i++) {
       const struct kosm_create_texture t = st_texture_rec(i);
       const struct kosm_query_tiled_texture q = {

@@ -14,6 +14,8 @@
 
 #include "vulkan/vulkan_core.h"
 
+#include "kosmickrisp/bridge/mtl_types.h"
+
 struct kk_device;
 struct kk_image;
 struct kk_physical_device;
@@ -32,6 +34,11 @@ struct kk_image_tiles {
    uint32_t tail_level, tail_tiles;   /* of a layer; tail_level is levels if none */
    uint32_t layer_tiles;
    uint32_t first[17], w[17], h[17];
+   /* With the same tiles bound as the image's texture: of a compressed image that
+    * may have views in formats of its blocks' size, a texture of the blocks. And if
+    * shaders may write the image, or the blocks, a twin that shaders ask for the
+    * residency codes (kosm_tiles.h, KOSM_TEXTURE_CODES). */
+   mtl_texture *blocks, *codes;
 };
 
 /* Fills in features and limits when the helper has tiles. */

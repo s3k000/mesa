@@ -35,6 +35,10 @@ bool kosm_tiled_layout_query(mtl_device *device, const struct kk_image_layout *l
 /* Both with nothing behind them. */
 mtl_buffer *kosm_tiled_buffer(mtl_device *device, uint64_t size);
 mtl_texture *kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout);
+/* One of the blocks of a compressed one, KOSM_TEXTURE_BLOCKS where that is needed. */
+mtl_texture *kosm_tiled_texture_of_blocks(mtl_device *device, const struct kk_image_layout *layout);
+/* The twin for the residency codes of one that shaders may write. */
+mtl_texture *kosm_tiled_texture_codes(mtl_device *device, const struct kk_image_layout *layout);
 
 /* Tiles to change, gathered and sent as commits of the queue, in order. One
  * of buffer and texture; no heap takes away. Coordinates are in tiles; in a

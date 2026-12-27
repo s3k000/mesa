@@ -30,6 +30,8 @@ struct kh_tiles {
    uint32_t slices, per_slice;        /* a buffer is one slice of one level */
    uint32_t levels;                   /* that can be named: the tail counts as one */
    uint32_t first[17], width[17], height[17];
+   uint8_t flags;                     /* of a texture */
+   uint8_t tail;                      /* its first level in the mip tail, which `levels` ends with */
    struct kh_tile *tile;
    struct kh_tile_held { struct kh_obj *heap; uint32_t refs; } *held;
    uint32_t held_count, held_cap;
@@ -197,9 +199,20 @@ tiled_texture_check(struct kh_ctx *c, const struct kosm_create_texture *t)
    /* depth yes, stencil no: Metal keeps it as a plane of its own */
    const bool format = f && (f->cls < KH_FMT_DEPTH || t->pixel_format == MTL_PIXEL_FORMAT_Z16_UNORM ||
                              t->pixel_format == MTL_PIXEL_FORMAT_Z32_FLOAT);
-   if (!type || !format || t->samples != 1 || t->flags != KOSM_TEXTURE_TILED ||
+   if (!type || !format || t->samples != 1 || (t->flags != KOSM_TEXTURE_TILED && t->flags != (KOSM_TEXTURE_TILED | KOSM_TEXTURE_BLOCKS) &&
+        t->flags != (KOSM_TEXTURE_TILED | KOSM_TEXTURE_CODES)) ||
        t->memory.region != KOSM_REGION_PRIVATE || t->memory.offset || t->linear_stride) {
       kh_why(c, "a tiled texture of this type, format, sample count, flags or memory");
+      return KOSM_ERR_RANGE;
+   }
+   if ((t->flags & KOSM_TEXTURE_BLOCKS) &&
+       (f->bytes != 8 || f->cls >= KH_FMT_DEPTH || t->levels != 1 || t->width % 128 || t->height % 64 ||
+        (t->type != MTL_TEXTURE_TYPE_2D && t->type != MTL_TEXTURE_TYPE_2D_ARRAY))) {
+      kh_why(c, "a tiled texture of blocks of this type, format or size");
+      return KOSM_ERR_RANGE;
+   }
+   if ((t->flags & KOSM_TEXTURE_CODES) && !(t->usage & MTL_TEXTURE_USAGE_SHADER_WRITE)) {
+      kh_why(c, "a twin for the codes of a texture that needs none");
       return KOSM_ERR_RANGE;
    }
    return KOSM_ERR_NONE;
@@ -214,7 +227,8 @@ tiled_texture_new(struct kh_ctx *c, const struct kosm_create_texture *t, struct 
    if (!o->mtl)
       return KOSM_ERR_NONE; /* its value says so */
    const uint32_t tail = MIN2(kosm_tiled_tail_level(layout), t->levels);
-   struct kh_tiles n = {.slices = t->layers * (cube ? 6u : 1u), .levels = tail};
+   struct kh_tiles n = {.slices = t->layers * (cube ? 6u : 1u), .levels = tail,
+                        .flags = t->flags, .tail = (uint8_t)tail};
    for (uint32_t l = 0; l < tail; l++) {
       n.width[l] = DIV_ROUND_UP(minify(t->width, l), kosm_tiled_width(layout));
       n.height[l] = DIV_ROUND_UP(minify(t->height, l), kosm_tiled_height(layout));
@@ -399,6 +413,10 @@ commit_tiles(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg
       err = tile_op_check(c, &b->ops[i].op, &resource[i], &heap[i]);
       b->ops[i].resource = resource[i];
       b->ops[i].heap = heap[i];
+      if (!err) {
+         b->ops[i].flags = resource[i]->tiles->flags;
+         b->ops[i].tail = resource[i]->tiles->tail;
+      }
       touched += (uint64_t)b->ops[i].op.width * b->ops[i].op.height;
    }
    if (err) {

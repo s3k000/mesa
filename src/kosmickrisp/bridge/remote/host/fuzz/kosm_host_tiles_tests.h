@@ -512,6 +512,19 @@ tt_refusals(void)
    TT_TEX("a linear one", KOSM_ERR_RANGE, t.flags |= KOSM_TEXTURE_LINEAR);
    TT_TEX("one with memory", KOSM_ERR_RANGE, t.memory.offset = 4);
    TT_TEX("one with stencil", KOSM_ERR_RANGE, t.pixel_format = 260);
+#define TT_BLOCKS t.flags |= KOSM_TEXTURE_BLOCKS, t.pixel_format = 103, t.width = t.height = 512, t.levels = 1, t.usage = 3
+   TT_TEX("one of blocks", 0, TT_BLOCKS);
+   TT_TEX("one of blocks that is not tiled", KOSM_ERR_RANGE, TT_BLOCKS; t.flags = KOSM_TEXTURE_BLOCKS);
+   TT_TEX("one of blocks with 16 bytes", KOSM_ERR_RANGE, TT_BLOCKS; t.pixel_format = 123);
+   TT_TEX("one of blocks that is compressed", KOSM_ERR_RANGE, TT_BLOCKS; t.pixel_format = 130; t.usage = 1);
+   TT_TEX("one of blocks with levels", KOSM_ERR_RANGE, TT_BLOCKS; t.levels = 2);
+   TT_TEX("one of blocks with a part of a tile", KOSM_ERR_RANGE, TT_BLOCKS; t.width = 576);
+   TT_TEX("one of blocks with a part of a tile below", KOSM_ERR_RANGE, TT_BLOCKS; t.height = 544);
+   TT_TEX("a cube of blocks", KOSM_ERR_RANGE, TT_BLOCKS; t.type = MTL_TEXTURE_TYPE_CUBE);
+   TT_TEX("a twin for codes", 0, t.flags |= KOSM_TEXTURE_CODES; t.usage = 3);
+   TT_TEX("a twin of one that is not written", KOSM_ERR_RANGE, t.flags |= KOSM_TEXTURE_CODES; t.usage = 1);
+   TT_TEX("a twin of blocks", KOSM_ERR_RANGE, TT_BLOCKS; t.flags |= KOSM_TEXTURE_CODES);
+   TT_TEX("a twin that is not tiled", KOSM_ERR_RANGE, t.flags = KOSM_TEXTURE_CODES; t.usage = 3);
    TT_TEX("more tiles than a resource may have", KOSM_ERR_LIMIT, t.type = MTL_TEXTURE_TYPE_2D_ARRAY;
           t.width = t.height = 16384; t.levels = 1; t.layers = 2048);
    TT_REC("a tile heap of half a tile", KOSM_ERR_RANGE, kosm_create_heap,

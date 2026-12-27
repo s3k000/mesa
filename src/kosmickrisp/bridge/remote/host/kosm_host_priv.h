@@ -353,6 +353,7 @@ struct kh_tile_batch {
    struct {
       const struct kh_obj *resource, *heap;
       struct kosm_tile_op op;
+      uint8_t flags, tail; /* a texture's, as in struct kh_tiles */
    } ops[KOSM_TILE_OPS_MAX];
 };
 
@@ -1018,6 +1019,7 @@ bool kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w);
 bool kh_x_tiles_supported(void *device);
 void *kh_x_new_tile_heap(void *device, uint64_t size);
 void *kh_x_new_tiled_buffer(void *device, uint64_t size);
+/* With KOSM_TEXTURE_BLOCKS and KOSM_TEXTURE_CODES its Metal pages are quarters of a tile. */
 void *kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64_t *layout);
 bool kh_x_tiles_own(void *device, void *own[2]);
 bool kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w);

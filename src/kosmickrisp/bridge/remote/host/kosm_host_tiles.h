@@ -77,6 +77,28 @@ kh_x_new_tiled_buffer(void *device, uint64_t size)
  * PixelFormatView: without it Metal compresses a render target, and keeps a
  * part of the compressed data beside the tiles. Such a tile read through
  * another texture, or mapped to another place, is garbage (every pixel, M6). */
+static id<MTLTexture>
+new_tiled(id<MTLDevice> dev, const struct kosm_create_texture *t, MTLTextureUsage usage, MTLSparsePageSize page)
+{
+   MTLTextureDescriptor *d = [[MTLTextureDescriptor new] autorelease];
+   d.textureType = (MTLTextureType)t->type;
+   d.pixelFormat = (MTLPixelFormat)t->pixel_format;
+   d.width = t->width;
+   d.height = t->height;
+   d.arrayLength = t->layers;
+   d.mipmapLevelCount = t->levels;
+   d.usage = usage | MTLTextureUsagePixelFormatView;
+   d.storageMode = MTLStorageModePrivate;
+   d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+   d.placementSparsePageSize = page;
+   id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
+   if (tex.sparseTextureTier == MTLTextureSparseTierNone) {
+      [tex release];
+      return nil;
+   }
+   return tex;
+}
+
 void *
 kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64_t *layout)
 {
@@ -89,26 +111,31 @@ kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64
       if (!tile.width || !tile.height || tile.depth != 1 || (tile.width & (tile.width - 1)) ||
           (tile.height & (tile.height - 1)))
          return NULL;
-      MTLTextureDescriptor *d = [[MTLTextureDescriptor new] autorelease];
-      d.textureType = (MTLTextureType)t->type;
-      d.pixelFormat = (MTLPixelFormat)t->pixel_format;
-      d.width = t->width;
-      d.height = t->height;
-      d.arrayLength = t->layers;
-      d.mipmapLevelCount = t->levels;
-      d.usage = (MTLTextureUsage)t->usage | MTLTextureUsagePixelFormatView;
-      d.storageMode = MTLStorageModePrivate;
-      d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-      d.placementSparsePageSize = KH_TILE;
-      id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
-      if (tex.sparseTextureTier == MTLTextureSparseTierNone) {
-         [tex release];
-         return NULL;
+      const uint8_t quarters = t->flags & (KOSM_TEXTURE_BLOCKS | KOSM_TEXTURE_CODES);
+      if (quarters) {
+         const MTLSize page = [dev sparseTileSizeWithTextureType:(MTLTextureType)t->type
+                                                     pixelFormat:(MTLPixelFormat)t->pixel_format
+                                                     sampleCount:1
+                                                  sparsePageSize:MTLSparsePageSize16];
+         if (page.width * 2 != tile.width || page.height * 2 != tile.height || page.depth != 1)
+            return NULL;
       }
+      /* the layout is that of the texture with the flag left out */
+      id<MTLTexture> tex = new_tiled(dev, t, (MTLTextureUsage)t->usage, KH_TILE);
+      if (!tex)
+         return NULL;
       const NSUInteger first = MIN(tex.firstMipmapInTail, (NSUInteger)t->levels);
       const NSUInteger tail = first < t->levels
                                  ? (tex.tailSizeInBytes + KOSM_TILE_BYTES - 1) / KOSM_TILE_BYTES : 0;
-      if (first < t->levels && (!tail || tail > KOSM_MAX_RESOURCE_TILES)) {
+      bool ok = first == t->levels || (tail && tail <= KOSM_MAX_RESOURCE_TILES);
+      if (quarters) {
+         [tex release];
+         tex = !ok ? nil : new_tiled(dev, t, t->flags & KOSM_TEXTURE_CODES ? MTLTextureUsageShaderRead
+                                                                          : (MTLTextureUsage)t->usage,
+                                     MTLSparsePageSize16);
+         ok = tex && MIN(tex.firstMipmapInTail, (NSUInteger)t->levels) >= first;
+      }
+      if (!ok) {
          [tex release];
          return NULL;
       }
@@ -210,6 +237,88 @@ tiles_submit(struct kh_queue *q, const struct kh_work *w, bool (^update)(id<MTL4
    return true;
 }
 
+/* Textures with pages of 16 KiB, a quarter of a tile. */
+
+struct quarters {
+   id<MTL4CommandQueue> queue;
+   id<MTLTexture> texture;
+   id<MTLHeap> heap; /* or nil to take away */
+   MTL4UpdateSparseTextureMappingOperation u[64];
+   uint32_t n;
+};
+
+static void
+quarters_flush(struct quarters *w)
+{
+   if (w->n)
+      [w->queue updateTextureMappings:w->texture heap:w->heap operations:w->u count:w->n];
+   w->n = 0;
+}
+
+/* Boxes that do not meet, so between them there is no order to keep. */
+static void
+quarters_add(struct quarters *w, const struct kosm_tile_op *op, NSUInteger level, NSUInteger x, NSUInteger y,
+             NSUInteger width, NSUInteger height, NSUInteger offset)
+{
+   w->u[w->n++] = (MTL4UpdateSparseTextureMappingOperation){
+      .mode = w->heap ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
+      .textureRegion = MTLRegionMake3D(x, y, 0, width, height, 1),
+      .textureLevel = level, .textureSlice = op->slice, .heapOffset = w->heap ? offset : 0,
+   };
+   if (w->n == sizeof(w->u) / sizeof(w->u[0]))
+      quarters_flush(w);
+}
+
+/* A tile of 64 KiB of a texture with 8 bytes a texel that shaders write is two
+ * squares side by side, and one of blocks of 8 bytes two halves over each other:
+ * the quarters in the middle are the other way round (M6: 324 sizes tried, those of
+ * whole tiles right in every block in this order and wrong in half of them in
+ * Metal's own). So each tile is mapped as two columns of two. */
+static void
+blocks_update(struct quarters *w, const struct kosm_tile_op *op)
+{
+   for (uint32_t i = 0; i < (uint32_t)op->width * op->height; i++) {
+      const NSUInteger x = op->x + i % op->width, y = op->y + i / op->width;
+      const NSUInteger offset = ((NSUInteger)op->heap_tile + i) * 4;
+      quarters_add(w, op, 0, x * 2, y * 2, 1, 2, offset);
+      quarters_add(w, op, 0, x * 2 + 1, y * 2, 1, 2, offset + 2);
+   }
+}
+
+/* The twin of a texture that shaders write (KOSM_TEXTURE_CODES): what is behind its
+ * pages does not matter as long as something is. With pages of 16 KiB its mip tail
+ * never begins before the other's (72,000 sizes tried), so whatever it has from
+ * there on goes with the first tile of the other's tail. */
+static void
+codes_update(struct quarters *w, const struct kosm_tile_op *op, uint32_t tail)
+{
+   id<MTLTexture> t = w->texture;
+   const MTLSize page = [t.device sparseTileSizeWithTextureType:t.textureType pixelFormat:t.pixelFormat
+                                                    sampleCount:1 sparsePageSize:MTLSparsePageSize16];
+   const NSUInteger offset = (NSUInteger)op->heap_tile * 4;
+   if (op->level < tail) {
+      const NSUInteger across = (MAX(t.width >> op->level, 1) + page.width - 1) / page.width;
+      const NSUInteger down = (MAX(t.height >> op->level, 1) + page.height - 1) / page.height;
+      for (uint32_t i = 0; i < (uint32_t)op->width * op->height; i++) {
+         const NSUInteger x = (op->x + i % op->width) * 2, y = (op->y + i / op->width) * 2;
+         quarters_add(w, op, op->level, x, y, MIN(across - x, 2), MIN(down - y, 2), offset + i * 4);
+      }
+      return;
+   }
+   if (op->x)
+      return;
+   const NSUInteger own = MIN(t.firstMipmapInTail, t.mipmapLevelCount);
+   for (NSUInteger l = tail; l < own; l++) {
+      const NSUInteger across = (MAX(t.width >> l, 1) + page.width - 1) / page.width;
+      const NSUInteger down = (MAX(t.height >> l, 1) + page.height - 1) / page.height;
+      for (NSUInteger i = 0; i < across * down; i++)
+         quarters_add(w, op, l, i % across, i / across, 1, 1, offset);
+   }
+   if (own < t.mipmapLevelCount)
+      for (NSUInteger i = 0; i < (t.tailSizeInBytes + 16383) / 16384; i++)
+         quarters_add(w, op, own, i, 0, 1, 1, offset);
+}
+
 bool
 kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w)
 {
@@ -232,6 +341,13 @@ kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w)
             };
             [queue updateBufferMappings:(id<MTLBuffer>)b->ops[n].resource->mtl
                                    heap:heap operations:&u count:1];
+         } else if (b->ops[n].flags & (KOSM_TEXTURE_BLOCKS | KOSM_TEXTURE_CODES)) {
+            struct quarters w = {.queue = queue, .texture = (id<MTLTexture>)b->ops[n].resource->mtl, .heap = heap};
+            if (b->ops[n].flags & KOSM_TEXTURE_BLOCKS)
+               blocks_update(&w, op);
+            else
+               codes_update(&w, op, b->ops[n].tail);
+            quarters_flush(&w);
          } else {
             const MTL4UpdateSparseTextureMappingOperation u = {
                .mode = mode,

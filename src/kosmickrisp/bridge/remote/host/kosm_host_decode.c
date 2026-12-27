@@ -1025,7 +1025,8 @@ texture_shape_check(struct kh_ctx *c, const struct kosm_create_texture *t)
       return KOSM_ERR_RANGE;
    }
    CHECK(t->flags & ~(KOSM_TEXTURE_LINEAR | KOSM_TEXTURE_OPTIMIZED | KOSM_TEXTURE_HEAP |
-                      KOSM_TEXTURE_TILED), KOSM_ERR_RANGE);
+                      KOSM_TEXTURE_TILED | KOSM_TEXTURE_BLOCKS | KOSM_TEXTURE_CODES), KOSM_ERR_RANGE);
+   CHECK((t->flags & (KOSM_TEXTURE_BLOCKS | KOSM_TEXTURE_CODES)) && !(t->flags & KOSM_TEXTURE_TILED), KOSM_ERR_RANGE);
    CHECK((t->flags & KOSM_TEXTURE_LINEAR) && (t->flags & KOSM_TEXTURE_HEAP), KOSM_ERR_RANGE);
    CHECK(t->usage & ~0x37u, KOSM_ERR_RANGE);
    CHECK((t->usage & KH_USAGE_ATOMIC) && !atomic_format(t->pixel_format),

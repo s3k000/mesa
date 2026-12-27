@@ -1161,8 +1161,8 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
                       KOSM_TEXTURE_LINEAR, layout->linear_stride_B);
 }
 
-mtl_texture *
-kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout)
+static mtl_texture *
+tiled_texture(mtl_device *device, const struct kk_image_layout *layout, uint8_t flags)
 {
    struct kosm_device *dev = device;
    struct kosm_heap *none = no_memory(dev);
@@ -1171,13 +1171,32 @@ kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout)
    const struct kosm_ref ref = {KOSM_REGION_PRIVATE, 0};
    struct kk_image_layout plain = *layout;
    plain.optimized_layout = false;
-   struct kosm_texture *t = texture_new(dev, &none->base, NULL, &plain, ref, KOSM_TEXTURE_TILED, 0);
+   struct kosm_texture *t = texture_new(dev, &none->base, NULL, &plain, ref, KOSM_TEXTURE_TILED | flags, 0);
    mtl_release(none);
    if (t && !mtl_texture_get_gpu_resource_id(t)) {
       mtl_release(t);
       return NULL;
    }
    return t;
+}
+
+mtl_texture *
+kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout)
+{
+   return tiled_texture(device, layout, 0);
+}
+
+mtl_texture *
+kosm_tiled_texture_of_blocks(mtl_device *device, const struct kk_image_layout *layout)
+{
+   const bool eight = util_format_get_blocksize(layout->format.pipe) == 8;
+   return tiled_texture(device, layout, eight ? KOSM_TEXTURE_BLOCKS : 0);
+}
+
+mtl_texture *
+kosm_tiled_texture_codes(mtl_device *device, const struct kk_image_layout *layout)
+{
+   return tiled_texture(device, layout, KOSM_TEXTURE_CODES);
 }
 
 /* Whether a surface's texture is made as wide as its image

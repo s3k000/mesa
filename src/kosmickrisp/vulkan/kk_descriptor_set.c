@@ -496,11 +496,9 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
 #endif
          }
 
-         if (view->planes[plane].mtl_handle_sampled_all && !is_input_attachment) {
+         if (view->planes[plane].mtl_handle_sampled_codes && !is_input_attachment) {
             desc[plane].residency_gpu_resource_id =
-               mtl_texture_get_gpu_resource_id(view->planes[plane].mtl_handle_sampled_all);
-            desc[plane].residency_levels =
-               view->vk.base_mip_level | (view->vk.base_mip_level + view->vk.level_count - 1) << 8;
+               mtl_texture_get_gpu_resource_id(view->planes[plane].mtl_handle_sampled_codes);
          }
 
          float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
@@ -652,10 +650,9 @@ get_storage_image_view_desc(
       desc.image_gpu_resource_id = view->planes[plane].storage_gpu_resource_id;
 #endif
 #if KK_REMOTE
-      if (view->planes[plane].mtl_handle_storage_all) {
+      if (view->planes[plane].mtl_handle_storage_codes) {
          desc.residency_gpu_resource_id =
-            mtl_texture_get_gpu_resource_id(view->planes[plane].mtl_handle_storage_all);
-         desc.residency_level = view->vk.base_mip_level;
+            mtl_texture_get_gpu_resource_id(view->planes[plane].mtl_handle_storage_codes);
       }
 #endif
    }

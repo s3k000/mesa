@@ -207,13 +207,15 @@ struct img {
    VkSparseImageMemoryRequirements s;
 };
 
+static VkImageCreateFlags more_flags; /* of the images made from here on */
+
 static struct img image(VkFormat f, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageUsageFlags use)
 {
    struct img m = {.f = f, .w = w, .h = h, .levels = levels, .layers = layers};
    const VkImageCreateInfo ci = {
       VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-               VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
+               VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | more_flags,
       .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = {w, h, 1}, .mipLevels = levels, .arrayLayers = layers,
       .samples = 1, .tiling = VK_IMAGE_TILING_OPTIMAL,
       .usage = use | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
@@ -293,9 +295,10 @@ static void test_shapes(void)
 #define UNKNOWN 0xffffu
 
 /* An image with random tiles of a heap, filled tile by tile through the binding itself. */
-static void test_image(VkFormat f, bool integer)
+/* mask: of an integer format its first component's bits, else whether it has an alpha */
+static void test_image(VkFormat f, bool integer, uint32_t mask, bool written)
 {
-   struct img m = image(f, 700, 512, 10, 2, VK_IMAGE_USAGE_SAMPLED_BIT | (integer ? VK_IMAGE_USAGE_STORAGE_BIT : 0));
+   struct img m = image(f, 700, 512, 10, 2, VK_IMAGE_USAGE_SAMPLED_BIT | (written ? VK_IMAGE_USAGE_STORAGE_BIT : 0));
    const uint32_t tw = m.s.formatProperties.imageGranularity.width, th = m.s.formatProperties.imageGranularity.height;
    const uint32_t first = m.s.imageMipTailFirstLod;
    VkDeviceMemory heap = memory(IT * TILE, m.r.memoryTypeBits, false);
@@ -308,7 +311,7 @@ static void test_image(VkFormat f, bool integer)
       if (integer)
          write_image(s[l], 5, one[l], VK_NULL_HANDLE);
    }
-   int behind[2][10][32];
+   int behind[2][10][IT];
    uint32_t content[IT];
    memset(behind, -1, sizeof(behind));
    for (uint32_t i = 0; i < IT; i++)
@@ -385,10 +388,10 @@ static void test_image(VkFormat f, bool integer)
                if (l == first && m.s.imageMipTailSize != TILE)
                   continue;
                if (integer) {
-                  const uint32_t want = v * 0x01010101u;
+                  const uint32_t want = v * 0x01010101u & mask;
                   CHECK(o[0] == want && o[1] == want && o[2] == want && o[3] == (k < 0 ? 0u : 7u),
-                        "round %u layer %u level %u tile %u (behind %d): fetch %#x load %#x gather %#x resident %u, "
-                        "wanted %#x", round, layer, l, i, k, o[0], o[1], o[2], o[3], want);
+                        "format %u round %u layer %u level %u tile %u (behind %d): fetch %#x load %#x gather %#x resident %u, "
+                        "wanted %#x", f, round, layer, l, i, k, o[0], o[1], o[2], o[3], want);
                } else {
                   if (v == UNKNOWN)
                      continue;
@@ -396,10 +399,10 @@ static void test_image(VkFormat f, bool integer)
                   const int kr = last || l == first ? k : behind[layer][l][i + 1];
                   const uint32_t r = kr < 0 ? 0 : content[kr], mix = r == UNKNOWN ? o[1] : (v + r + 1) / 2;
                   const uint32_t resident = (k < 0 ? 0u : 5u) | (k < 0 || kr < 0 ? 0u : 2u);
-                  CHECK(o[0] == v && (o[2] >> 8) == v && (o[2] & 255) == v && o[3] == resident &&
+                  CHECK(o[0] == v && (o[2] >> 8) == v && (!mask || (o[2] & 255) == v) && o[3] == resident &&
                         abs((int)o[1] - (int)mix) <= 1,
-                        "round %u layer %u level %u tile %u (behind %d, right %d): %u edge %u w %u grad %u resident %u, "
-                        "wanted %u edge %u resident %u", round, layer, l, i, k, kr, o[0], o[1], o[2] & 255, o[2] >> 8,
+                        "format %u round %u layer %u level %u tile %u (behind %d, right %d): %u edge %u w %u grad %u resident %u, "
+                        "wanted %u edge %u resident %u", f, round, layer, l, i, k, kr, o[0], o[1], o[2] & 255, o[2] >> 8,
                         o[3], v, mix, resident);
                }
             }
@@ -413,8 +416,24 @@ static void test_image(VkFormat f, bool integer)
    DestroyImage_(dev, m.i, NULL);
 }
 
-static void test_uint(void) { test_image(VK_FORMAT_R32_UINT, true); }
-static void test_filter(void) { test_image(VK_FORMAT_R8G8B8A8_UNORM, false); }
+/* Each size a texel has: Metal treats those of 2 and 8 bytes in another way when shaders write the image. */
+static void test_uint(void)
+{
+   test_image(VK_FORMAT_R32_UINT, true, ~0u, true);
+   test_image(VK_FORMAT_R8_UINT, true, 0xff, true);
+   test_image(VK_FORMAT_R16_UINT, true, 0xffff, true);
+   test_image(VK_FORMAT_R32G32_UINT, true, ~0u, true);
+   test_image(VK_FORMAT_R32G32B32A32_UINT, true, ~0u, true);
+}
+
+static void test_filter(void)
+{
+   test_image(VK_FORMAT_R8G8B8A8_UNORM, false, 1, false);
+   test_image(VK_FORMAT_R8G8B8A8_UNORM, false, 1, true);
+   test_image(VK_FORMAT_R8G8_UNORM, false, 0, true);
+   test_image(VK_FORMAT_R16G16B16A16_UNORM, false, 1, true);
+   test_image(VK_FORMAT_R16G16B16A16_UNORM, false, 1, false);
+}
 
 /* Two images on the same tiles, mirrored; one is drawn into, only partly bound; writes and atomics in holes. */
 static void test_draw(void)
@@ -518,6 +537,66 @@ static void test_draw(void)
    FreeMemory_(dev, heap, NULL);
 }
 
+/* A compressed image seen as its blocks, both ways, with a hole. */
+static void test_blocks(void)
+{
+   static const struct { VkFormat f, as; uint32_t words, tile_w, tile_h; } kinds[] = {
+      {VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_R32G32_UINT, 2, 128, 64},
+      {VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_R32G32B32A32_UINT, 4, 64, 64}};
+   for (uint32_t k = 0; k < 2; k++) {
+      const uint32_t words = kinds[k].words, across = 256 / kinds[k].tile_w;
+      more_flags = VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                   VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      struct img m = image(kinds[k].f, 1024, 1024, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+      more_flags = 0;
+      VkDeviceMemory heap = memory(m.r.size, m.r.memoryTypeBits, false);
+      VkImageView v = view(m.i, kinds[k].as, m.aspect, 0, 1);
+      VkDescriptorSet s = set();
+      write_image(s, 4, v, nearest);
+      write_image(s, 5, v, VK_NULL_HANDLE);
+      const uint32_t w = kinds[k].tile_w * 4, h = kinds[k].tile_h * 4;
+      bind_image(m.i, (VkSparseImageMemoryBind[]){{{m.aspect, 0, 0}, {0, 0, 0}, {1024, 1024, 1}, heap, 0, 0},
+                                                  {{m.aspect, 0, 0}, {(int)w, (int)h, 0}, {w, h, 1}, VK_NULL_HANDLE, 0, 0}}, 2);
+      uint32_t *up = staging.p + (1 << 20);
+      for (uint32_t i = 0; i < 65536 * words; i++)
+         up[i] = i * 2654435761u;
+      struct push p = {{8, 8}, {32, 32}, {256, 256}, 0, 0, 5, 0};
+      begin();
+      image_to(m.i, m.aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+      CmdCopyBufferToImage_(cmd, staging.b, m.i, VK_IMAGE_LAYOUT_GENERAL, 1,
+                            &(VkBufferImageCopy){4 << 20, 0, 0, {m.aspect, 0, 0, 1}, {0, 0, 0}, {1024, 1024, 1}});
+      barrier();
+      dispatch(p_uint, s, &p, sizeof(p), 64);
+      CmdCopyBuffer_(cmd, out.b, out.b, 1, &(VkBufferCopy){0, 65536, 1024});
+      p.write = 1;
+      dispatch(p_uint, s, &p, sizeof(p), 64);
+      CmdCopyImageToBuffer_(cmd, m.i, VK_IMAGE_LAYOUT_GENERAL, staging.b, 1,
+                            &(VkBufferImageCopy){8 << 20, 0, 0, {m.aspect, 0, 0, 1}, {0, 0, 0}, {1024, 1024, 1}});
+      finish();
+      const uint32_t *back = staging.p + (2 << 20);
+      for (uint32_t i = 0; i < 64; i++) {
+         const uint32_t x = i % 8 * 32 + 5, y = i / 8 * 32 + 5, at = (y * 256 + x) * words;
+         const bool hole = x / kinds[k].tile_w == 1 && y / kinds[k].tile_h == 1;
+         const uint32_t *o = out.p + 16384 + i * 4;
+         CHECK(o[0] == (hole ? 0 : up[at]) && o[1] == o[0] && o[3] == (hole ? 0u : 7u),
+               "format %u, block %u,%u: %#x %#x resident %u, wanted %#x", kinds[k].f, x, y, o[0], o[1], o[3], up[at]);
+         CHECK(back[at] == (hole ? 0 : 3000 + i) && back[at + 1] == back[at], "format %u, block %u,%u written: %u %u",
+               kinds[k].f, x, y, back[at], back[at + 1]);
+      }
+      unsigned others = 0;
+      for (uint32_t b = 0; b < 65536; b++) {
+         const uint32_t x = b % 256, y = b / 256;
+         const bool hole = x / kinds[k].tile_w == 1 && y / kinds[k].tile_h == 1, written = x % 32 == 5 && y % 32 == 5;
+         for (uint32_t c = 0; c < words && !written; c++)
+            others += back[b * words + c] != (hole ? 0 : up[b * words + c]);
+      }
+      CHECK(!others && across, "format %u: %u words of other blocks changed", kinds[k].f, others);
+      DestroyImageView_(dev, v, NULL);
+      DestroyImage_(dev, m.i, NULL);
+      FreeMemory_(dev, heap, NULL);
+   }
+}
+
 /* ---- start -------------------------------------------------------------- */
 
 static void start(void)
@@ -605,7 +684,8 @@ static void start(void)
 int main(int argc, char **argv)
 {
    static const struct test tests[] = {
-      {"shapes", test_shapes}, {"buffer", test_buffer}, {"uint", test_uint}, {"filter", test_filter}, {"draw", test_draw}};
+      {"shapes", test_shapes}, {"buffer", test_buffer}, {"uint", test_uint}, {"filter", test_filter}, {"draw", test_draw},
+      {"blocks", test_blocks}};
    setvbuf(stdout, NULL, _IONBF, 0);
    start();
    return run_tests(argc, argv, tests, sizeof(tests) / sizeof(tests[0]));

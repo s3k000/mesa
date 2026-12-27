@@ -12,6 +12,9 @@
 #include "kk_format.h"
 #include "kk_image.h"
 #include "kk_physical_device.h"
+#if KK_REMOTE
+#include "kk_tiled.h"
+#endif
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_format.h"
@@ -164,8 +167,13 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
 
       /* Block texel view requires subresource aliasing. We do it here to avoid
        * having to create a texture for every possible subresource up-front */
-      if (util_format_is_compressed(plane->layout.format.pipe) &&
-          !util_format_is_compressed(view_layout.format.pipe)) {
+      const bool block_view = util_format_is_compressed(plane->layout.format.pipe) &&
+                              !util_format_is_compressed(view_layout.format.pipe);
+#if KK_REMOTE
+      if (block_view && image->tiles)
+         mtl_handle = image->tiles->blocks; /* kk_tiled.c */
+#endif
+      if (block_view && !image->tiles) {
          uint64_t subres_offset_B =
             kk_get_layer_level_B(&plane->layout, view_layout.base_array_layer,
                                  view_layout.base_level);
@@ -201,22 +209,18 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          mtl_handle = image->planes[image_plane].mtl_handle_array;
       }
 
-      /* A tiled texture that shaders may write: a read through a view that
-       * begins at level b has the right data, but its residency code is that of
-       * level 0 for the view's first level, and so on (macOS 27.3, M6; not with
-       * other textures, and a view's first layer is counted). Shaders take the
-       * code from a view of all levels instead (kk_nir_lower_descriptors.c). */
-      const bool all_levels = image->tiles && view_layout.base_level &&
-                              (plane->layout.usage & MTL_TEXTURE_USAGE_SHADER_WRITE);
-      struct kk_view_layout all_layout = view_layout;
-      all_layout.base_level = 0;
-      all_layout.num_levels = image->vk.mip_levels;
-      all_layout.min_lod_clamp = 0.0f;
+      /* The same view of the twin with the residency codes (kk_tiled.h): of the
+       * image itself, or of a compressed one's blocks. */
+      mtl_texture *codes = NULL;
+#if KK_REMOTE
+      if (image->tiles && block_view == util_format_is_compressed(plane->layout.format.pipe))
+         codes = image->tiles->codes;
+#endif
 
       if (view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
-         if (all_levels)
-            view->planes[view_plane].mtl_handle_sampled_all =
-               mtl_new_texture_view_with(mtl_handle, &all_layout, true);
+         if (codes)
+            view->planes[view_plane].mtl_handle_sampled_codes =
+               mtl_new_texture_view_with(codes, &view_layout, true);
          view->planes[view_plane].mtl_handle_sampled =
             mtl_new_texture_view_with(mtl_handle, &view_layout, true);
 #if !KK_PVG
@@ -232,11 +236,9 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
              view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
             view_layout.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 
-         if (all_levels) {
-            all_layout.view_type = view_layout.view_type;
-            view->planes[view_plane].mtl_handle_storage_all =
-               mtl_new_texture_view_with(mtl_handle, &all_layout, true);
-         }
+         if (codes)
+            view->planes[view_plane].mtl_handle_storage_codes =
+               mtl_new_texture_view_with(codes, &view_layout, true);
 
          struct kk_view_layout storage_layout = view_layout;
          if (kk_image_view_is_2d_slice(view)) {
@@ -342,11 +344,11 @@ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
       if (view->planes[plane].mtl_handle_storage)
          mtl_release(view->planes[plane].mtl_handle_storage);
 
-      if (view->planes[plane].mtl_handle_sampled_all)
-         mtl_release(view->planes[plane].mtl_handle_sampled_all);
+      if (view->planes[plane].mtl_handle_sampled_codes)
+         mtl_release(view->planes[plane].mtl_handle_sampled_codes);
 
-      if (view->planes[plane].mtl_handle_storage_all)
-         mtl_release(view->planes[plane].mtl_handle_storage_all);
+      if (view->planes[plane].mtl_handle_storage_codes)
+         mtl_release(view->planes[plane].mtl_handle_storage_codes);
 
       if (view->planes[plane].mtl_handle_input)
          mtl_release(view->planes[plane].mtl_handle_input);

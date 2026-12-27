@@ -948,24 +948,12 @@ lower_texel_buffer_layout(nir_builder *b, nir_tex_instr *tex,
 }
 
 #if KK_REMOTE
-/* The residency code of a sparse read, for descriptors whose view Metal gives
- * the wrong one for (kk_image_view.c). levels is the descriptor's word, 0 for
- * all others. Then the same is read once more through the view of all levels,
- * and only the code is taken from it. This ends the branch where that is done
- * and puts own, the read, with second, the other code, in place of def. */
-static void
-finish_residency(nir_builder *b, nir_def *def, nir_def *own, nir_def *second,
-                 struct lower_descriptors_ctx *ctx)
-{
-   const unsigned last = def->num_components - 1;
-   nir_push_else(b, NULL);
-   nir_def *first = nir_channel(b, own, last);
-   nir_pop_if(b, NULL);
-   nir_def *code = nir_if_phi(b, second, first);
-   nir_def_replace(def, nir_vector_insert_imm(b, own, code, last));
-   ctx->added_control_flow = true;
-}
-
+/* A sparse read of a texture that shaders may write must not ask that texture for
+ * its residency code: Metal has wrong ones, and the GPU may look for them where no
+ * memory is, which ends in a page fault and a restart of the GPU (M6, macOS 27.3).
+ * Such an image has a twin that is only read (kk_tiled.h), and the descriptor has
+ * the same view of it at `twin`. Then the value is read as if nobody had asked,
+ * and the code is that of the same read of the twin. */
 static void
 lower_tex_residency(nir_builder *b, nir_tex_instr *tex, nir_deref_instr *deref,
                     unsigned plane_offset_B, struct lower_descriptors_ctx *ctx)
@@ -974,105 +962,33 @@ lower_tex_residency(nir_builder *b, nir_tex_instr *tex, nir_deref_instr *deref,
       return;
 
    b->cursor = nir_before_instr(&tex->instr);
-   nir_def *levels = nir_u2u32(b, load_resource_deref_desc(
-      b, 1, 16, deref, plane_offset_B + offsetof(struct kk_sampled_image_descriptor, residency_levels), ctx));
-   nir_def *addr = load_resource_addr(
+   const unsigned n = tex->def.num_components - 1;
+   nir_def *twin = load_resource_addr(
       b, 1, 64, deref,
       plane_offset_B + offsetof(struct kk_sampled_image_descriptor, residency_gpu_resource_id), ctx);
-
+   nir_push_if(b, nir_ine_imm(b, load_speculatable(b, 1, 64, twin, 8), 0));
+   nir_tex_instr *plain = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   plain->is_sparse = false;
+   plain->def.num_components = n;
+   nir_builder_instr_insert(b, &plain->instr);
+   nir_def *handle =
+      tex->is_shadow ? nir_load_depth_texture_kk(b, 1, 64, twin, .image_dim = tex->sampler_dim,
+                                                 .image_array = tex->is_array)
+                     : nir_load_texture_handle_kk(b, 1, 64, twin, .dest_type = tex->dest_type,
+                                                  .image_dim = tex->sampler_dim, .image_array = tex->is_array);
+   nir_tex_instr *codes = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   codes->src[nir_tex_instr_src_index(codes, nir_tex_src_texture_handle)].src = nir_src_for_ssa(handle);
+   nir_builder_instr_insert(b, &codes->instr);
+   nir_def *from_twin = nir_channel(b, &codes->def, n);
+   nir_push_else(b, NULL);
    nir_tex_instr *own = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
    nir_builder_instr_insert(b, &own->instr);
-   nir_push_if(b, nir_ine_imm(b, levels, 0));
-   nir_def *first = nir_iand_imm(b, levels, 0xff), *last = nir_ushr_imm(b, levels, 8);
-   nir_def *handle =
-      tex->is_shadow ? nir_load_depth_texture_kk(b, 1, 64, addr, .image_dim = tex->sampler_dim,
-                                                 .image_array = tex->is_array)
-                     : nir_load_texture_handle_kk(b, 1, 64, addr, .dest_type = tex->dest_type,
-                                                  .image_dim = tex->sampler_dim, .image_array = tex->is_array);
-   nir_tex_instr *again = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
-   const int h = nir_tex_instr_src_index(again, nir_tex_src_texture_handle);
-   again->src[h].src = nir_src_for_ssa(handle);
-   nir_def *lod = nir_get_tex_src(tex, nir_tex_src_lod);
-
-   switch (tex->op) {
-   case nir_texop_tg4: {
-      /* No level can be named. The four texels are those of a bilinear read
-       * of that level: read one by one, held to the edge. */
-      nir_def *uv = nir_get_tex_src(tex, nir_tex_src_coord);
-      if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
-         break;
-      nir_tex_instr *size_of = nir_tex_instr_create(b->shader, 2);
-      size_of->op = nir_texop_txs;
-      size_of->sampler_dim = tex->sampler_dim;
-      size_of->is_array = tex->is_array;
-      size_of->is_shadow = tex->is_shadow;
-      size_of->dest_type = nir_type_uint32;
-      size_of->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
-      size_of->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, first);
-      nir_def_init(&size_of->instr, &size_of->def, nir_tex_instr_dest_size(size_of), 32);
-      nir_builder_instr_insert(b, &size_of->instr);
-      nir_def *size = nir_trim_vector(b, &size_of->def, 2);
-      nir_def *at = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(
-         b, nir_fmul(b, nir_f2f32(b, nir_trim_vector(b, uv, 2)), nir_u2f32(b, size)), -0.5)));
-      nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
-      if (offset)
-         at = nir_iadd(b, at, nir_i2i32(b, nir_trim_vector(b, offset, 2)));
-      nir_def *missing = NULL;
-      for (unsigned i = 0; i < 4; i++) {
-         nir_def *p = nir_iadd(b, at, nir_imm_ivec2(b, i & 1, i >> 1));
-         p = nir_imax_imm(b, nir_imin(b, p, nir_iadd_imm(b, size, -1)), 0);
-         if (tex->is_array)
-            p = nir_vec3(b, nir_channel(b, p, 0), nir_channel(b, p, 1),
-                         nir_f2i32(b, nir_fround_even(b, nir_f2f32(b, nir_channel(b, uv, 2)))));
-         nir_tex_instr *one = nir_tex_instr_create(b->shader, 3);
-         one->op = nir_texop_txf;
-         one->sampler_dim = tex->sampler_dim;
-         one->is_array = tex->is_array;
-         one->is_sparse = true;
-         one->coord_components = p->num_components;
-         one->dest_type = tex->dest_type;
-         /* a depth texture's handle is of another kind */
-         one->is_shadow = tex->is_shadow;
-         one->is_new_style_shadow = tex->is_new_style_shadow;
-         one->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
-         one->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, p);
-         one->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, first);
-         nir_def_init(&one->instr, &one->def, nir_tex_instr_dest_size(one), tex->def.bit_size);
-         nir_builder_instr_insert(b, &one->instr);
-         nir_def *code = nir_channel(b, &one->def, one->def.num_components - 1);
-         missing = missing ? nir_ior(b, missing, code) : code;
-      }
-      finish_residency(b, &tex->def, &own->def, missing, ctx);
-      return;
-   }
-   case nir_texop_txf:
-      again->src[nir_tex_instr_src_index(again, nir_tex_src_lod)].src =
-         nir_src_for_ssa(nir_iadd(b, nir_u2u32(b, lod), first));
-      break;
-   case nir_texop_txl:
-      again->src[nir_tex_instr_src_index(again, nir_tex_src_lod)].src = nir_src_for_ssa(
-         nir_fmin(b, nir_fadd(b, nir_fmax_imm(b, nir_f2f32(b, lod), 0.0), nir_u2f32(b, first)),
-                  nir_u2f32(b, last)));
-      break;
-   default: {
-      /* The level comes from derivatives, which count from the image's own
-       * size: held to the view's first here, but not to its last. */
-      const int m = nir_tex_instr_src_index(again, nir_tex_src_min_lod);
-      nir_def *least = nir_u2f32(b, first);
-      if (m >= 0) {
-         least = nir_fadd(b, nir_fmax_imm(b, nir_f2f32(b, tex->src[m].src.ssa), 0.0), least);
-         again->src[m].src = nir_src_for_ssa(least);
-      } else {
-         nir_builder_instr_insert(b, &again->instr);
-         nir_tex_instr_add_src(again, nir_tex_src_min_lod, least);
-         finish_residency(b, &tex->def, &own->def, nir_channel(b, &again->def, again->def.num_components - 1), ctx);
-         return;
-      }
-      break;
-   }
-   }
-   nir_builder_instr_insert(b, &again->instr);
-   finish_residency(b, &tex->def, &own->def, nir_channel(b, &again->def, again->def.num_components - 1), ctx);
+   nir_def *value = nir_trim_vector(b, &own->def, n), *code = nir_channel(b, &own->def, n);
+   nir_pop_if(b, NULL);
+   value = nir_if_phi(b, &plain->def, value);
+   code = nir_if_phi(b, from_twin, code);
+   replace_sparse(b, &tex->def, value, code);
+   ctx->added_control_flow = true;
 }
 
 static void
@@ -1080,31 +996,38 @@ lower_image_residency(nir_builder *b, nir_intrinsic_instr *intr, nir_def *resour
                       nir_alu_type type, struct lower_descriptors_ctx *ctx)
 {
    b->cursor = nir_before_instr(&intr->instr);
+   const unsigned n = intr->def.num_components - 1;
+   nir_intrinsic_instr *plain = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+   plain->intrinsic = nir_intrinsic_bindless_image_load;
+   plain->num_components = plain->def.num_components = n;
    if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
       nir_def *x = nir_u2u32(b, nir_channel(b, intr->src[1].ssa, 0));
       nir_def *code = texel_buffer_residency(b, resource_addr, x, intr->def.bit_size, ctx);
-      nir_intrinsic_instr *plain = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
-      plain->intrinsic = nir_intrinsic_bindless_image_load;
-      plain->def.num_components = --plain->num_components;
       nir_builder_instr_insert(b, &plain->instr);
       replace_sparse(b, &intr->def, &plain->def, code);
       return;
    }
+   nir_def *twin =
+      nir_iadd_imm(b, resource_addr, offsetof(struct kk_storage_image_descriptor, residency_gpu_resource_id));
+   nir_push_if(b, nir_ine_imm(b, load_speculatable(b, 1, 64, twin, 8), 0));
+   nir_builder_instr_insert(b, &plain->instr);
+   nir_def *handle = nir_load_texture_handle_kk(
+      b, 1, 64, twin, .dest_type = type, .image_dim = nir_intrinsic_image_dim(intr),
+      .image_array = nir_intrinsic_image_array(intr), .access = ACCESS_NON_WRITEABLE,
+      .flags = msl_convert_access_flag(ACCESS_NON_WRITEABLE));
+   nir_intrinsic_instr *codes = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+   codes->src[0] = nir_src_for_ssa(handle);
+   nir_builder_instr_insert(b, &codes->instr);
+   nir_def *from_twin = nir_channel(b, &codes->def, n);
+   nir_push_else(b, NULL);
    nir_intrinsic_instr *own = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
    nir_builder_instr_insert(b, &own->instr);
-   nir_def *level = load_speculatable(
-      b, 1, 32, nir_iadd_imm(b, resource_addr, offsetof(struct kk_storage_image_descriptor, residency_level)), 4);
-   nir_push_if(b, nir_ine_imm(b, level, 0));
-   nir_def *handle = nir_load_texture_handle_kk(
-      b, 1, 64,
-      nir_iadd_imm(b, resource_addr, offsetof(struct kk_storage_image_descriptor, residency_gpu_resource_id)),
-      .dest_type = type, .image_dim = nir_intrinsic_image_dim(intr), .image_array = nir_intrinsic_image_array(intr),
-      .access = ACCESS_NON_WRITEABLE, .flags = msl_convert_access_flag(ACCESS_NON_WRITEABLE));
-   nir_intrinsic_instr *again = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
-   again->src[0] = nir_src_for_ssa(handle);
-   again->src[3] = nir_src_for_ssa(nir_u2uN(b, level, intr->src[3].ssa->bit_size));
-   nir_builder_instr_insert(b, &again->instr);
-   finish_residency(b, &intr->def, &own->def, nir_channel(b, &again->def, again->def.num_components - 1), ctx);
+   nir_def *value = nir_trim_vector(b, &own->def, n), *code = nir_channel(b, &own->def, n);
+   nir_pop_if(b, NULL);
+   value = nir_if_phi(b, &plain->def, value);
+   code = nir_if_phi(b, from_twin, code);
+   replace_sparse(b, &intr->def, value, code);
+   ctx->added_control_flow = true;
 }
 #endif
 

@@ -67,8 +67,9 @@ kk_tiled_image_supported(const struct kk_physical_device *pdev, VkFormat format,
 {
    if (!pdev->tiled || type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
        samples != VK_SAMPLE_COUNT_1_BIT || kk_format_is_r64_integer(format) ||
-       (flags & (VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
-                 VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) ||
+       (flags & (VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_PROTECTED_BIT)) ||
+       ((flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
+        !vk_format_is_block_compressed(format)) ||
        (usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)))
       return false;
    if (!kk_tiled_format_properties(format).aspectMask)
@@ -80,8 +81,10 @@ kk_tiled_image_supported(const struct kk_physical_device *pdev, VkFormat format,
 VkResult
 kk_tiled_image_init(struct kk_device *dev, struct kk_image *image)
 {
-   const struct kk_image_layout *layout = &image->planes[0].layout;
+   struct kk_image_layout *layout = &image->planes[0].layout;
    struct kosm_tiled_layout is;
+   if (image->vk.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) /* the views write */
+      layout->usage &= ~(MTL_TEXTURE_USAGE_SHADER_WRITE | MTL_TEXTURE_USAGE_SHADER_ATOMIC);
    if (image->plane_count != 1 || layout->linear ||
        !kosm_tiled_layout_query(dev->mtl_handle, layout, &is))
       return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED, "no tiled texture of this form");
@@ -110,6 +113,41 @@ kk_tiled_image_init(struct kk_device *dev, struct kk_image *image)
    return VK_SUCCESS;
 }
 
+static VkResult
+create_codes(struct kk_device *dev, struct kk_image *image, const struct kk_image_layout *layout)
+{
+   if (!(layout->usage & MTL_TEXTURE_USAGE_SHADER_WRITE))
+      return VK_SUCCESS;
+   image->tiles->codes = kosm_tiled_texture_codes(dev->mtl_handle, layout);
+   return image->tiles->codes ? VK_SUCCESS : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+
+/* Metal has no view of a compressed texture in another kind of format, but a
+ * tiled texture of the blocks can have the same tiles (kosm_tiles.h,
+ * KOSM_TEXTURE_BLOCKS). Both have the bytes of a tile in the same order as long as
+ * every tile is full: 324 sizes tried on an M6 for blocks of 8 and of 16 bytes.
+ * With a tile that sticks out over the edge, or in a mip tail, the order is
+ * another one, so those are refused. */
+static VkResult
+create_blocks(struct kk_device *dev, struct kk_image *image)
+{
+   struct kk_image_tiles *t = image->tiles;
+   if (image->vk.extent.width % t->tile_w || image->vk.extent.height % t->tile_h ||
+       image->vk.mip_levels != 1)
+      return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "views of the blocks of a sparse image with a tile that is not full");
+   struct kk_image_layout layout = image->planes[0].layout;
+   layout.width_px /= vk_format_get_blockwidth(image->vk.format);
+   layout.height_px /= vk_format_get_blockheight(image->vk.format);
+   layout.format.pipe = vk_format_get_blocksize(image->vk.format) == 8 ? PIPE_FORMAT_R32G32_UINT
+                                                                       : PIPE_FORMAT_R32G32B32A32_UINT;
+   layout.format.mtl = kk_get_va_format(layout.format.pipe)->mtl_pixel_format;
+   layout.usage |= MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_SHADER_WRITE |
+                   MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
+   t->blocks = kosm_tiled_texture_of_blocks(dev->mtl_handle, &layout);
+   return t->blocks ? create_codes(dev, image, &layout) : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+
 VkResult
 kk_tiled_image_create(struct kk_device *dev, struct kk_image *image)
 {
@@ -119,7 +157,9 @@ kk_tiled_image_create(struct kk_device *dev, struct kk_image *image)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    if (image->vk.base.object_name)
       mtl_resource_set_label(plane->mtl_handle, image->vk.base.object_name);
-   return VK_SUCCESS;
+   if (image->vk.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
+      return create_blocks(dev, image);
+   return create_codes(dev, image, &plane->layout);
 }
 
 uint64_t
@@ -201,6 +241,22 @@ bind_box(struct bind *b, const struct kosm_tiles_box *box, VkDeviceMemory memory
    return VK_SUCCESS;
 }
 
+/* The same tiles of an image, and of the textures of its blocks. */
+static VkResult
+bind_image_tiles(struct bind *b, const struct kk_image *image, struct kosm_tiles_box box,
+                 VkDeviceMemory memory, uint64_t offset)
+{
+   box.texture = image->planes[0].mtl_handle;
+   VkResult result = bind_box(b, &box, memory, offset);
+   mtl_texture *more[2] = {image->tiles->blocks, image->tiles->codes};
+   for (uint32_t i = 0; i < 2 && result == VK_SUCCESS; i++) {
+      box.texture = more[i];
+      if (box.texture)
+         result = bind_box(b, &box, memory, offset);
+   }
+   return result;
+}
+
 /* Tiles by their number, from any to any: whole rows as one box. */
 static VkResult
 bind_numbers(struct bind *b, const struct kk_image *image, uint64_t n, uint64_t count,
@@ -215,11 +271,11 @@ bind_numbers(struct bind *b, const struct kk_image *image, uint64_t n, uint64_t 
          l--;
       const uint32_t at = in - t->first[l], x = at % t->w[l], y = at / t->w[l];
       struct kosm_tiles_box box = {
-         .texture = image->planes[0].mtl_handle, .level = l, .slice = layer, .x = x, .y = y,
+         .level = l, .slice = layer, .x = x, .y = y,
          .width = (uint32_t)MIN2(count, t->w[l] - x), .height = 1};
       if (x == 0 && count >= t->w[l])
          box.height = (uint32_t)MIN2(count / t->w[l], t->h[l] - y);
-      const VkResult result = bind_box(b, &box, memory, offset);
+      const VkResult result = bind_image_tiles(b, image, box, memory, offset);
       if (result != VK_SUCCESS)
          return result;
       const uint32_t done = box.width * box.height;
@@ -278,14 +334,14 @@ bind_image_box(struct bind *b, const struct kk_image *image, const VkSparseImage
        !i->extent.height || i->offset.x % t->tile_w || i->offset.y % t->tile_h)
       return vk_queue_set_lost(&b->queue->vk, "invalid sparse image binding");
    const struct kosm_tiles_box box = {
-      .texture = image->planes[0].mtl_handle, .level = l, .slice = layer,
+      .level = l, .slice = layer,
       .x = i->offset.x / t->tile_w, .y = i->offset.y / t->tile_h,
       .width = DIV_ROUND_UP(i->extent.width, t->tile_w),
       .height = DIV_ROUND_UP(i->extent.height, t->tile_h)};
    if (box.x >= t->w[l] || box.width > t->w[l] - box.x || box.y >= t->h[l] ||
        box.height > t->h[l] - box.y)
       return vk_queue_set_lost(&b->queue->vk, "sparse binding outside its image");
-   return bind_box(b, &box, i->memory, i->memoryOffset);
+   return bind_image_tiles(b, image, box, i->memory, i->memoryOffset);
 }
 
 VkResult
