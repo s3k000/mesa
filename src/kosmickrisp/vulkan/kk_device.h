@@ -136,13 +136,13 @@ struct kk_device {
 
 #if KK_RAY_QUERY && KK_AIR
    /* Lazy-compiled 1-thread prep kernel for vkCmdTraceRaysIndirectKHR and
-    * per-device monotonic IDs for RT pipeline stages & cookies. A stage with
-    * the code of an earlier one gets its ID (kk_rt_shader_id). */
+    * the IDs of RT pipeline stages, which come from their code, and pipeline
+    * cookies, which count up. */
    struct {
       simple_mtx_t lock;
       mtl_compute_pipeline_state *indirect_prep;
       bool indirect_prep_tried;
-      uint32_t next_shader_id;
+      struct set *shader_ids; /* given out: uint32_t, under lock */
       struct hash_table *shaders; /* struct kk_rt_known_shader, under lock */
       uint32_t next_pipeline_cookie;
    } rt;

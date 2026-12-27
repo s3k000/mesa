@@ -20,6 +20,7 @@
 #include "compiler/nir/nir_serialize.h"
 #include "util/hash_table.h"
 #include "util/mesa-blake3.h"
+#include "util/set.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 
@@ -35,7 +36,7 @@ kk_rt_device_init(struct kk_device *dev)
    simple_mtx_init(&dev->rt.lock, mtx_plain);
    dev->rt.indirect_prep = NULL;
    dev->rt.indirect_prep_tried = false;
-   dev->rt.next_shader_id = KK_RT_SHADER_ID_FIRST - 1u;
+   dev->rt.shader_ids = NULL;
    dev->rt.shaders = NULL;
    dev->rt.next_pipeline_cookie = 0u;
 }
@@ -49,6 +50,7 @@ kk_rt_device_finish(struct kk_device *dev)
    }
    dev->rt.indirect_prep_tried = false;
    _mesa_hash_table_destroy(dev->rt.shaders, NULL); /* and its contents */
+   _mesa_set_destroy(dev->rt.shader_ids, NULL);
    simple_mtx_destroy(&dev->rt.lock);
 }
 
@@ -64,7 +66,41 @@ known_shader_equal(const void *a, const void *b)
    return memcmp(a, b, sizeof(((struct kk_rt_known_shader *)0)->key)) == 0;
 }
 
-/* Finds the shader by what it does, or gives it the next ID. */
+static void *
+shader_id_key(uint32_t id)
+{
+   return (void *)(uintptr_t)id;
+}
+
+/* Gives out `count` IDs in a row and returns the first, or 0 without memory.
+ * They come from the shader's key and not from a counter: IDs are constants in
+ * the pipelines' code, and an engine that makes its shaders in many threads
+ * makes them in another order each time. The host's store of compiled pipelines
+ * would never know a pipeline again. */
+static uint32_t
+take_shader_ids(struct kk_device *dev, uint32_t start, uint32_t count)
+{
+   simple_mtx_assert_locked(&dev->rt.lock);
+   if (!dev->rt.shader_ids)
+      dev->rt.shader_ids = _mesa_pointer_set_create(NULL);
+   if (!dev->rt.shader_ids)
+      return 0;
+
+   /* Below 2^31, clear of the IDs with a meaning of their own */
+   for (;; start = start * 0x9e3779b1u + 1u) {
+      const uint32_t first = (start & 0x3fffffffu) + KK_RT_SHADER_ID_FIRST;
+      bool taken = false;
+      for (uint32_t i = 0; i < count && !taken; i++)
+         taken = _mesa_set_search(dev->rt.shader_ids, shader_id_key(first + i));
+      if (taken)
+         continue;
+      for (uint32_t i = 0; i < count; i++)
+         _mesa_set_add(dev->rt.shader_ids, shader_id_key(first + i));
+      return first;
+   }
+}
+
+/* Finds the shader by what it does, or gives it an ID. */
 static struct kk_rt_known_shader *
 kk_rt_know_shader(struct kk_device *dev, const nir_shader *nir,
                   const struct vk_pipeline_robustness_state *rs)
@@ -95,9 +131,16 @@ kk_rt_know_shader(struct kk_device *dev, const nir_shader *nir,
       if (e) {
          known = e->data;
       } else if ((known = rzalloc(dev->rt.shaders, struct kk_rt_known_shader))) {
+         uint32_t words[2];
          memcpy(known->key, key, sizeof(key));
-         known->id = p_atomic_inc_return(&dev->rt.next_shader_id);
-         _mesa_hash_table_insert(dev->rt.shaders, known->key, known);
+         memcpy(words, key, sizeof(words));
+         known->id = take_shader_ids(dev, words[1], 1);
+         if (known->id) {
+            _mesa_hash_table_insert(dev->rt.shaders, known->key, known);
+         } else {
+            ralloc_free(known);
+            known = NULL;
+         }
       }
    }
    simple_mtx_unlock(&dev->rt.lock);
@@ -110,9 +153,10 @@ kk_rt_resume_ids(struct kk_device *dev, struct kk_rt_known_shader *known,
 {
    simple_mtx_lock(&dev->rt.lock);
    if (known->resume_count != count) {
-      known->first_resume_id =
-         p_atomic_add_return(&dev->rt.next_shader_id, count) - count + 1u;
-      known->resume_count = count;
+      uint32_t words[3];
+      memcpy(words, known->key, sizeof(words));
+      known->first_resume_id = take_shader_ids(dev, words[2] + count, count);
+      known->resume_count = known->first_resume_id ? count : 0;
    }
    const uint32_t first = known->first_resume_id;
    simple_mtx_unlock(&dev->rt.lock);

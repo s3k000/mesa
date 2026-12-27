@@ -2252,6 +2252,39 @@ count_instrs(nir_shader *nir)
    return count;
 }
 
+struct stage_order {
+   uint32_t id, index;
+};
+
+static int
+cmp_stage_order(const void *a, const void *b)
+{
+   const struct stage_order *x = a, *y = b;
+   if (x->id != y->id)
+      return x->id < y->id ? -1 : 1;
+   return x->index < y->index ? -1 : x->index > y->index;
+}
+
+/* The stages in the order of their IDs, so that a pipeline has the same code
+ * in whatever order the program names its shaders. The first of several with
+ * one ID stays the first. */
+static uint32_t *
+stages_by_id(void *mem_ctx, const struct kk_rt_pipeline *pipeline)
+{
+   const uint32_t count = pipeline->stage_count;
+   struct stage_order *sorted =
+      ralloc_array(mem_ctx, struct stage_order, MAX2(count, 1u));
+   uint32_t *order = ralloc_array(mem_ctx, uint32_t, MAX2(count, 1u));
+   if (!sorted || !order)
+      return NULL;
+   for (uint32_t i = 0; i < count; i++)
+      sorted[i] = (struct stage_order){pipeline->stages[i].shader_id, i};
+   qsort(sorted, count, sizeof(*sorted), cmp_stage_order);
+   for (uint32_t i = 0; i < count; i++)
+      order[i] = sorted[i].index;
+   return order;
+}
+
 static VkResult
 build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                   const struct vk_pipeline_layout *layout,
@@ -2341,8 +2374,17 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
 
    void *tmp_ctx = ralloc_context(NULL);
 
+   uint32_t *order = stages_by_id(tmp_ctx, pipeline);
+   if (!order) {
+      uber_ctx_finish(&ctx);
+      ralloc_free(tmp_ctx);
+      ralloc_free(ctx.uber);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    /* Pass 1: AnyHit stages (must be ready before Intersection lowering). */
-   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+   for (uint32_t n = 0; n < pipeline->stage_count; n++) {
+      const uint32_t i = order[n];
       struct kk_rt_stage *st = &pipeline->stages[i];
       if (!st->nir || st->stage != MESA_SHADER_ANY_HIT)
          continue;
@@ -2398,7 +2440,8 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    }
 
    /* Pass 2: Intersection stages (may invoke AnyHit via reportIntersection). */
-   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+   for (uint32_t n = 0; n < pipeline->stage_count; n++) {
+      const uint32_t i = order[n];
       struct kk_rt_stage *st = &pipeline->stages[i];
       if (!st->nir || st->stage != MESA_SHADER_INTERSECTION)
          continue;
@@ -2461,12 +2504,12 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    nir_shader **lowered =
       rzalloc_array(tmp_ctx, nir_shader *, MAX2(pipeline->stage_count, 1u));
    for (uint32_t n = 0; n < pipeline->stage_count * rounds; n++) {
-      const uint32_t i = n % MAX2(pipeline->stage_count, 1u);
-      const uint32_t round = n / MAX2(pipeline->stage_count, 1u);
+      const uint32_t i = order[n % pipeline->stage_count];
+      const uint32_t round = n / pipeline->stage_count;
       const uint32_t level = rounds - 1u - round; /* 0 for ray generation */
       struct kk_rt_stage *st = &pipeline->stages[i];
 
-      if (i == 0 && ctx.inline_calls && level >= 1u &&
+      if (n % pipeline->stage_count == 0 && ctx.inline_calls && level >= 1u &&
           level <= ctx.inline_levels)
          ctx.level[level].traversal_fn = build_traversal_function(&ctx, level);
       if (!st->nir || st->stage == MESA_SHADER_ANY_HIT ||
@@ -2522,6 +2565,12 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
          const uint32_t first = kk_rt_resume_ids(dev, st->known, num_resumes);
+         if (!first) {
+            uber_ctx_finish(&ctx);
+            ralloc_free(tmp_ctx);
+            ralloc_free(ctx.uber);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
          for (uint32_t r = 0; r < num_resumes; r++) {
             resume_ids[r] = first + r;
             max_stage_stack = MAX2(max_stage_stack,

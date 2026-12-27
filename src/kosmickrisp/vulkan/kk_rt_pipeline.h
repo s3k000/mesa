@@ -185,7 +185,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
 #if KK_RAY_QUERY && KK_AIR
 void kk_rt_device_init(struct kk_device *dev);
 void kk_rt_device_finish(struct kk_device *dev);
-/* The ID of the first of `count` parts of a shader. */
+/* The ID of the first of `count` parts of a shader, 0 without memory. */
 uint32_t kk_rt_resume_ids(struct kk_device *dev, struct kk_rt_known_shader *known,
                           uint32_t count);
 
