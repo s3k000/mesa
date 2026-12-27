@@ -317,6 +317,40 @@ between(id<MTLDevice> device)
    return ok;
 }
 
+static NSUInteger
+files(const char *dir, NSString *name)
+{
+   NSUInteger n = 0;
+   for (NSString *f in [[NSFileManager defaultManager] enumeratorAtPath:[@(dir) stringByAppendingPathComponent:name]])
+      n += [f.pathExtension isEqual:@"mtl4archive"];
+   return n;
+}
+
+/* One pipeline is ready, and nothing more happens but a build that takes long. */
+static bool
+quiet(id<MTLDevice> device, const char *dir)
+{
+   P = with_store(device, dir, @"quiet.mtl4archive");
+   kosm_host_pipeline_save_ms = 300;
+   kosm_host_pipeline_test_hold_ms = 3000;
+   struct kosm_host_pipeline *slow = ask(true, 20);
+   usleep(100000);
+   kosm_host_pipeline_test_hold_ms = 0;
+   struct kosm_host_pipeline *pl = ask(false, 20);
+   kosm_host_pipeline_get(pl);
+   kosm_host_pipeline_release(pl);
+   usleep(1500000);
+   const bool early = kosm_host_pipeline_ready(slow);
+   const NSUInteger n = files(dir, @"quiet");
+   kosm_host_pipeline_release(slow);
+   kosm_host_pipelines_destroy(P);
+   kosm_host_pipeline_save_ms = 30000;
+   const bool ok = !early && n == 1;
+   printf("%s: %lu saves of 1 while only a long build goes on%s\n", ok ? "PASS" : "FAIL", (unsigned long)n,
+          early ? " (it was too short)" : "");
+   return ok;
+}
+
 /* Who waits for a large kernel raises it. */
 static bool
 raises(id<MTLDevice> device)
@@ -415,7 +449,8 @@ main(int argc, char **argv)
          for (unsigned i = 0; i < 2; i++)
             ok = (bool (*[])(id<MTLDevice>)){crowd, left}[i](device) && ok;
       if (!part || !strcmp(part, "store"))
-         ok = burst(device, dir) && ok;
+         for (unsigned i = 0; i < 2; i++)
+            ok = (bool (*[])(id<MTLDevice>, const char *)){burst, quiet}[i](device, dir) && ok;
       if (!part || !strcmp(part, "queue")) { /* last: it changes the queue's length */
          ok = queue(device, dir, @"queue.mtl4archive", 0, 2, 3) && ok;
          ok = queue(device, dir, @"bytes.mtl4archive", 700 << 10, 3, 3) && ok;

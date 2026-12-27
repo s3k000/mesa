@@ -173,7 +173,7 @@ struct kosm_host_pipelines {
    NSMutableArray<NSValue *> *large_held; /* pipelines that wait for a place */
    dispatch_semaphore_t slots;   /* builds of the queue in Metal's compiler */
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
-   dispatch_block_t delayed_save; /* owned and cancelled on save_queue */
+   dispatch_block_t delayed_save, timed_save; /* owned and cancelled on save_queue */
    dispatch_group_t inflight;    /* builds, archiver work and the stats timer */
    _Atomic uint32_t archive_pending;
    _Atomic uint64_t archive_bytes; /* of the large libraries among them */
@@ -193,7 +193,6 @@ struct kosm_host_pipelines {
    uint64_t compute_clock;
    struct compiler_gate gate;
    _Atomic uint64_t dirty;       /* builds since the last save */
-   uint64_t dirty_ns;            /* since when; on save_queue */
    _Atomic uint64_t generation;  /* bumps at each build end, for the save delay */
    _Atomic int pending;          /* builds and archiver builds not ended */
    struct {
@@ -1215,14 +1214,70 @@ save_later(struct kosm_host_pipelines *p)
                   p->save_queue, p->delayed_save);
 }
 
+/* Saves in kosm_host_pipeline_save_ms, also when nothing else happens until then: a burst can
+ * have builds of minutes. On save_queue, when the first pipeline since a save has come. */
+static void
+save_in_time(struct kosm_host_pipelines *p)
+{
+   if (p->timed_save)
+      dispatch_block_cancel(p->timed_save);
+   p->timed_save = dispatch_block_create(0, ^{
+      p->timed_save = nil;
+      save_now(p);
+      if (atomic_load(&p->dirty)) /* it failed */
+         save_in_time(p);
+   });
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kosm_host_pipeline_save_ms * NSEC_PER_MSEC),
+                  p->save_queue, p->timed_save);
+}
+
 /* Pipelines */
 
 /* The archiver builds what the builder built, one at a time, then a save
  * follows a few seconds after the last, or before that when a burst is long.
  * Metal's own cache on disk gives it what the builder's compiler made, in some
  * 10 ms also for a kernel that took a minute. Without that cache it is a second
- * compile, at QoS background and so on the slow cores.
- * Of a burst the queue takes only so many, of large kernels (large_bytes, their
+ * compile, at QoS background and so on the slow cores. */
+static void
+archive_one(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute, uint64_t large_bytes)
+{
+   @autoreleasepool {
+      if (kosm_host_pipeline_test_archive_ms)
+         usleep(kosm_host_pipeline_test_archive_ms * 1000u);
+      NSError *e = nil;
+      bool had = in_archives(p, d, compute);
+      id o = nil;
+      if (had) {
+         atomic_fetch_add(&p->st.archive_hits, 1);
+      } else if (ensure_archiver_locked(p)) {
+         MTL4CompilerTaskOptions *opts = copy_options(p);
+         const uint64_t t0 = now_ns();
+         o = compute
+            ? (id)[p->archiver newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d
+                                                 compilerTaskOptions:opts error:&e]
+            : (id)[p->archiver newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts
+                                                              error:&e];
+         const uint64_t took = now_ns() - t0;
+         if (took >= NSEC_PER_SEC)
+            fprintf(stderr, "kosm: a pipeline was compiled a second time for the store, in %.1f s: "
+                            "Metal's cache did not have it\n", took / 1e9);
+      }
+      if (o) {
+         if (!atomic_fetch_add(&p->dirty, 1))
+            save_in_time(p);
+         atomic_fetch_add(&p->st.archived, 1);
+      }
+      atomic_fetch_add(&p->generation, 1);
+      atomic_fetch_sub_explicit(&p->archive_pending, 1, memory_order_release);
+      atomic_fetch_sub(&p->archive_bytes, large_bytes);
+      bool last = atomic_fetch_sub(&p->pending, 1) == 1;
+      if (last)
+         save_later(p);
+      dispatch_group_leave(p->inflight);
+   }
+}
+
+/* Of a burst the archiver's queue takes only so many, of large kernels (large_bytes, their
  * library's, else 0) eight times that: these must not be lost to a crowd of
  * small ones. But it keeps their libraries, so they have a limit in bytes. */
 static void
@@ -1243,46 +1298,7 @@ archive_later(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool com
    }
    atomic_fetch_add(&p->pending, 1);
    dispatch_group_enter(p->inflight);
-   dispatch_async(p->save_queue, ^{
-      @autoreleasepool {
-         if (kosm_host_pipeline_test_archive_ms)
-            usleep(kosm_host_pipeline_test_archive_ms * 1000u);
-         NSError *e = nil;
-         bool had = in_archives(p, d, compute);
-         id o = nil;
-         if (had) {
-            atomic_fetch_add(&p->st.archive_hits, 1);
-         } else if (ensure_archiver_locked(p)) {
-            MTL4CompilerTaskOptions *opts = copy_options(p);
-            const uint64_t t0 = now_ns();
-            o = compute
-               ? (id)[p->archiver newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d
-                                                    compilerTaskOptions:opts error:&e]
-               : (id)[p->archiver newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts
-                                                                 error:&e];
-            const uint64_t took = now_ns() - t0;
-            if (took >= NSEC_PER_SEC)
-               fprintf(stderr, "kosm: a pipeline was compiled a second time for the store, in %.1f s: "
-                               "Metal's cache did not have it\n", took / 1e9);
-         }
-         if (o) {
-            if (!atomic_fetch_add(&p->dirty, 1))
-               p->dirty_ns = now_ns();
-            atomic_fetch_add(&p->st.archived, 1);
-         }
-         if (atomic_load(&p->dirty) && now_ns() - p->dirty_ns >= kosm_host_pipeline_save_ms * NSEC_PER_MSEC) {
-            save_now(p);
-            p->dirty_ns = now_ns(); /* also when it failed: not again at once */
-         }
-         atomic_fetch_add(&p->generation, 1);
-         atomic_fetch_sub_explicit(&p->archive_pending, 1, memory_order_release);
-         atomic_fetch_sub(&p->archive_bytes, large_bytes);
-         bool last = atomic_fetch_sub(&p->pending, 1) == 1;
-         dispatch_group_leave(p->inflight);
-         if (last)
-            save_later(p);
-      }
-   });
+   dispatch_async(p->save_queue, ^{ archive_one(p, d, compute, large_bytes); });
 }
 
 #include "kosm_host_pipeline_alone.h"
@@ -2057,7 +2073,9 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
    dispatch_sync(p->save_queue, ^{
       if (p->delayed_save)
          dispatch_block_cancel(p->delayed_save);
-      p->delayed_save = nil;
+      if (p->timed_save)
+         dispatch_block_cancel(p->timed_save);
+      p->delayed_save = p->timed_save = nil;
       save_now(p);
    });
    if (p->dump)
