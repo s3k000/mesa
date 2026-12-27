@@ -44,6 +44,7 @@ struct kk_air_state {
     * writes as a call on Metal's interpolant<T, P>. */
    bool interpolant[VARYING_SLOT_MAX];
    bool uses_slot[3];
+   bool interlock;
    const char *error;
 };
 
@@ -266,6 +267,10 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    case nir_intrinsic_load_sampler_handle_kk:
       state->uses_slot[1] = true;
+      return false;
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+      state->interlock = true;
       return false;
    case nir_intrinsic_store_clip_distance_kk: {
       unsigned base = nir_intrinsic_base(intr);
@@ -516,6 +521,11 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
       add_buffer(info, 1, 4096 * 8, "sampler_table");
    if (state.uses_slot[2])
       add_buffer(info, 2, 8, "per_draw");
+   if (state.interlock) {
+      add_buffer(info, 3, 4, "anchor");
+      info->bindings[info->num_bindings - 1].written = true;
+      info->bindings[info->num_bindings - 1].raster_order = true;
+   }
 
    if (!nir_to_air(nir, &options, info, &bitcode, &bitcode_size, NULL,
                    &error)) {

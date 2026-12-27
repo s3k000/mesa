@@ -302,6 +302,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_device_fault = KK_REMOTE,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_metal = true,
+      .EXT_fragment_shader_interlock = KK_AIR,
       /* Neither bridge of the guest can make a buffer over a program's own
        * pages (mtl_new_buffer_with_bytes_no_copy): the import failed with
        * VK_ERROR_INVALID_EXTERNAL_HANDLE. */
@@ -635,6 +636,12 @@ kk_get_device_features(
 
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,
+
+      /* VK_EXT_fragment_shader_interlock: pixel interlock is exact with one
+       * sample a pixel; with more, pipelines are refused unless
+       * KK_PIXEL_INTERLOCK_MSAA=1 (kk_nir_lower_interlock.c). */
+      .fragmentShaderSampleInterlock = KK_AIR,
+      .fragmentShaderPixelInterlock = KK_AIR,
 
       /* VK_EXT_device_fault */
       .deviceFaultEXT = supported_extensions->EXT_device_fault,

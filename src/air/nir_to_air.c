@@ -2470,6 +2470,21 @@ emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       air_call(ctx, name, air_type_void(ctx->m), args, 3);
 }
 
+/* The first access to a buffer of a raster order group waits for the earlier
+ * fragments of the pixel, the last lets the later ones go on. */
+static void
+emit_interlock(struct air_ctx *ctx)
+{
+   for (unsigned i = 0; i < ctx->info->num_bindings; i++) {
+      if (!ctx->info->bindings[i].raster_order)
+         continue;
+      air_build_load(&ctx->b, ctx->i32, arg(ctx, ctx->binding_arg[i]), 4)
+         ->instr.is_volatile = true;
+      return;
+   }
+   fail(ctx, "an interlock without a buffer of a raster order group");
+}
+
 static bool
 is_mask_constant64(nir_scalar s)
 {
@@ -3257,6 +3272,11 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_bindless_image_atomic_swap:
    case nir_intrinsic_bindless_image_fence_kk:
       emit_image(ctx, intr);
+      break;
+
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+      emit_interlock(ctx);
       break;
 
    case nir_intrinsic_load_buffer_ptr_kk:
@@ -4829,6 +4849,8 @@ add_system_values(struct air_ctx *ctx)
       if (!need[i])
          continue;
       md_add_string(ctx, &md, air_sysvals[i].word);
+      if (i == AIR_SYSVAL_SAMPLE_MASK_IN && ctx->nir->info.fs.post_depth_coverage)
+         md_add_string(ctx, &md, "air.post_depth_coverage");
       if (i == AIR_SYSVAL_POSITION) {
          md_add_string(ctx, &md, "air.center");
          md_add_string(ctx, &md, "air.no_perspective");
@@ -4965,6 +4987,10 @@ add_bindings(struct air_ctx *ctx)
                        binding->written ? "air.read_write" : "air.read");
          md_add_string(ctx, &md, "air.address_space");
          md_add_i32(ctx, &md, address_space);
+         if (binding->raster_order) {
+            md_add_string(ctx, &md, "air.raster_order_group");
+            md_add_i32(ctx, &md, 0);
+         }
          if (members) {
             md_add_string(ctx, &md, "air.struct_type_info");
             md_add(&md, members);
@@ -5393,6 +5419,8 @@ emit_module_metadata(struct air_ctx *ctx)
                                 md_i32(ctx, options->max_mesh_workgroups)};
       function[n++] = md_node(ctx, limit, ARRAY_SIZE(limit));
    }
+   if (ctx->nir->info.stage == MESA_SHADER_FRAGMENT && ctx->nir->info.fs.early_fragment_tests)
+      function[n++] = md_string(ctx, "early_fragment_tests");
    md_named(ctx,
             ctx->nir->info.stage == MESA_SHADER_VERTEX     ? "air.vertex"
             : ctx->nir->info.stage == MESA_SHADER_TASK ? "air.object"

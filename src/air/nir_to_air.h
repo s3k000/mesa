@@ -73,6 +73,8 @@ struct air_binding {
     * storage buffer, which the shader may write. */
    uint32_t size;
    bool written;
+   /* Raster order group 0: what begin_ and end_invocation_interlock read. */
+   bool raster_order;
    bool acceleration_structure;
    /* A buffer that holds Vulkan's push constants. It has no set and no
     * binding: the caller binds a buffer with the constants in it. */

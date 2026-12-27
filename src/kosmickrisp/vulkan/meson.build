@@ -118,6 +118,7 @@ kk_files = files(
   'kk_nir_lower_denorm_flush.c',
   'kk_nir_lower_descriptors.c',
   'kk_nir_lower_image_view_min_lod.c',
+  'kk_nir_lower_interlock.c',
   'kk_nir_lower_mesh_distances.c',
   'kk_nir_mesh_grid.c',
   'kk_nir_statistics.c',

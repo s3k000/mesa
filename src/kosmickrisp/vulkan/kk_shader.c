@@ -184,6 +184,8 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    struct kk_instance *instance = kk_physical_device_instance(pdev);
 
    NIR_PASS(_, nir, kk_nir_lower_denorm_flush);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, kk_nir_fence_interlock);
 
    /* Gather info before preprocess_nir but after some general lowering, so
     * inputs_read and system_values_read are accurately set.
@@ -836,6 +838,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
    nir->info.fs.uses_sample_shading |=
       state->ms && state->ms->sample_shading_enable;
 
+   /* Blending in the shader sets it too, which is not the program's wish. */
+   const bool per_sample = nir->info.fs.uses_sample_shading;
+
    /* Must be lowered before blending */
    if (state->ms) {
       NIR_PASS(_, nir, msl_nir_lower_multisample_alpha,
@@ -926,6 +931,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
       if (!ms_bug_present)
          NIR_PASS(_, nir, msl_disable_triangle_merge);
    }
+
+   if (!per_sample && state->ms && state->ms->rasterization_samples > 1)
+      NIR_PASS(_, nir, kk_nir_write_once_a_pixel);
 
    /* KK_WORKAROUND_5 */
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(5)))
@@ -1921,6 +1929,19 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   /* The one thing an ordered shader can ask for that Metal does not do
+    * (kk_nir_lower_interlock.c): it would run, with the wrong order in a few
+    * pixels where triangles meet. */
+   if (stage == MESA_SHADER_FRAGMENT && state && state->ms && state->ms->rasterization_samples > 1 &&
+       (nir->info.fs.pixel_interlock_ordered || nir->info.fs.pixel_interlock_unordered) &&
+       !debug_get_bool_option("KK_PIXEL_INTERLOCK_MSAA", false)) {
+      mesa_loge("kk: refused: a fragment shader with pixel interlock and %u samples a pixel; Metal orders by "
+                "sample. KK_PIXEL_INTERLOCK_MSAA=1 runs it all the same.",
+                state->ms->rasterization_samples);
+      ralloc_free(nir);
+      kk_shader_destroy(&dev->vk, shader, pAllocator);
+      return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   }
 #if KK_REMOTE && KK_AIR
    if (stage == MESA_SHADER_MESH && !prev_stage &&
        !kk_build_mesh_dispatch_object(shader, nir)) {
