@@ -506,6 +506,19 @@ tt_parents(void)
       tt_place_buffer(151, 150, 0, 65536);
       tt_place_buffer(152, 150, 65536, 65536);
       tt_holds(heap, 3, "a heap with two buffers");
+      /* every option a buffer may ask for, the cache mode that no heap has too */
+      static const uint32_t options[] = {0, 1, 0x20, 0x21, 0x100, 0x101, 0x120, 0x121};
+      for (uint32_t i = 0; i < 8; i++) {
+         const struct kosm_create_buffer o = {
+            .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER, KOSM_WORDS(o), 0), .id = 160 + i, .serial = 160 + i, .heap_id = 150,
+            .offset = kosm_u64_make(131072), .size = kosm_u64_make(65536), .options = options[i]};
+         rput(MD_CTX, &o, sizeof(o));
+         if (!tt_obj(160 + i, KH_BUFFER)->mtl)
+            fail("tiles: no buffer in a heap with one of the options");
+         tt_destroy(160 + i);
+      }
+      tt_mac_bytes();
+      tt_holds(heap, 3, "a heap with two buffers again");
       tt_destroy(150);
       tt_mac_bytes(); /* graves are looked at */
       tt_holds(heap, 2, "a destroyed heap with two buffers");

@@ -72,6 +72,7 @@ to_copy(bool out, uint32_t texture, uint32_t slice, uint32_t level, uint32_t x, 
 static void
 tt_buried(void)
 {
+   ctx_consumed(MD_CTX); /* before that nothing is buried yet */
    for (uint32_t i = 0; i < 2000 && atomic_load(&md_ctx->has_graves); i++) {
       tt_queue = i % 2;
       tt_map1(TT_BUFFER, 0, 0, 0, 1);

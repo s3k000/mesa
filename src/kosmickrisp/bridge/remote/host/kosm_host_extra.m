@@ -652,9 +652,10 @@ kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,
    @autoreleasepool {
       if (heap) {
          id<MTLHeap> h = (id<MTLHeap>)heap;
+         /* The cache mode is the heap's, whatever the guest asks for: Metal ends the
+          * process at a buffer that has another one. */
          MTLResourceOptions o = (h.resourceOptions & ~(MTLResourceOptions)MTLResourceHazardTrackingModeMask) |
-                                MTLResourceHazardTrackingModeUntracked |
-                                (options & MTLResourceCPUCacheModeWriteCombined);
+                                MTLResourceHazardTrackingModeUntracked;
          return [h newBufferWithLength:size options:o offset:offset];
       }
       id<MTLDevice> dev = (id<MTLDevice>)device;
