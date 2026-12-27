@@ -15,7 +15,7 @@
  *  - an encode thread calls kosm_host_pipeline_get() at the first draw or
  *    dispatch that names the pipeline; only that thread waits, only for that
  *    one pipeline, and a build still in the queue then starts at once at
- *    QoS user-initiated;
+ *    QoS user-initiated. A large kernel already in the compiler is raised;
  *  - the archive is opened once in kosm_host_pipelines_create() and saved in
  *    the background (and at destroy).
  *
@@ -166,6 +166,7 @@ struct kosm_host_pipeline_stats {
    uint64_t archive_hits;       /* built pipelines an opened archive had */
    uint64_t archived;           /* built pipelines none had: into this process's */
    uint64_t again;              /* builds done a second time, after a crash of the compiler */
+   uint64_t raised;             /* large builds already with the compiler that a waiter raised */
 };
 /* Set only by the harness (kosm_host_pipeline_alone.h). */
 extern _Atomic uint32_t kosm_host_pipeline_test_crashes;

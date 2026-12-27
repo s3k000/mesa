@@ -38,6 +38,24 @@ The test checks both archive hits and newly archived pipelines. It makes
 no assumption about the time taken by the Metal compiler. The subprocess
 timeouts bound failures if the helper hangs.
 
+## Waits for a pipeline
+
+`waits.m` checks that a wait raises the build of a large kernel, once, and
+nothing else does: with several who wait, one who gives up, a build done
+again after a crash of the compiler, and waits at any moment. It only
+compiles. The command line tools are enough, no Xcode is needed. Run it
+with `-fsanitize=thread`, too:
+
+```sh
+H=src/kosmickrisp/bridge/remote/host
+clang -std=gnu11 -O1 -Wall -fobjc-arc -Wno-unguarded-availability-new -Iinclude -Isrc \
+  -Isrc/kosmickrisp -Isrc/kosmickrisp/bridge -I"$H" "$H/kosm_host_pipeline.m" "$H/tests/waits.m" \
+  -framework Foundation -framework Metal -o waits && ./waits
+```
+
+It does not check that the compiler becomes faster: `ps -M` shows the
+priority of its busy thread, 20 before and 31 after the wait.
+
 ## Output merger logic operations
 
 From the repository root on a Metal 4 Mac, run
