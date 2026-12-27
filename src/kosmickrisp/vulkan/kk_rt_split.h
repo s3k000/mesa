@@ -73,14 +73,18 @@ struct kk_rt_cut {
    struct kk_rt_split *split;
    uint32_t *found; /* what the step writes at its end: 0 until then */
    uint32_t *place; /* in the next part, for the kernel */
+   mtl_compute_pipeline_state *idle; /* any kernel, for a launch of nothing */
 };
 /* Cuts the command buffer. NULL without memory. */
 struct kk_rt_cut *kk_rt_cut_add(struct kk_cmd_buffer *cmd,
-                                struct kk_rt_split *split, uint32_t *found);
-/* With the part before it committed: puts the kernel in its place. Waits until
- * the step has run, or the kernel of all shaders is ready, or the device is
- * lost. False when there is no kernel to be had. */
-bool kk_rt_cut_close(struct kk_device *dev, const struct kk_rt_cut *cut);
+                                struct kk_rt_split *split, uint32_t *found,
+                                mtl_compute_pipeline_state *idle);
+/* With the part before it committed as the queue's last commit: puts the kernel
+ * in its place. Waits until the step has said which one, or the kernel of all
+ * shaders is ready. Without an answer it takes the latter, and the helper waits
+ * for it. False when the device is lost or there is no kernel to be had. */
+bool kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
+                     const struct kk_rt_cut *cut);
 void kk_rt_cuts_forget(struct kk_cmd_buffer *cmd, bool finish);
 /* When ray tracing work is submitted: takes over what launches found */
 void kk_rt_split_heed(struct kk_device *dev);

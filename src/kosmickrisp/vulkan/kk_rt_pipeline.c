@@ -1128,7 +1128,8 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .tables_addr = tables_addr,
       .params_out_addr = tables_addr ? params_ptr.gpu : 0u,
       .thread_per_slot = pipeline->inline_calls ? 1u : 0u,
-      .record_addr = tables ? tables[0].addr : 0u,
+      .record_addr =
+         tables && tables[0].size >= KK_RT_HANDLE_SIZE ? tables[0].addr : 0u,
       .seen_addr = set.seen_addr,
    };
    typed_memcpy(prep_args.tries, set.tries, KK_RT_TRIES);
@@ -1159,7 +1160,7 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    mtl_dispatch_threads(encoder, one, one);
    struct kk_rt_cut *cut = NULL;
    if (open) {
-      cut = kk_rt_cut_add(cmd, pipeline->split, found.cpu);
+      cut = kk_rt_cut_add(cmd, pipeline->split, found.cpu, prep_pso);
       if (!cut) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;

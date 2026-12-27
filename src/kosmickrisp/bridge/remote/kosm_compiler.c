@@ -194,12 +194,14 @@ kosm_device_tells_ready(mtl_device *device)
    return (dev->caps->features2 & KOSM_FEATURE2_PIPELINE_READY) != 0;
 }
 
-bool
-kosm_compute_pipeline_is_ready(mtl_compute_pipeline_state *state_handle)
+enum kosm_pipeline_state
+kosm_compute_pipeline_state(mtl_compute_pipeline_state *state_handle)
 {
    const struct kosm_named *p = state_handle;
-   return p->serial &&
-          LOAD_ACQ(&p->dev->k.values[p->h.id].serial) == p->serial;
+   const struct kosm_value_slot *slot = &p->dev->k.values[p->h.id];
+   if (!p->serial || LOAD_ACQ(&slot->serial) != p->serial)
+      return KOSM_PIPELINE_BUILDING;
+   return slot->status ? KOSM_PIPELINE_REFUSED : KOSM_PIPELINE_BUILT;
 }
 
 /* --- render pipelines ---------------------------------------------------- */

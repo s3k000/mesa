@@ -3112,13 +3112,17 @@ copy_indirect_tables(nir_builder *b, nir_def *tables_addr, nir_def *params_addr)
  * a bounded Metal indirect threadgroup count {groups_x, 1, 1} or {0, 0, 0}. */
 /* Looks at the ray generation shader's record and gives the launch to the one
  * kernel that was made for it, if that is among the tries. Returns the command
- * for the kernel of all shaders. */
+ * for the kernel of all shaders. A launch of nothing has no record that may be
+ * read, and one whose record is none of ours runs nothing (emit_sbt_lookup). */
 static nir_def *
 choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
               nir_def *out_addr, nir_def *command)
 {
    static_assert(offsetof(VkTraceRaysIndirectCommand2KHR,
-                          raygenShaderRecordAddress) == 0, "read below");
+                          raygenShaderRecordAddress) == 0 &&
+                    offsetof(VkTraceRaysIndirectCommand2KHR,
+                             raygenShaderRecordSize) == 8,
+                 "read below");
    static_assert(offsetof(struct kk_rt_group_handle, magic) == 0 &&
                     offsetof(struct kk_rt_group_handle, general_or_chit_id) == 4,
                  "read below");
@@ -3129,23 +3133,31 @@ choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
                    offsetof(struct kk_rt_indirect_prep_args, member)),         \
       .align_mul = bits / 8)
    nir_def *given = ARG(record_addr, 64);
+   nir_def *nobody = nir_imm_int(b, 0);
+   nir_def *nowhere = nir_imm_int64(b, 0);
+   nir_push_if(b, nir_ine_imm(b, nir_channel(b, command, 0), 0));
    nir_push_if(b, nir_ine_imm(b, tables_addr, 0));
-   nir_def *from_table =
-      nir_load_global(b, 1, 64, tables_addr, .align_mul = 8);
+   /* A command may stand at any multiple of 4. */
+   nir_def *from_table = nir_bcsel(
+      b, nir_uge_imm(b, load_u64_align4(b, tables_addr, 8), KK_RT_HANDLE_SIZE),
+      load_u64_align4(b, tables_addr, 0), nowhere);
    nir_pop_if(b, NULL);
    nir_def *record = nir_if_phi(b, from_table, given);
 
-   nir_def *nobody = nir_imm_int(b, 0);
    nir_push_if(b, nir_ine_imm(b, record, 0));
    nir_def *head = nir_load_global(b, 2, 32, record, .align_mul = 16);
    nir_def *found = nir_bcsel(
       b, nir_ieq_imm(b, nir_channel(b, head, 0), KK_RT_HANDLE_MAGIC),
       nir_channel(b, head, 1), nobody);
    nir_pop_if(b, NULL);
-   nir_def *id = nir_if_phi(b, found, nobody);
+   nir_def *found_or_none = nir_if_phi(b, found, nobody);
+   nir_pop_if(b, NULL);
+   nir_def *id = nir_if_phi(b, found_or_none, nobody);
 
    nir_def *none = nir_imm_zero(b, 3, 32);
    nir_def *left = nir_ine_imm(b, id, 0);
+   nir_def *left_any = left;
+   command = nir_bcsel(b, left, command, none);
    for (uint32_t i = 0; i < KK_RT_TRIES; i++) {
       nir_def *hit = nir_iand(b, left, nir_ieq(b, id, ARG(tries[i], 32)));
       nir_store_global(
@@ -3159,19 +3171,13 @@ choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
 
    /* For kk_rt_split_heed */
    nir_def *seen = ARG(seen_addr, 64);
-   nir_push_if(b, nir_iand(b, nir_ine_imm(b, seen, 0), nir_ine_imm(b, id, 0)));
-   {
-      nir_def *place = nir_iadd(
-         b, nir_iadd_imm(b, seen, offsetof(struct kk_rt_seen_ids, ids)),
-         nir_u2u64(b, nir_imul_imm(b, nir_iand_imm(b, id, KK_RT_SEEN_IDS - 1u),
-                                   4)));
-      nir_push_if(b, nir_ine(b, nir_load_global(b, 1, 32, place, .align_mul = 4),
-                             id));
-      nir_store_global(b, id, place, .align_mul = 4, .write_mask = 0x1);
-      nir_store_global(b, nir_imm_int(b, 1), seen, .align_mul = 4,
-                       .write_mask = 0x1);
-      nir_pop_if(b, NULL);
-   }
+   nir_push_if(b, nir_iand(b, nir_ine_imm(b, seen, 0), left_any));
+   nir_store_global(
+      b, id,
+      nir_iadd(b, seen,
+               nir_u2u64(b, nir_imul_imm(
+                               b, nir_iand_imm(b, id, KK_RT_SEEN_IDS - 1u), 4))),
+      .align_mul = 4, .write_mask = 0x1);
    nir_pop_if(b, NULL);
 
    /* For kk_rt_cut_close */
@@ -3192,7 +3198,9 @@ kk_rt_build_indirect_prep_nir(bool choose)
    nir_builder b_ = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &kk_nir_options, "kk_rt_indirect_prep");
    nir_builder *b = &b_;
-   b->shader->info.workgroup_size[0] = 1;
+   /* It runs one thread. But it also stands in for a launch of nothing, whose
+    * empty command has groups of this size (kk_rt_cut::idle). */
+   b->shader->info.workgroup_size[0] = choose ? KK_RT_LOCAL_SIZE : 1;
    b->shader->info.workgroup_size[1] = 1;
    b->shader->info.workgroup_size[2] = 1;
    b->shader->info.io_lowered = true;

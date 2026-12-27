@@ -456,7 +456,7 @@ commit_cuts(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
       kk_queue_commit_batch(queue, &cut->before, 1u, commit_callback, dev);
       /* The helper has to hear of it before anyone waits. */
       kosm_queue_submit_end(queue->mtl_handle);
-      const bool ok = kk_rt_cut_close(dev, cut);
+      const bool ok = kk_rt_cut_close(dev, queue->mtl_handle, cut);
       kosm_queue_submit_begin(queue->mtl_handle);
       if (!ok)
          return vk_queue_set_lost(&queue->vk,

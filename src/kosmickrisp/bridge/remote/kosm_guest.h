@@ -355,12 +355,20 @@ struct kosm_sync {
    uint64_t base;
    uint64_t last_set;
    uint64_t high;
+   /* As high, without signals behind a wait that nobody had answered: they may
+    * never come */
+   uint64_t sure;
    /* Under dev->queue_lock: last queue that queued a GPU signal on this event
     * (index + 1, 0 = none), the slot value signalled, and that queue's commit
     * number covering it (0 if preceded by an uncovered external wait). */
    uint32_t signal_queue;
    uint64_t signal_val;
    uint64_t signal_commit;
+};
+
+struct kosm_open_wait {
+   struct kosm_sync *sync; /* a reference */
+   uint64_t slot_value;
 };
 
 /* An event slot whose event is gone, and the highest value that event was
@@ -511,6 +519,9 @@ struct kosm_queue {
    uint64_t commit_no;              /* last given out */
    uint32_t batch_depth;            /* >0 inside kk_queue_submit_now */
    bool wake_drain;                 /* deferred drain_thread wakeup */
+   /* What the queue waits for and nobody was sure to signal then: struct
+    * kosm_open_wait, for the thread that submits */
+   struct util_dynarray open_waits;
    bool uncovered_wait;             /* under dev->queue_lock: wait since last commit */
    struct kosm_wsi_gates gates;      /* under the device's ring_lock */
    struct util_dynarray pending;    /* struct kosm_pending *, in order */
@@ -673,6 +684,8 @@ uint32_t *kosm_s_copy_as(mtl_compute_encoder *encoder, uint32_t mode,
 uint32_t *kosm_s_write_as_size(mtl_compute_encoder *encoder, struct kosm_named *as,
                           uint64_t dst_addr);
 void kosm_cmdbuf_retain(mtl_command_buffer *cmd, void *obj);
+/* `to` keeps all that `from` keeps, too. */
+void kosm_cmdbuf_share(mtl_command_buffer *from, mtl_command_buffer *to);
 bool kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk);
 void kosm_chunks_reclaim_locked(struct kosm_device *dev);
 

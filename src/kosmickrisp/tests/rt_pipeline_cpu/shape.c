@@ -50,7 +50,12 @@ int main(int c,char**v){
   VkResult e=F(EndCommandBuffer)(cb);printf("recorded %d\n",e);fflush(stdout);
   if(submit){VkQueue q;F(GetDeviceQueue)(dev,0,0,&q);const char*rg=getenv("RG"); /* the shader that the step finds */
    if(rg){char t[16];sprintf(t,"%x",h[atoi(rg)*8+1]);setenv("KOSM_TEST_ANSWER",t,1);}
-   struct timespec a,b;for(int i=0;i<times;i++){clock_gettime(CLOCK_MONOTONIC,&a);e=F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb},0);clock_gettime(CLOCK_MONOTONIC,&b);
+   /* OPEN=1: the submission waits for what this thread signals after it; OPEN=2: for what it has submitted before */
+   const int open=getenv("OPEN")?atoi(getenv("OPEN")):0;VkSemaphore sem=0;const uint64_t one=1;VkTimelineSemaphoreSubmitInfo ts={VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,NULL,1,&one,0,NULL},sg={VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,NULL,0,NULL,1,&one};const VkPipelineStageFlags all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+   if(open)OK(F(CreateSemaphore)(dev,&(VkSemaphoreCreateInfo){VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,&(VkSemaphoreTypeCreateInfo){VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,NULL,VK_SEMAPHORE_TYPE_TIMELINE,0}},NULL,&sem));
+   if(open==2)OK(F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,&sg,.signalSemaphoreCount=1,.pSignalSemaphores=&sem},0));
+   struct timespec a,b;for(int i=0;i<times;i++){clock_gettime(CLOCK_MONOTONIC,&a);e=F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,open?&ts:NULL,.waitSemaphoreCount=!!open,.pWaitSemaphores=&sem,.pWaitDstStageMask=&all,.commandBufferCount=1,.pCommandBuffers=&cb},0);clock_gettime(CLOCK_MONOTONIC,&b);
+    if(open==1)OK(F(SignalSemaphore)(dev,&(VkSemaphoreSignalInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,NULL,sem,1}));
     printf("submitted %d in %ld ms, idle %d\n",e,(b.tv_sec-a.tv_sec)*1000+(b.tv_nsec-a.tv_nsec)/1000000,F(QueueWaitIdle)(q));fflush(stdout);}}
   F(DestroyCommandPool)(dev,cp,NULL);}
  if(more){((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);puts("another pipeline");fflush(stdout);at=more;more=0;goto again;}

@@ -7,6 +7,7 @@
 #include "kk_bo.h"
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
+#include "kk_rt_split.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
@@ -2291,6 +2292,10 @@ kk_as_submit(struct kk_cmd_buffer *cmd)
    }
    if (result == VK_SUCCESS)
       kk_as_submit_directory(&s);
+   /* The parts before its cuts use these too, and should the last one never be
+    * committed they are alone (kk_rt_split.h). */
+   util_dynarray_foreach(&cmd->rt_cuts, struct kk_rt_cut, cut)
+      kosm_cmdbuf_share(cmd->metal.cmd_buf, cut->before);
    pthread_mutex_unlock(&s.st->order);
    kk_as_dev_state_unref(s.st);
    return result == VK_SUCCESS ? result : vk_error(dev, result);

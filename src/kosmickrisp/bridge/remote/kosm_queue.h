@@ -12,10 +12,25 @@
 
 #include "../mtl_types.h"
 
-/* Whether the helper says when a compute pipeline is built, and whether this one
- * is, or was refused: work that names it does not wait for Metal's compiler. */
+/* Whether the helper says when a compute pipeline is built, and how far this
+ * one is: once it is built, work that names it does not wait for Metal's
+ * compiler, and work that names a refused one is left out. */
+enum kosm_pipeline_state {
+   KOSM_PIPELINE_BUILDING,
+   KOSM_PIPELINE_BUILT,
+   KOSM_PIPELINE_REFUSED,
+};
 bool kosm_device_tells_ready(mtl_device *device);
-bool kosm_compute_pipeline_is_ready(mtl_compute_pipeline_state *state_handle);
+enum kosm_pipeline_state
+kosm_compute_pipeline_state(mtl_compute_pipeline_state *state_handle);
+
+/* Whether the queue waits for a signal that nobody has submitted yet, or that
+ * itself waits for one. The thread that submits to the queue may be the one to
+ * send it later. For that thread. */
+bool kosm_queue_is_open(mtl_command_queue *queue);
+/* The number of the queue's last commit, and whether the GPU is done with one */
+uint64_t kosm_queue_last_commit(mtl_command_queue *queue);
+bool kosm_queue_has_completed(mtl_command_queue *queue, uint64_t commit_no);
 
 /* Leaves a place in the recorded commands for a compute pipeline that is known
  * only before they are committed, and puts it there. NULL when the recording

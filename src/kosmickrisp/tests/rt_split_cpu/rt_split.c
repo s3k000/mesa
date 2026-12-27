@@ -50,8 +50,8 @@ kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir, bool rq, mtl_
    return VK_SUCCESS;
 }
 void mtl_release(void *o) { CHECK(*(uint32_t *)o); *(uint32_t *)o = 0; p_atomic_inc(&released); }
-static struct kk_rt_seen_ids seen;
-static struct kk_bo seen_bo = {.cpu = &seen, .gpu = 0x5000};
+static uint32_t seen[KK_RT_SEEN_IDS];
+static struct kk_bo seen_bo = {.cpu = seen, .gpu = 0x5000};
 VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj, uint64_t size, uint64_t align, struct kk_bo **out) { CHECK(size == sizeof(seen)); *out = &seen_bo; return VK_SUCCESS; }
 void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo) { CHECK(bo == &seen_bo); }
 static uint32_t published;
@@ -61,7 +61,12 @@ static bool tells;
 static uint32_t lost;
 static uint32_t unfinished_from = ~0u;
 bool kosm_device_tells_ready(mtl_device *d) { return tells; }
-bool kosm_compute_pipeline_is_ready(mtl_compute_pipeline_state *p) { return *(uint32_t *)p < p_atomic_read(&unfinished_from); }
+static uint32_t refused; /* the number of a kernel that Metal refuses */
+enum kosm_pipeline_state kosm_compute_pipeline_state(mtl_compute_pipeline_state *p) { const uint32_t n = *(uint32_t *)p; return n && n == p_atomic_read(&refused) ? KOSM_PIPELINE_REFUSED : n < p_atomic_read(&unfinished_from) ? KOSM_PIPELINE_BUILT : KOSM_PIPELINE_BUILDING; }
+static uint32_t open_queue, completed;
+bool kosm_queue_is_open(mtl_command_queue *q) { return p_atomic_read(&open_queue); }
+uint64_t kosm_queue_last_commit(mtl_command_queue *q) { return 1; }
+bool kosm_queue_has_completed(mtl_command_queue *q, uint64_t no) { return p_atomic_read(&completed) >= no; }
 bool mtl_device_is_lost(mtl_device *d) { return p_atomic_read(&lost); }
 void kosm_compute_put_pipeline(uint32_t *place, mtl_compute_pipeline_state *p) { *place = *(uint32_t *)p; }
 /* Commands: only that parts come back */
@@ -87,7 +92,7 @@ start(struct world *w)
    memset(w, 0, sizeof(*w));
    w->dev.vk.enabled_features.rayTracingPipeline = true;
    built = released = failing = 0;
-   memset(&seen, 0, sizeof(seen));
+   memset(seen, 0, sizeof(seen));
    for (uint32_t i = 0; i < RAYGENS + HITS; i++) {
       struct kk_rt_known_shader *s = w->known[i] = calloc(1, sizeof(*s));
       s->id = 100 + i;
@@ -134,8 +139,7 @@ pipeline(struct world *w, uint32_t hits)
 static void
 found(uint32_t id)
 {
-   p_atomic_set(&seen.ids[id % KK_RT_SEEN_IDS], id);
-   p_atomic_set(&seen.is_new, 1u);
+   p_atomic_set(&seen[id % KK_RT_SEEN_IDS], id);
 }
 
 /* What a launch of the shader runs when it is recorded now */
@@ -182,18 +186,19 @@ write_later(void *data)
 
 /* Submits a cut whose step answers after a while, or whatever word is written.
  * Returns the kernel that got the place, 0 for none. */
+static uint32_t idle_kernel = 9999;
 static uint32_t
 close_cut(struct kk_rt_split *split, uint32_t *word, uint32_t value)
 {
    static struct kk_cmd_buffer cmd;
    uint32_t answer = 0, place = 0;
-   struct kk_rt_cut *cut = kk_rt_cut_add(&cmd, split, &answer);
+   struct kk_rt_cut *cut = kk_rt_cut_add(&cmd, split, &answer, (void *)&idle_kernel);
    CHECK(cut && parts == 1);
    cut->place = &place;
    struct later later = {word ? word : &answer, value, 20000};
    thrd_t t;
    thrd_create(&t, write_later, &later);
-   const bool ok = kk_rt_cut_close(split->dev, cut);
+   const bool ok = kk_rt_cut_close(split->dev, NULL, cut);
    thrd_join(t, NULL);
    CHECK(ok == (place != 0));
    kk_rt_cuts_forget(&cmd, true);
@@ -294,47 +299,83 @@ main(void)
    kk_rt_split_unref(a);
    stop(&w);
 
-   /* The kernel of all is made, but Metal's compiler is still at it */
+   /* The kernel of all is made, but Metal's compiler is still at it. What comes
+    * after the third kernel is finished again. */
    start(&w);
    unfinished_from = 1;
    a = pipeline(&w, 1);
    util_queue_finish(&w.dev.rt.kernels->queue);
    CHECK(built == 1 && kk_rt_split_kernels(a, true, &set) && !set.whole && !set.tries[0]);
-   /* The step answers: that shader's own kernel */
+   /* The step answers: that shader's own kernel, once Metal has built it */
+   struct later built_now = {&unfinished_from, 100, 60000};
+   thrd_t t;
+   thrd_create(&t, write_later, &built_now);
+   refused = 1; /* so the one of all never is ready */
    const uint32_t own = close_cut(a, NULL, 103);
+   thrd_join(t, NULL);
    CHECK(own == 2 && built == 2 && close_cut(a, NULL, 103) == own);
-   /* It is no try as long as it is not ready */
+   /* Metal refused the one of all: the commands are cut for good, and tries go on */
    found(103);
    kk_rt_split_heed(&w.dev);
    kk_rt_split_kernels(a, true, &set);
    util_queue_finish(&w.dev.rt.kernels->queue);
-   CHECK(kk_rt_split_kernels(a, true, &set) && !set.tries[0] && built == 2);
-   /* No record, or one of another pipeline: the one of all, which runs nothing */
-   CHECK(close_cut(a, NULL, ~0u) == 1 && close_cut(a, NULL, 4000) == 1);
-   /* The shader's own kernel fails */
+   CHECK(kk_rt_split_kernels(a, true, &set) && !set.whole && set.tries[0] == 103 && built == 2);
+   /* A launch of nothing takes any kernel, and none is made for it */
+   CHECK(close_cut(a, NULL, ~0u) == idle_kernel && built == 2);
+   refused = 0;
+   p_atomic_set(&unfinished_from, 1);
+   /* A record of another pipeline: the one of all, which runs nothing */
+   CHECK(close_cut(a, NULL, 4000) == 1);
+   /* The shader's own kernel fails, in the driver and in Metal */
+   p_atomic_set(&unfinished_from, 100);
+   refused = 1;
    p_atomic_set(&failing, 104);
    CHECK(close_cut(a, NULL, 104) == 1);
+   refused = 3;
+   unfinished_from = 1;
+   CHECK(close_cut(a, NULL, 106) == 1 && built == 3);
+   unfinished_from = 100;
+   found(106);
+   kk_rt_split_heed(&w.dev);
+   runs(a, 106);
+   util_queue_finish(&w.dev.rt.kernels->queue);
+   CHECK(runs(a, 106) == whole(a) && built == 3); /* a refused one is no try */
+   refused = 0;
    /* The one of all is ready before the step has run */
+   unfinished_from = 1;
    CHECK(close_cut(a, &unfinished_from, 100) == 1);
-   CHECK(kk_rt_split_kernels(a, true, &set) && set.whole && set.tries[0] == 103);
-   /* The device is lost, and a launch whose turn never comes */
-   p_atomic_set(&unfinished_from, 1);
-   CHECK(close_cut(a, &lost, 1) == 0);
-   p_atomic_set(&lost, 0);
+   CHECK(kk_rt_split_kernels(a, true, &set) && set.whole && set.tries[0]);
+   /* No answer comes: from a part that was left out, behind a wait that this
+    * thread may have to end, and in no time at all */
    uint32_t nowhere;
-   const int64_t from = os_time_get_nano();
-   CHECK(close_cut(a, &nowhere, 1) == 0 && os_time_get_nano() - from < 2 * KK_RT_ANSWER_NS);
+   int64_t from = os_time_get_nano();
+   unfinished_from = 1;
+   CHECK(close_cut(a, &completed, 1) == 1 && os_time_get_nano() - from < KK_RT_ANSWER_NS / 2);
+   completed = 0;
+   open_queue = 1;
+   from = os_time_get_nano();
+   CHECK(close_cut(a, &nowhere, 1) == 1 && os_time_get_nano() - from < KK_RT_ANSWER_NS / 2);
+   open_queue = 0;
+   from = os_time_get_nano();
+   CHECK(close_cut(a, &nowhere, 1) == 1 && os_time_get_nano() - from < 2 * KK_RT_ANSWER_NS);
+   /* The device is lost, also while Metal builds */
+   CHECK(close_cut(a, &lost, 1) == 0);
+   CHECK(close_cut(a, NULL, 110) == 0);
+   p_atomic_set(&lost, 0);
    p_atomic_set(&unfinished_from, ~0u);
    kk_rt_split_unref(a);
    stop(&w);
 
-   /* Neither kernel can be made */
+   /* Neither kernel can be made. And the one of all is remembered when it was
+    * made for a cut. */
    start(&w);
    p_atomic_set(&failing_whole, true);
    a = pipeline(&w, 1);
+   util_queue_finish(&w.dev.rt.kernels->queue);
    p_atomic_set(&failing, 105);
    CHECK(close_cut(a, NULL, 105) == 0 && close_cut(a, NULL, 106) != 0);
    p_atomic_set(&failing_whole, false);
+   CHECK(close_cut(a, NULL, 105) != 0 && kk_rt_split_kernels(a, true, &set) && set.whole);
    kk_rt_split_unref(a);
    stop(&w);
 

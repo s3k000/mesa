@@ -41,10 +41,10 @@ DEBUG_GET_ONCE_NUM_OPTION(rt_split, "KK_KOSM_RT_SPLIT", 0)
 /* Below so many bytes of serialized NIR one kernel is made in a moment. */
 #define KK_RT_SPLIT_MIN_BYTES (256u << 10)
 #define KK_RT_SPLIT_THREADS   4u
-/* No launch waits longer for its turn on the GPU than for this. Work before it
- * may itself wait for a compiler that needs minutes. */
+/* No launch waits longer than this for its turn on the GPU. Work before it may
+ * itself wait for a compiler. */
 #ifndef KK_RT_ANSWER_NS
-#define KK_RT_ANSWER_NS (600ll * 1000000000ll)
+#define KK_RT_ANSWER_NS (60ll * 1000000000ll)
 #endif
 
 int
@@ -72,7 +72,8 @@ struct kk_rt_kernels {
    cnd_t built;
    struct hash_table *by_key;
    struct set *launched; /* ray generation shaders, by their IDs */
-   struct kk_bo *seen;   /* struct kk_rt_seen_ids */
+   struct kk_bo *seen;   /* KK_RT_SEEN_IDS words, and what was taken from them */
+   uint32_t heeded[KK_RT_SEEN_IDS];
    struct util_queue queue;
    bool closing; /* the device goes: what waits in the queue is not made */
    uint32_t made, reused;
@@ -133,7 +134,7 @@ kk_rt_split_init(struct kk_device *dev)
       return;
    k->by_key = _mesa_hash_table_create(NULL, hash_key, equal_keys);
    k->launched = _mesa_pointer_set_create(NULL);
-   if (kk_alloc_bo(dev, &dev->vk.base, sizeof(struct kk_rt_seen_ids), 256,
+   if (kk_alloc_bo(dev, &dev->vk.base, KK_RT_SEEN_IDS * sizeof(uint32_t), 256,
                    &k->seen) != VK_SUCCESS)
       k->seen = NULL;
    if (!k->by_key || !k->launched || !k->seen ||
@@ -146,7 +147,7 @@ kk_rt_split_init(struct kk_device *dev)
       free(k);
       return;
    }
-   memset(k->seen->cpu, 0, sizeof(struct kk_rt_seen_ids));
+   memset(k->seen->cpu, 0, KK_RT_SEEN_IDS * sizeof(uint32_t));
    mtx_init(&k->lock, mtx_plain);
    cnd_init(&k->built);
    dev->rt.kernels = k;
@@ -374,7 +375,7 @@ out:
 /* The kernel of the ray generation shader, or of all for 0. Makes it, or waits
  * for whoever is at it. */
 static mtl_compute_pipeline_state *
-get_kernel(const struct kk_rt_split *split, uint32_t raygen)
+get_kernel(struct kk_rt_split *split, uint32_t raygen)
 {
    struct kk_rt_kernels *k = split->dev->rt.kernels;
    uint8_t key[BLAKE3_KEY_LEN];
@@ -389,6 +390,7 @@ get_kernel(const struct kk_rt_split *split, uint32_t raygen)
       return NULL;
    }
    /* The one of all shaders is needed: it is tried again. */
+   bool made = false;
    const bool again =
       e && !raygen && kernel->state == KERNEL_DONE && !kernel->pso;
    if (!e || again) {
@@ -397,6 +399,7 @@ get_kernel(const struct kk_rt_split *split, uint32_t raygen)
          _mesa_hash_table_insert(k->by_key, kernel->key, kernel);
       }
       kernel->state = KERNEL_BUILDING;
+      made = true;
       k->made++;
       mtx_unlock(&k->lock);
 
@@ -408,32 +411,47 @@ get_kernel(const struct kk_rt_split *split, uint32_t raygen)
       kernel->pso = pso;
       kernel->state = KERNEL_DONE;
       cnd_broadcast(&k->built);
-#if KK_REMOTE
-      /* So that the helper hears of it now, and not with the next submission */
-      if (pso)
-         kosm_device_publish(split->dev->mtl_handle);
-#endif
    } else {
       k->reused++;
       while (kernel->state != KERNEL_DONE)
          cnd_wait(&k->built, &k->lock);
    }
    mtl_compute_pipeline_state *pso = kernel->pso;
+   if (!raygen)
+      split->whole = pso;
    mtx_unlock(&k->lock);
+#if KK_REMOTE
+   /* So that the helper hears of it now, and not with the next submission */
+   if (pso && made)
+      kosm_device_publish(split->dev->mtl_handle);
+#endif
    return pso;
 }
 
-/* Whether work that names the kernel runs without a wait for Metal's compiler.
- * Without word from the helper the tests wait for it. */
+/* How far Metal's compiler is. Without word from the helper the tests take each
+ * kernel for built, and work that names it waits. */
+enum kernel_word { WORD_NONE, WORD_READY, WORD_REFUSED };
+static enum kernel_word
+word_of(const struct kk_rt_split *split, mtl_compute_pipeline_state *pso)
+{
+   if (!pso)
+      return WORD_NONE;
+#if KK_REMOTE
+   if (kosm_device_tells_ready(split->dev->mtl_handle)) {
+      switch (kosm_compute_pipeline_state(pso)) {
+      case KOSM_PIPELINE_BUILDING: return WORD_NONE;
+      case KOSM_PIPELINE_REFUSED: return WORD_REFUSED;
+      case KOSM_PIPELINE_BUILT: break;
+      }
+   }
+#endif
+   return WORD_READY;
+}
+
 static bool
 is_ready(const struct kk_rt_split *split, mtl_compute_pipeline_state *pso)
 {
-#if KK_REMOTE
-   return pso && (!kosm_device_tells_ready(split->dev->mtl_handle) ||
-                  kosm_compute_pipeline_is_ready(pso));
-#else
-   return pso != NULL;
-#endif
+   return word_of(split, pso) == WORD_READY;
 }
 
 struct ahead {
@@ -452,8 +470,6 @@ build_try(struct kk_rt_split *split, uint32_t raygen)
       if (split->tries[i] == raygen)
          split->kernels[i] = pso;
    }
-   if (!raygen)
-      split->whole = pso;
    mtx_unlock(&k->lock);
 }
 
@@ -624,13 +640,14 @@ kk_rt_split_kernels(struct kk_rt_split *split, bool may_cut,
 
 struct kk_rt_cut *
 kk_rt_cut_add(struct kk_cmd_buffer *cmd, struct kk_rt_split *split,
-              uint32_t *found)
+              uint32_t *found, mtl_compute_pipeline_state *idle)
 {
    struct kk_rt_cut *cut = util_dynarray_grow(&cmd->rt_cuts, struct kk_rt_cut, 1);
    if (!cut)
       return NULL;
    *cut = (struct kk_rt_cut){
-      .before = kk_cmd_buffer_cut(cmd), .split = split, .found = found};
+      .before = kk_cmd_buffer_cut(cmd), .split = split, .found = found,
+      .idle = idle};
    if (!cut->before) {
       (void)util_dynarray_pop(&cmd->rt_cuts, struct kk_rt_cut);
       return NULL;
@@ -639,31 +656,69 @@ kk_rt_cut_add(struct kk_cmd_buffer *cmd, struct kk_rt_split *split,
    return cut;
 }
 
-bool
-kk_rt_cut_close(struct kk_device *dev, const struct kk_rt_cut *cut)
+static bool
+is_lost(struct kk_device *dev)
 {
-   struct kk_rt_split *split = cut->split;
+   return vk_device_is_lost_no_report(&dev->vk) ||
+          mtl_device_is_lost(dev->mtl_handle);
+}
+
+/* What the step has found, or 0 when it is not to be waited for. Ends early
+ * when the kernel of all shaders is ready. */
+static uint32_t
+wait_for_answer(struct kk_device *dev, mtl_command_queue *queue,
+                const struct kk_rt_cut *cut)
+{
+#if KK_REMOTE
+   /* The thread that would end the wait on the GPU may be this one. */
+   if (kosm_queue_is_open(queue))
+      return p_atomic_read(cut->found);
+   const uint64_t commit = kosm_queue_last_commit(queue);
+#endif
    const int64_t start = os_time_get_nano();
-   mtl_compute_pipeline_state *pso;
-   uint32_t id = 0;
-   while (!(pso = ready_whole(split)) && !(id = p_atomic_read(cut->found))) {
-      if (vk_device_is_lost_no_report(&dev->vk) ||
-          mtl_device_is_lost(dev->mtl_handle))
-         return false;
+   for (;;) {
+#if KK_REMOTE
+      const bool over = kosm_queue_has_completed(queue, commit);
+#else
+      const bool over = false;
+#endif
+      const uint32_t id = p_atomic_read(cut->found);
+      if (id || over || is_lost(dev) || ready_whole(cut->split))
+         return id;
       if (os_time_get_nano() - start > KK_RT_ANSWER_NS) {
-         mesa_loge("kk: a ray tracing launch did not come to its turn");
-         return false;
+         mesa_logw("kk: a ray tracing launch did not come to its turn");
+         return 0;
       }
       os_time_sleep(100);
    }
-   if (!pso) {
+}
+
+bool
+kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
+                const struct kk_rt_cut *cut)
+{
+   struct kk_rt_split *split = cut->split;
+   const uint32_t id = wait_for_answer(dev, queue, cut);
+   mtl_compute_pipeline_state *pso = ready_whole(split);
+   if (id == ~0u) {
+      pso = cut->idle; /* all commands are empty */
+   } else if (id && !pso) {
       bool ours = false;
       for (uint32_t i = 0; i < split->stage_count && !ours; i++)
          ours = split->stages[i].stage == MESA_SHADER_RAYGEN &&
                 split->stages[i].known->id == id;
       if (ours)
          pso = get_kernel(split, id);
+      /* Metal may refuse it, and nothing would run. */
+      mtl_compute_pipeline_state *whole = NULL;
+      while (pso && word_of(split, pso) == WORD_NONE && !is_lost(dev) &&
+             !(whole = ready_whole(split)))
+         os_time_sleep(100);
+      if (word_of(split, pso) != WORD_READY)
+         pso = whole;
    }
+   if (is_lost(dev))
+      return false;
    if (!pso)
       pso = get_kernel(split, 0);
    if (!pso)
@@ -695,16 +750,14 @@ kk_rt_split_heed(struct kk_device *dev)
    struct kk_rt_kernels *k = dev->rt.kernels;
    if (likely(!k))
       return;
-   struct kk_rt_seen_ids *seen = k->seen->cpu;
-   if (!p_atomic_read(&seen->is_new))
-      return;
-   /* First the word, then the IDs: one that comes after this sets it again. */
-   p_atomic_xchg(&seen->is_new, 0u);
+   uint32_t *seen = k->seen->cpu;
    mtx_lock(&k->lock);
    for (uint32_t i = 0; i < KK_RT_SEEN_IDS; i++) {
-      const uint32_t id = p_atomic_read(&seen->ids[i]);
-      if (id)
-         _mesa_set_add(k->launched, (void *)(uintptr_t)id);
+      const uint32_t id = p_atomic_read(&seen[i]);
+      if (id == k->heeded[i])
+         continue;
+      k->heeded[i] = id;
+      _mesa_set_add(k->launched, (void *)(uintptr_t)id);
    }
    mtx_unlock(&k->lock);
 }

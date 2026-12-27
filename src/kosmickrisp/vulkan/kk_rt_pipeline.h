@@ -148,14 +148,8 @@ uint32_t kk_rt_max_steps(void);
 /* How many kernels for one ray generation shader a launch may choose from */
 #define KK_RT_TRIES 8u
 
-/* Where launches write what they found. An ID has its place by its low bits;
- * is_new is set when another one stood there. */
+/* Where launches write what they found: an ID has its place by its low bits. */
 #define KK_RT_SEEN_IDS 256u
-struct kk_rt_seen_ids {
-   uint32_t is_new;
-   uint32_t pad[15];
-   uint32_t ids[KK_RT_SEEN_IDS];
-};
 
 struct kk_rt_indirect_prep_args {
    uint64_t indirect_dims_addr;
@@ -175,11 +169,11 @@ struct kk_rt_indirect_prep_args {
    /* For pipelines that are split (kk_rt_split.h). dispatch_out_addr gets
     * 1 + KK_RT_TRIES commands then: when the ray generation shader's record
     * names tries[i], the one at 1 + i has the launch, else the first. The
-    * others are empty. */
+    * others are empty, and all of them when there is nothing to run. */
    uint64_t record_addr; /* or 0, when it is in the command at tables_addr */
-   uint64_t seen_addr;   /* struct kk_rt_seen_ids */
+   uint64_t seen_addr;   /* KK_RT_SEEN_IDS words */
    uint32_t tries[KK_RT_TRIES];
-   uint64_t found_addr; /* or 0: gets the ID, or ~0 when the record has none */
+   uint64_t found_addr; /* or 0: gets the ID, or ~0 when nothing runs */
 };
 static_assert(sizeof(struct kk_rt_indirect_prep_args) ==
                  88 + 4 * KK_RT_TRIES,
@@ -232,7 +226,7 @@ struct kk_rt_pipeline {
     * There is no uber_pso then. */
    struct kk_rt_split *split;
    /* For kk_rt_build_uber_shader: the ray generation shader that the kernel is
-    * for, or 0 for all. It runs only when the record names that one. */
+    * for, or 0 for all. The step before the launch gives it no others. */
    uint32_t only_raygen;
    bool never_inline;
    uint32_t used_tex_sets_mask;
