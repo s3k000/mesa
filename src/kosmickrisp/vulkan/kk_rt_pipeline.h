@@ -111,12 +111,38 @@ struct kk_rt_dispatch_params {
 
    uint64_t indirect_dims_addr;       /* 160 */
    uint32_t max_steps;                /* 168, KK_RT_MAX_STEPS */
-   uint32_t pad;                      /* 172 */
+   uint32_t again;                    /* 172, for parts: not the first round */
    uint64_t report_addr;              /* 176, gets 1 when max_steps is reached */
    uint64_t found_addr;               /* 184, gets the shader's ID, or ~0; or 0 */
+
+   /* For parts, enum kk_rt_part */
+   uint64_t saved_base;               /* 192, KK_RT_SAVED_SIZE for a worker */
+   uint64_t rounds_addr;              /* 200, 1 + KK_RT_ROUNDS commands */
 };
-static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
-              "kk_rt_dispatch_params must be 192 bytes");
+static_assert(sizeof(struct kk_rt_dispatch_params) == 208,
+              "kk_rt_dispatch_params must be 208 bytes");
+
+/* A launch may run in parts: a kernel with all it needs but the closest-hit
+ * shaders, the head, and others with some closest-hit shaders each, which any
+ * launch can use. They take turns. A thread that comes to a shader of another
+ * kernel writes its state into memory and ends, and the same thread of that
+ * kernel goes on with it. This is what the state's first word says. */
+enum kk_rt_part {
+   KK_RT_PART_NONE, /* the kernel has all it needs */
+   KK_RT_PART_HEAD,
+   KK_RT_PART_HITS,
+};
+#define KK_RT_SAVED_NOTHING 0u /* the thread is through with its work */
+#define KK_RT_SAVED_BY_HEAD 1u
+#define KK_RT_SAVED_BY_HITS 2u
+/* That word, the place in the launch's grid, the steps, the rounds before; then
+ * the variables, see move_saved_vars */
+#define KK_RT_SAVED_VARS    16u
+#define KK_RT_SAVED_SIZE    320u
+/* The rounds after the head's first that are recorded at once. The head writes
+ * a round's command when a thread waits for it. After the last of them the
+ * driver looks whether there is one more, and has them all run again. */
+#define KK_RT_ROUNDS 16u
 
 /* How many steps one invocation of a launch on the stack may take: a shader, a
  * part of one behind a call, or a traversal with all its any-hit and
@@ -136,6 +162,12 @@ static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
 #define KK_RT_REACHES_CHIT     (1u << 1)
 #define KK_RT_REACHES_ANYHIT   (1u << 2)
 #define KK_RT_REACHES_CALLABLE (1u << 3)
+/* What it reads of a hit, which the traversal has to keep for it */
+#define KK_RT_READS_OTW        (1u << 4)
+#define KK_RT_READS_WTO        (1u << 5)
+#define KK_RT_READS_OBJ_RAY    (1u << 6)
+#define KK_RT_READS_POSITIONS  (1u << 7)
+#define KK_RT_READS_HIT        (0xfu << 4)
 uint32_t kk_rt_reach(const struct nir_shader *nir);
 /* Whether kk_rt_build_uber_shader would first try to inline */
 bool kk_rt_plans_inline(const struct kk_rt_pipeline *pipeline);
@@ -234,6 +266,8 @@ struct kk_rt_pipeline {
     * for, or 0 for all. The step before the launch gives it no others. */
    uint32_t only_raygen;
    bool never_inline;
+   enum kk_rt_part part;
+   uint32_t hits_read; /* KK_RT_READS_*: what the head has to keep for others */
    uint32_t used_tex_sets_mask;
 
    uint32_t stage_count;

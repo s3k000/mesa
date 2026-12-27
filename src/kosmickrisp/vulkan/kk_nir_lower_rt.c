@@ -618,10 +618,12 @@ cmp_switch_case(const void *a, const void *b)
 static void
 emit_switch_dispatch_range(nir_builder *b, nir_def *sid,
                            const struct kk_rt_switch_case *cases,
-                           uint32_t lo, uint32_t hi)
+                           uint32_t lo, uint32_t hi, nir_variable *missing)
 {
    if (lo + 1u == hi) {
       nir_push_if(b, nir_ieq_imm(b, sid, cases[lo].shader_id));
+      if (missing)
+         nir_store_var(b, missing, nir_imm_false(b), 0x1);
       nir_build_call(b, cases[lo].fn, 0, NULL);
       nir_pop_if(b, NULL);
       return;
@@ -629,15 +631,16 @@ emit_switch_dispatch_range(nir_builder *b, nir_def *sid,
 
    uint32_t mid = lo + (hi - lo) / 2u;
    nir_push_if(b, nir_ult_imm(b, sid, cases[mid].shader_id));
-   emit_switch_dispatch_range(b, sid, cases, lo, mid);
+   emit_switch_dispatch_range(b, sid, cases, lo, mid, missing);
    nir_push_else(b, NULL);
-   emit_switch_dispatch_range(b, sid, cases, mid, hi);
+   emit_switch_dispatch_range(b, sid, cases, mid, hi, missing);
    nir_pop_if(b, NULL);
 }
 
+/* missing, if there is one, becomes false when a case has the ID. */
 static void
-emit_switch_dispatch(nir_builder *b, nir_def *sid,
-                     struct util_dynarray *arr)
+emit_switch_dispatch_or(nir_builder *b, nir_def *sid,
+                        struct util_dynarray *arr, nir_variable *missing)
 {
    uint32_t count =
       util_dynarray_num_elements(arr, struct kk_rt_switch_case);
@@ -646,7 +649,53 @@ emit_switch_dispatch(nir_builder *b, nir_def *sid,
 
    struct kk_rt_switch_case *cases = util_dynarray_begin(arr);
    qsort(cases, count, sizeof(*cases), cmp_switch_case);
-   emit_switch_dispatch_range(b, sid, cases, 0, count);
+   emit_switch_dispatch_range(b, sid, cases, 0, count, missing);
+}
+
+static void
+emit_switch_dispatch(nir_builder *b, nir_def *sid, struct util_dynarray *arr)
+{
+   emit_switch_dispatch_or(b, sid, arr, NULL);
+}
+
+/* Writes what a thread knows between two steps into memory, or reads it from
+ * there, at the same places in every kernel. The launch's own values and what
+ * lives only within one step are not among them. */
+static void
+move_saved_vars(nir_builder *b, const struct kk_rt_uber_vars *v, nir_def *at,
+                bool save)
+{
+   nir_variable *const vars[] = {
+      v->shader_record_ptr, v->accel_struct, v->sbt_offsets, /* 64 bits */
+      v->shader_id, v->stack_ptr, v->recursion_depth, v->payload_abs_offset,
+      v->flags, v->cull_mask, v->sbt_offset, v->sbt_stride, v->miss_index,
+      v->tmin, v->ray_tmax, v->hit_tmax, v->hit_kind, v->comm_hit_kind,
+      v->instance_id, v->instance_custom_index, v->geometry_index,
+      v->primitive_index, v->origin, v->direction,
+      /* Not every kernel has these, they are vectors of three */
+      v->otw[0], v->otw[1], v->otw[2], v->otw[3], v->wto[0], v->wto[1],
+      v->wto[2], v->wto[3], v->obj_origin, v->obj_direction, v->tri_verts[0],
+      v->tri_verts[1], v->tri_verts[2]};
+   uint32_t offset = KK_RT_SAVED_VARS;
+   for (uint32_t i = 0; i < ARRAY_SIZE(vars); i++) {
+      const unsigned comps =
+         vars[i] ? glsl_get_vector_elements(vars[i]->type) : 3u;
+      const unsigned bits = vars[i] ? glsl_get_bit_size(vars[i]->type) : 32u;
+      if (vars[i]) {
+         nir_def *addr = nir_iadd_imm(b, at, offset);
+         if (save)
+            nir_store_global(b, nir_load_var(b, vars[i]), addr,
+                             .align_mul = bits / 8u,
+                             .write_mask = nir_component_mask(comps));
+         else
+            nir_store_var(b, vars[i],
+                          nir_load_global(b, comps, bits, addr,
+                                          .align_mul = bits / 8u),
+                          nir_component_mask(comps));
+      }
+      offset += comps * bits / 8u;
+   }
+   assert(offset <= KK_RT_SAVED_SIZE);
 }
 
 static void
@@ -2273,6 +2322,16 @@ kk_rt_reach(const nir_shader *nir)
          const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic == nir_intrinsic_execute_callable)
             reach |= KK_RT_REACHES_CALLABLE;
+         if (intr->intrinsic == nir_intrinsic_load_ray_object_to_world)
+            reach |= KK_RT_READS_OTW;
+         if (intr->intrinsic == nir_intrinsic_load_ray_world_to_object)
+            reach |= KK_RT_READS_WTO;
+         if (intr->intrinsic == nir_intrinsic_load_ray_object_origin ||
+             intr->intrinsic == nir_intrinsic_load_ray_object_direction)
+            reach |= KK_RT_READS_OBJ_RAY;
+         if (intr->intrinsic ==
+             nir_intrinsic_load_ray_triangle_vertex_positions)
+            reach |= KK_RT_READS_POSITIONS;
          if (intr->intrinsic != nir_intrinsic_trace_ray)
             continue;
          reach |= KK_RT_REACHES_TRACE;
@@ -2482,6 +2541,14 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       if (pipeline->stages[i].nir)
          scan_stage_usage(&ctx, pipeline->stages[i].nir);
    }
+   const enum kk_rt_part part = pipeline->part;
+   if (part == KK_RT_PART_HEAD) {
+      ctx.uses_chit = true; /* in other kernels */
+      ctx.uses_otw |= (pipeline->hits_read & KK_RT_READS_OTW) != 0;
+      ctx.uses_wto |= (pipeline->hits_read & KK_RT_READS_WTO) != 0;
+      ctx.uses_obj_ray |= (pipeline->hits_read & KK_RT_READS_OBJ_RAY) != 0;
+      ctx.uses_pos_fetch |= (pipeline->hits_read & KK_RT_READS_POSITIONS) != 0;
+   }
 
    nir_builder ub = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &kk_nir_options, "kk_rt_uber");
@@ -2493,7 +2560,7 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
 
    init_uber_vars(&ctx);
    ctx.inline_calls =
-      may_inline && !pipeline->never_inline && plan_inline_calls(&ctx);
+      may_inline && !pipeline->never_inline && !part && plan_inline_calls(&ctx);
    ctx.vars.local_stack = ctx.inline_calls;
    pipeline->inline_calls = ctx.inline_calls;
 
@@ -2798,7 +2865,7 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    }
 
    /* Add the single hardware ray_query traversal function (shader_id = 1). */
-   if (!ctx.inline_calls) {
+   if (!ctx.inline_calls && part != KK_RT_PART_HITS) {
       nir_function *trav_fn = build_traversal_function(&ctx, 0);
       struct kk_rt_switch_case sc = {
          .shader_id = KK_RT_SHADER_ID_TRAVERSAL,
@@ -2882,11 +2949,65 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             nir_uge_imm(&ub, stack_stride,
                         KK_RT_WORKER_HEADER_SIZE + KK_RT_FRAME_HEADER_SIZE));
 
+      /* A part goes on with what another one has left, and only then. */
+      nir_def *saved = NULL, *again = NULL, *was = NULL;
+      if (part) {
+         saved = nir_iadd(
+            &ub,
+            load_rt_param(&ub, 1, 64,
+                          offsetof(struct kk_rt_dispatch_params, saved_base), 8),
+            nir_u2u64(&ub, nir_imul_imm(&ub, worker_id, KK_RT_SAVED_SIZE)));
+         again = nir_ine_imm(
+            &ub,
+            load_rt_param(&ub, 1, 32,
+                          offsetof(struct kk_rt_dispatch_params, again), 4),
+            0);
+         nir_push_if(&ub, again);
+         nir_def *left = nir_load_global(&ub, 4, 32, saved, .align_mul = 16);
+         nir_push_else(&ub, NULL);
+         nir_def *fresh = nir_vec4(&ub, nir_imm_int(&ub, KK_RT_SAVED_NOTHING),
+                                   worker_id, nir_imm_int(&ub, 0),
+                                   nir_imm_int(&ub, 0));
+         if (part == KK_RT_PART_HEAD)
+            nir_store_global(&ub, fresh, saved, .align_mul = 16,
+                             .write_mask = 0xf);
+         nir_pop_if(&ub, NULL);
+         was = nir_if_phi(&ub, left, fresh);
+         nir_def *state = nir_channel(&ub, was, 0);
+         can_run = nir_iand(
+            &ub, can_run,
+            part == KK_RT_PART_HEAD
+               ? nir_ior(&ub, nir_inot(&ub, again),
+                         nir_ine_imm(&ub, state, KK_RT_SAVED_NOTHING))
+               : nir_iand(&ub, again,
+                          nir_ieq_imm(&ub, state, KK_RT_SAVED_BY_HEAD)));
+      }
+
       nir_push_if(&ub, can_run);
       {
          nir_variable *flat_var =
             nir_local_variable_create(ub.impl, glsl_uint_type(), "rt.flat");
-         nir_store_var(&ub, flat_var, worker_id, 0x1);
+         nir_store_var(&ub, flat_var, part ? nir_channel(&ub, was, 1) : worker_id,
+                       0x1);
+
+         /* resume: the first turn is one that was begun. missing: this kernel
+          * does not have the shader. waits: so the thread ends here. ran: it had
+          * one before. */
+         nir_variable *resume_var = NULL, *missing_var = NULL, *waits_var = NULL;
+         nir_variable *ran_var = NULL;
+         if (part) {
+            resume_var =
+               nir_local_variable_create(ub.impl, glsl_bool_type(), "rt.resume");
+            missing_var =
+               nir_local_variable_create(ub.impl, glsl_bool_type(), "rt.missing");
+            waits_var =
+               nir_local_variable_create(ub.impl, glsl_bool_type(), "rt.waits");
+            ran_var =
+               nir_local_variable_create(ub.impl, glsl_bool_type(), "rt.ran");
+            nir_store_var(&ub, ran_var, nir_imm_false(&ub), 0x1);
+            nir_store_var(&ub, resume_var, again, 0x1);
+            nir_store_var(&ub, waits_var, nir_imm_false(&ub), 0x1);
+         }
 
          nir_variable *steps_var =
             nir_local_variable_create(ub.impl, glsl_uint_type(), "rt.steps");
@@ -2978,6 +3099,23 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                                     &ctx.main_cases);
             } else {
                nir_store_var(&ub, steps_var, z32, 0x1);
+               if (part) {
+                  nir_push_if(&ub, nir_load_var(&ub, resume_var));
+                  nir_store_var(&ub, resume_var, bfalse, 0x1);
+                  nir_store_var(&ub, steps_var, nir_channel(&ub, was, 2), 0x1);
+                  move_saved_vars(&ub, v, saved, false);
+                  if (part == KK_RT_PART_HEAD) {
+                     /* Every other kernel had its turn since, and none has the
+                      * shader: it returns, as in emit_rt_return below. */
+                     nir_push_if(&ub, nir_ieq_imm(&ub, nir_channel(&ub, was, 0),
+                                                  KK_RT_SAVED_BY_HEAD));
+                     emit_rt_return(&ub, v);
+                     nir_store_var(&ub, v->call_frame_size, z32, 0x1);
+                     emit_transfer(&ub, v);
+                     nir_pop_if(&ub, NULL);
+                  }
+                  nir_pop_if(&ub, NULL);
+               }
                nir_loop *dispatch_loop = nir_push_loop(&ub);
                {
                   nir_def *sid = nir_load_var(&ub, v->shader_id);
@@ -2990,7 +3128,19 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                   /* An ID that no shader has returns */
                   emit_rt_return(&ub, v);
                   nir_store_var(&ub, v->call_frame_size, z32, 0x1);
-                  emit_switch_dispatch(&ub, sid, &ctx.main_cases);
+                  if (part)
+                     nir_store_var(&ub, missing_var, nir_imm_true(&ub), 0x1);
+                  emit_switch_dispatch_or(&ub, sid, &ctx.main_cases, missing_var);
+                  if (part) {
+                     nir_def *missing = nir_load_var(&ub, missing_var);
+                     nir_push_if(&ub, missing);
+                     nir_store_var(&ub, v->shader_id, sid, 0x1);
+                     nir_store_var(&ub, steps_var, steps, 0x1);
+                     nir_store_var(&ub, waits_var, missing, 0x1);
+                     nir_jump(&ub, nir_jump_break);
+                     nir_pop_if(&ub, NULL);
+                     nir_store_var(&ub, ran_var, nir_imm_true(&ub), 0x1);
+                  }
                   emit_transfer(&ub, v);
                }
                nir_pop_loop(&ub, dispatch_loop);
@@ -3002,10 +3152,60 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                nir_jump(&ub, nir_jump_break);
             } else {
                nir_break_if(&ub, nir_load_var(&ub, over_var));
+               if (part)
+                  nir_break_if(&ub, nir_load_var(&ub, waits_var));
                nir_store_var(&ub, flat_var, nir_iadd(&ub, flat, stride), 0x1);
             }
          }
          nir_pop_loop(&ub, grid_loop);
+
+         if (part) {
+            const bool head = part == KK_RT_PART_HEAD;
+            nir_def *before = nir_channel(&ub, was, 3);
+            nir_def *zero = nir_imm_int(&ub, 0);
+            /* A hit kernel without the shader leaves all as it is: another one
+             * has it, or the head has to see that none has. */
+            nir_def *leaves =
+               nir_iand(&ub, nir_load_var(&ub, waits_var),
+                        nir_inot(&ub, nir_load_var(&ub, ran_var)));
+            if (!head)
+               nir_push_if(&ub, nir_inot(&ub, leaves));
+            nir_push_if(&ub, nir_load_var(&ub, waits_var));
+            nir_def *rounds =
+               head ? nir_bcsel(&ub, again, nir_iadd_imm(&ub, before, 1), zero)
+                    : before;
+            nir_store_global(
+               &ub,
+               nir_vec4(&ub,
+                        nir_imm_int(&ub, head ? KK_RT_SAVED_BY_HEAD
+                                              : KK_RT_SAVED_BY_HITS),
+                        nir_load_var(&ub, flat_var),
+                        nir_load_var(&ub, steps_var), rounds),
+               saved, .align_mul = 16, .write_mask = 0xf);
+            move_saved_vars(&ub, v, saved, true);
+            if (head) {
+               /* Every thread that waits writes the same: the next round. */
+               nir_def *next = nir_bcsel(
+                  &ub, again,
+                  nir_iadd_imm(&ub, nir_umod_imm(&ub, before, KK_RT_ROUNDS), 1),
+                  zero);
+               nir_def *commands = load_rt_param(
+                  &ub, 1, 64,
+                  offsetof(struct kk_rt_dispatch_params, rounds_addr), 8);
+               nir_def *one = nir_imm_int(&ub, 1);
+               nir_store_global(
+                  &ub, nir_vec3(&ub, num_wg_x, one, one),
+                  nir_iadd(&ub, commands,
+                           nir_u2u64(&ub, nir_imul_imm(&ub, next, 12))),
+                  .align_mul = 4, .write_mask = 0x7);
+            }
+            nir_push_else(&ub, NULL);
+            nir_store_global(&ub, nir_imm_int(&ub, KK_RT_SAVED_NOTHING), saved,
+                             .align_mul = 16, .write_mask = 0x1);
+            nir_pop_if(&ub, NULL);
+            if (!head)
+               nir_pop_if(&ub, NULL);
+         }
 
          if (!ctx.inline_calls) {
             /* For kk_rt_report_bound */
@@ -3052,8 +3252,11 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    nir_validate_shader(ctx.uber, "after kk_rt_build_uber_shader");
 
    if (debug_get_option_rt_stats())
-      mesa_logi("kk: ray tracing pipeline of %u stages, depth %u: %s, %u levels, "
+      mesa_logi("kk: ray tracing %s of %u stages, depth %u: %s, %u levels, "
                 "%u instructions, %u optimized, stack %u",
+                part == KK_RT_PART_HEAD   ? "head"
+                : part == KK_RT_PART_HITS ? "hit kernel"
+                                          : "pipeline",
                 pipeline->stage_count, pipeline->max_recursion_depth,
                 ctx.inline_calls ? "inlined" : "with a stack",
                 ctx.inline_calls ? ctx.inline_levels : 0, raw_instrs,

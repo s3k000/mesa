@@ -12,11 +12,19 @@
 typedef uint32_t u3[4]; typedef float f3[4];
 typedef uint32_t v3 __attribute__((ext_vector_type(3)));
 extern void main_entrypoint(v3, v3, void *);
+#ifndef PARTS
+#define PARTS 0
+#endif
+#if PARTS // the head is main_entrypoint, and these are the PARTS kernels of closest-hit shaders
+#define KERNEL(n) extern void hits_##n(v3, v3, void *);
+KERNEL(0) KERNEL(1) KERNEL(2) KERNEL(3)
+static void (*const hits[4])(v3, v3, void *) = {hits_0, hits_1, hits_2, hits_3};
+#endif
 struct region { uint64_t addr, stride, size, pad; };
-struct params { struct region rgen, miss, hit, call; uint64_t stack; uint32_t stride, workers, w, h, d, depth; uint64_t ind; uint32_t steps, pad; uint64_t report, pad2; };
-static _Alignas(64) uint8_t root[4096], set0[256], stack[64 * 65536], tables[4][64 * 64];
-static uint32_t out[4096], img[64][64][4];
-static long ticks, limit = 20000000, total; static int bad; static jmp_buf end;
+struct params { struct region rgen, miss, hit, call; uint64_t stack; uint32_t stride, workers, w, h, d, depth; uint64_t ind; uint32_t steps, again; uint64_t report, found, saved, rounds; };
+static _Alignas(64) uint8_t root[4096], set0[256], stack[64 * 65536], tables[4][64 * 64], saved[320 * 64];
+static uint32_t rounds[17][3]; static uint32_t out[4096], img[64][64][4];
+static long ticks, limit = 20000000, total, turns; static int bad; static jmp_buf end;
 void tick(void) { total++; if (++ticks > limit) longjmp(end, 1); }
 // Memory that nobody has written yet is not zero on a GPU: DIRT=N, other bytes for other N
 static uint32_t noise = 0x9e3779b9;
@@ -77,6 +85,7 @@ int main(int c, char **v) {
       if (sscanf(line, "group %c %x %x %x %x %x %x %x %x", &kind, h, h + 1, h + 2, h + 3, h + 4, h + 5, h + 6, h + 7) != 9) continue;
       int k = kind == 'r' ? 0 : kind == 'm' ? 1 : kind == 'h' ? 2 : 3; uint8_t *at = tables[k] + 64 * n[k];
       if (getenv("EMPTY") && kind == *getenv("EMPTY")) memset(h, 0, 32); // an empty record
+      if (getenv("FOREIGN") && kind == *getenv("FOREIGN")) h[1] ^= 0x5a5a5a; // a shader that this pipeline does not have
       memcpy(at, h, 32); for (int i = 0; i < 8; i++) ((uint32_t *)at)[8 + i] = 1000 * (k + 1) + 10 * n[k] + i; n[k]++; }
    struct region *R[] = {&P->rgen, &P->miss, &P->hit, &P->call}; for (int k = 0; k < 4; k++) if (n[k]) *R[k] = (struct region){(uintptr_t)tables[k], 64, 64 * n[k]};
    if (getenv("RG")) P->rgen.addr += 64 * atoi(getenv("RG")), P->rgen.size = 64; // the ray generation shader that is launched
@@ -85,11 +94,21 @@ int main(int c, char **v) {
    if (!strncmp(v[4], "many:", 5)) { for (nprims = 0; nprims < atoi(v[4] + 5); nprims++) scene[nprims] = (struct prim){0, 8, 1 + nprims * .01f, 0, 0, 0, 0, nprims}; v[4] = "-"; }
    if (!strncmp(v[4], "deep:", 5)) { for (nprims = 0; nprims < atoi(v[4] + 5); nprims++) scene[nprims] = (struct prim){0, 8, 1 + nprims, 0, 1, 0, 0, nprims}; v[4] = "-"; }
    for (char *s = strtok(v[4], "/"); s && *s != '-'; s = strtok(NULL, "/")) { struct prim *r = &scene[nprims]; r->prim = nprims++; sscanf(s, "%f,%f,%f,%d,%d,%d,%d", &r->x0, &r->x1, &r->z, &r->box, &r->opaque, &r->geom, &r->inst); }
-   if (getenv("DIRT")) noise = atoi(getenv("DIRT")); dirt(stack, sizeof stack);
+   if (getenv("DIRT")) noise = atoi(getenv("DIRT")); dirt(stack, sizeof stack); dirt(saved, sizeof saved);
    if (P->stride > 65536) { puts("stack"); return 2; }
+#if PARTS
+   // as kk_rt_record_parts has it: the head, then rounds of all others and the head, while a command says so
+   P->saved = (uintptr_t)saved; P->rounds = (uintptr_t)rounds;
+   #define ALL(f) for (uint32_t n = 0; n < P->workers; n++) { const uint32_t t = getenv("BACK") ? P->workers - 1 - n : n; ticks = 0; memset(&q, 0, sizeof q); if (setjmp(end)) { bad++; if (bad < 4) printf("thread %u ENDLESS after %ld steps\n", t, ticks); } else f((v3){t, 0, 0}, (v3){1, 1, 1}, root); }
+   ALL(main_entrypoint) P->again = 1;
+   for (int more = 1; more && !bad;) { for (int r = 0; r < 16 && !bad; r++) { if (!rounds[r][0]) break; if (rounds[r][0] != 1 || rounds[r][1] != 1 || rounds[r][2] != 1) { puts("BAD command"); return 3; } if (++turns > 20000) { puts("BAD: rounds without an end"); return 3; } for (int i = 0; i < PARTS; i++) { const int h = getenv("BACK") ? PARTS - 1 - i : i; ALL(hits[h]) } ALL(main_entrypoint) }
+      more = rounds[16][0]; memset(rounds, 0, sizeof rounds); rounds[0][0] = rounds[0][1] = rounds[0][2] = more; }
+   for (uint32_t t = 0; t < P->workers; t++) if (*(uint32_t *)(saved + 320 * t)) { puts("BAD: a thread still waits"); return 3; }
+#else
    for (uint32_t t = 0; t < P->workers; t++) { ticks = 0; memset(&q, 0, sizeof q);
       if (setjmp(end)) { bad++; if (bad < 4) printf("thread %u ENDLESS after %ld steps\n", t, ticks); }
       else main_entrypoint((v3){t, 0, 0}, (v3){1, 1, 1}, root); }
+#endif
    for (int i = 0; i < 4096; i++) if (out[i]) printf("%d:%08x%c", i, out[i], i % 8 == 7 ? '\n' : ' ');
    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) if (img[y][x][3]) printf("p%d,%d:%08x,%08x,%08x ", x, y, img[y][x][0], img[y][x][1], img[y][x][2]);
-   printf("\nreport %u\n%s\n", report[0], bad ? "ENDLESS" : "OK"); fprintf(stderr, "%ld ticks\n", total); return bad != 0; }
+   printf("\nreport %u\n%s\n", report[0], bad ? "ENDLESS" : "OK"); fprintf(stderr, "%ld ticks, %ld rounds\n", total, turns); return bad != 0; }
