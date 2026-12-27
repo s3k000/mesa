@@ -53,6 +53,10 @@ bool kosm_host_logic_supported(void);
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
 
+/* Counts every pipeline Metal is done with, built or refused, in *builds. Called before the first
+ * build; *builds must last until kosm_host_pipelines_destroy() returns. */
+void kosm_host_pipelines_count(struct kosm_host_pipelines *p, _Atomic uint64_t *builds);
+
 /* The helper is about to end: what is ready for the archive gets onto the disk
  * now, in the background. Any thread, any number of times, but not beside or
  * after kosm_host_pipelines_destroy(), which does it once more. */
@@ -182,6 +186,7 @@ struct kosm_host_pipeline_stats {
    uint64_t raised;             /* large builds already with the compiler that a waiter raised */
 };
 /* Set only by the harness (kosm_host_pipeline_alone.h). */
+extern _Atomic uint32_t kosm_host_pipeline_test_hold_ms;
 extern _Atomic uint32_t kosm_host_pipeline_test_crashes;
 extern _Atomic bool kosm_host_pipeline_test_crashes_always;
 

@@ -248,6 +248,10 @@ pipe_finish_obj(struct kh_ctx *c, struct kh_obj *o, uint32_t state)
 static void
 pipe_job_unlink_consume(struct kh_ctx *c, struct kh_pipe_job *j)
 {
+   /* Whatever came of it: the workers get on. A pipeline that Metal was asked
+    * for counts when Metal is done with it (kosm_host_pipelines_count). */
+   if (!j->obj->pl)
+      build_done(c->host);
    pthread_mutex_lock(&c->compl_lock);
    if (j->ctx_prev)
       j->ctx_prev->ctx_next = j->ctx_next;

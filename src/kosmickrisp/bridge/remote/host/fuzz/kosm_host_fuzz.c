@@ -2758,6 +2758,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_multi_tests.h"
 #include "kosm_host_crash_tests.h"
 #include "kosm_host_ready_tests.h"
+#include "kosm_host_progress_tests.h"
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
@@ -3801,6 +3802,8 @@ main(int argc, char **argv)
       return test_ready();
    if (!strcmp(argv[1], "ready-stop"))
       return test_ready_stop();
+   if (!strcmp(argv[1], "progress"))
+      return test_progress(argc < 3 || strcmp(argv[2], "no-workers"));
    if (!strcmp(argv[1], "crashes"))
       return test_crashes();
    if (!strcmp(argv[1], "pipe-async"))

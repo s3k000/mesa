@@ -103,7 +103,7 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_create_sampler) == 36, "create sampler");
 
 /* KOSM_OP_CREATE_LIBRARY, arg = KOSM_LIBRARY_*. The bytes lie in a guest region
  * (a blob), not in the ring; the guest may reuse them once consumed passes
- * this record. */
+ * this record, with KOSM_FEATURE2_PROGRESS once ring_tail does. */
 struct kosm_create_library {
    uint32_t hdr;
    uint32_t id;

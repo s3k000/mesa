@@ -540,6 +540,12 @@ kh_update_consumed_locked(struct kh_ctx *c)
       if (c->encoded_pos[q] < c->pending_pos[q] &&
           c->encoded_pos[q] < consumed)
          consumed = c->encoded_pos[q];
+   /* First, so that a guest that reads consumed and then encoded never finds
+    * it behind. A commit that needs an unfinished build is not encoded yet. */
+   if (consumed > atomic_load_explicit((_Atomic uint64_t *)&c->hdr->encoded,
+                                       memory_order_relaxed))
+      atomic_store_explicit((_Atomic uint64_t *)&c->hdr->encoded, consumed,
+                            memory_order_release);
    if (c->pipe_jobs_head) {
       uint64_t pos = kh_pipe_job_pos(c->pipe_jobs_head);
       if (pos < consumed)
@@ -1218,6 +1224,7 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    /* our lines start clean; the process's lines are not ours */
    c->hdr->ring_tail = 0;
    c->hdr->consumed = 0;
+   c->hdr->encoded = 0;
    c->hdr->error = 0;
    c->hdr->error_pos = 0;
    c->hdr->error_op = 0;
@@ -2252,6 +2259,8 @@ kosm_host_start(const struct kosm_host_config *config)
       return NULL;
    }
    h->pipelines = kosm_host_pipelines_create(h->device, config->archive_path);
+   if (h->pipelines)
+      kosm_host_pipelines_count(h->pipelines, (_Atomic uint64_t *)&h->dp->builds_done);
    if (!h->pipelines) {
       kh_log(h, KOSM_HOST_LOG_ERROR, "no pipeline module");
       mtl_release(h->device);
@@ -2287,7 +2296,8 @@ kosm_host_start(const struct kosm_host_config *config)
    *rt = h->rt;
    if (h->rt.bytes)
       dp->caps.features2 |= KOSM_FEATURE2_RT_V2;
-   dp->caps.features2 |= KOSM_FEATURE2_PIPELINE_READY | KOSM_FEATURE2_PIPELINE_LATER;
+   dp->caps.features2 |= KOSM_FEATURE2_PIPELINE_READY | KOSM_FEATURE2_PIPELINE_LATER |
+                         KOSM_FEATURE2_PROGRESS;
    if (h->cfg.show_wait)
       dp->caps.features |= KOSM_FEATURE_SHOW_WAIT;
    if (h->cfg.hostmem_bytes > 0) {

@@ -1114,7 +1114,9 @@ not re-record. The guest reuses a chunk once `consumed` (context header) has pas
 that last named it.
 
 **Blobs.** Library bytes (and, planned, texture data for host image copy) lie in a guest region; the
-record names them by `kosm_ref` and size; they may be reused once `consumed` passes the record.
+record names them by `kosm_ref` and size; they may be reused once `consumed` passes the record. With
+`KOSM_FEATURE2_PROGRESS` a library's bytes are free earlier, once `ring_tail` passes it: the helper
+copies them while it reads the record, and a build of minutes keeps nobody from the next library.
 
 **Encoding rules for the guest** (they are what keeps CS2 under 100 KiB):
 - Fold descriptors: render pass, render pipeline, depth-stencil, sampler and argument-table
@@ -1262,6 +1264,21 @@ path writes streams). It writes the record bytes, then `ring_head` with store-re
 before the end, the producer writes `PAD` with length 0 ("to the end") and starts at 0. Consumer: the
 helper's ring thread, `load_acquire(ring_head)`, reads, then `ring_tail` store-release. `consumed`
 (also helper-written) is the position up to which records and the streams they name are decoded.
+
+**Progress** (`KOSM_FEATURE2_PROGRESS`, bit 5 of `caps.features2`). `consumed` stands still at the
+oldest unfinished build, while later commits that do not need it are encoded and run. Two more
+numbers tell a guest whether its work gets on; both only grow, and wake nobody:
+- `kosm_ctx_header.encoded` (offset 312): as `consumed`, but builds that no commit waits for do not
+  hold it back. It is never behind `consumed` if that is read first. A commit is with the GPU once
+  `encoded` has reached the end of its record, so only from then on may a guest hold the time it
+  takes against the GPU. A commit that needs an unfinished build stays before it.
+- `kosm_device_page.builds_done` (offset 288): +1 for every library compiled and every function
+  found by a worker, for every pipeline when Metal has built or refused it, and for each of them that
+  is given up with its context. What the helper had already is no build and does not count. It counts
+  for all programs, as they share the workers: a queue of another program's builds is no standstill,
+  and neither is a command buffer that waits for several long builds, as long as one of them ends.
+
+An old helper leaves both 0 and the bit clear. An old guest reads neither.
 
 **Batches and publishing.** A batch is whatever lies between two head updates. The guest publishes
 `ring_head` (then rings the doorbell if `helper_sleeping`) after every `COMMIT`, `EVENT_SET`,
