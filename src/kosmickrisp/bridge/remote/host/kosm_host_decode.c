@@ -429,29 +429,28 @@ release_as_children(struct kh_as_children *children)
    }
 }
 
-void
-kh_obj_release(struct kh_obj *o)
+/* Lets one hold on o go. With the last one o goes, and what is returned has one less. */
+static struct kh_obj *
+obj_release_one(struct kh_obj *o)
 {
-   if (!o)
-      return;
    if (atomic_load_explicit(&o->async_refs, memory_order_relaxed) != 0 &&
        atomic_fetch_sub_explicit(&o->async_refs, 1, memory_order_acq_rel) != 1)
-      return;
+      return NULL;
    if (o->as) {
       if (atomic_fetch_sub(&o->as->refs, 1) != 1)
-         return;
+         return NULL;
       release_as_children(o->as->children);
       free(o->as);
    }
    if (o->as2) {
       if (atomic_fetch_sub_explicit(&o->as2->refs, 1, memory_order_acq_rel) != 1)
-         return;
+         return NULL;
       as2_free(o);
    }
    if (o->as_bytes) /* ring thread or closer; other kinds may end elsewhere */
       o->ctx->as_bytes -= o->as_bytes;
    if (o->holds && --o->holds)
-      return; /* something else still has it */
+      return NULL; /* something else still has it */
    if (o->kind == KH_BUFFER && o->gpu && o->ctx)
       buf_range_remove(o->ctx, o);
    if (o->listener_ctx)
@@ -476,10 +475,18 @@ kh_obj_release(struct kh_obj *o)
       kh_region_release(o->ctx, o->surface_region);
    struct kh_obj *under = o->under;
    free(o);
-   kh_obj_release(under); /* it has nothing under it but a buffer its heap */
+   return under;
 }
 
-/* o lies in or over parent, which stays, and stays resident, as long as o does:
+/* One after the other: a guest can make a view of a view as often as it likes. */
+void
+kh_obj_release(struct kh_obj *o)
+{
+   while (o)
+      o = obj_release_one(o);
+}
+
+/* o lies in or over parent, or is a view of it, which stays, and stays resident, as long as o does:
  * Metal keeps the memory, but not in the context's residency set. The ring thread. */
 static void
 lies_under(struct kh_obj *o, struct kh_obj *parent)
@@ -1475,6 +1482,10 @@ create_view(struct kh_ctx *c, const struct kosm_create_view *v)
    bool planes;
    const uint32_t why = view_check(c, p, v, &planes);
    o->is_view = 1;
+   /* Not over a surface: that texture holds a region, and frees of regions are
+    * answered in order. A view the guest forgot would keep all later ones. */
+   if (!p->surface_region)
+      lies_under(o, p);
    /* the view's level 0 is the parent's base_level (render targets
     * and copies are checked against a level's size) */
    o->width = minify(p->width, v->base_level);

@@ -313,22 +313,23 @@ blocks_update(struct quarters *w, const struct kosm_tile_op *op)
 }
 
 /* The twin of a texture that shaders write (KOSM_TEXTURE_CODES): what is behind its
- * pages does not matter as long as something is. With pages of 16 KiB its mip tail
- * never begins before the other's (72,000 sizes tried). Whatever it has from there on
- * goes together (kh_twin_tail() says when). */
+ * pages does not matter as long as something is. So it is the context's own tile
+ * behind all of them, and no order of two queues leaves a page in a heap the guest
+ * has destroyed. With pages of 16 KiB its mip tail never begins before the other's
+ * (72,000 sizes tried). Whatever it has from there on goes together (kh_twin_tail()
+ * says when). */
 static void
 codes_update(struct quarters *w, const struct kosm_tile_op *op, uint32_t tail)
 {
    id<MTLTexture> t = w->texture;
    const MTLSize page = [t.device sparseTileSizeWithTextureType:t.textureType pixelFormat:t.pixelFormat
                                                     sampleCount:1 sparsePageSize:MTLSparsePageSize16];
-   const NSUInteger offset = (NSUInteger)op->heap_tile * 4;
    if (op->level < tail) {
       const NSUInteger across = (MAX(t.width >> op->level, 1) + page.width - 1) / page.width;
       const NSUInteger down = (MAX(t.height >> op->level, 1) + page.height - 1) / page.height;
       for (uint32_t i = 0; i < (uint32_t)op->width * op->height; i++) {
          const NSUInteger x = (op->x + i % op->width) * 2, y = (op->y + i / op->width) * 2;
-         quarters_add(w, op, op->level, x, y, MIN(across - x, 2), MIN(down - y, 2), offset + i * 4);
+         quarters_add(w, op, op->level, x, y, MIN(across - x, 2), MIN(down - y, 2), 0);
       }
       return;
    }
@@ -337,11 +338,11 @@ codes_update(struct quarters *w, const struct kosm_tile_op *op, uint32_t tail)
       const NSUInteger across = (MAX(t.width >> l, 1) + page.width - 1) / page.width;
       const NSUInteger down = (MAX(t.height >> l, 1) + page.height - 1) / page.height;
       for (NSUInteger i = 0; i < across * down; i++)
-         quarters_add(w, op, l, i % across, i / across, 1, 1, offset);
+         quarters_add(w, op, l, i % across, i / across, 1, 1, 0);
    }
    if (own < t.mipmapLevelCount)
       for (NSUInteger i = 0; i < (t.tailSizeInBytes + 16383) / 16384; i++)
-         quarters_add(w, op, own, i, 0, 1, 1, offset);
+         quarters_add(w, op, own, i, 0, 1, 1, 0);
 }
 
 bool
@@ -359,7 +360,7 @@ kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w)
          const bool map = b->ops[n].heap != NULL;
          const MTLSparseTextureMappingMode mode = map ? MTLSparseTextureMappingModeMap
                                                       : MTLSparseTextureMappingModeUnmap;
-         id<MTLHeap> heap = map ? (id<MTLHeap>)b->ops[n].heap->mtl : nil;
+         id<MTLHeap> heap = (id<MTLHeap>)b->ops[n].heap;
          if (b->ops[n].resource->kind == KH_BUFFER) {
             const MTL4UpdateSparseBufferMappingOperation u = {
                .mode = mode, .bufferRange = NSMakeRange(op->x, op->width), .heapOffset = op->heap_tile,
@@ -370,7 +371,7 @@ kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w)
             struct quarters w = {.queue = queue, .texture = (id<MTLTexture>)b->ops[n].resource->mtl, .heap = heap};
             if (b->ops[n].flags & KOSM_TEXTURE_BLOCKS)
                blocks_update(&w, op);
-            else if (!b->ops[n].leave)
+            else
                codes_update(&w, op, b->ops[n].tail);
             quarters_flush(&w);
          } else {

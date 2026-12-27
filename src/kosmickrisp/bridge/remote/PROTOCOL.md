@@ -792,8 +792,9 @@ maps that texture in pages of 16 KiB. Operations count tiles of 64 KiB all the s
 tile of it was taken away, or given again elsewhere, by a completed commit, or its resource is gone. If a tile is
 changed from one queue while its last change on another is not complete, the helper cannot know which comes
 last, and the heap that was there stays until the resource is gone. What is placed in a heap keeps the heap,
-and a texture over a buffer keeps the buffer, both in the residency set too, also when the guest has destroyed
-them. A linear 2D texture over a tiled or sparse buffer is refused (`KOSM_ERR_RANGE`), a texel buffer over a
+a texture over a buffer keeps the buffer, and a view its texture, all in the residency set too, also when the
+guest has destroyed them. A view of a texture over a surface does not: the surface's region would stay, and
+region frees are answered in order. A linear 2D texture over a tiled or sparse buffer is refused (`KOSM_ERR_RANGE`), a texel buffer over a
 tiled one is not.
 
 **What Metal needs** (macOS 27.3, an M6; the helper sees to it):
@@ -817,8 +818,16 @@ tiled one is not.
   - It cannot see what a shader asks. So it makes a tiled texture with write usage only for a guest that names a
     twin of the same type, format, size and levels in `linear_stride`; else the texture's value has a status and
     there is none. The twin stays as long as the texture.
+  - **What stays open:** a guest that means harm can still have a shader ask the texture itself, and the GPU
+    restarts. That gives it nothing new: a shader with a wild address or without an end does the same with every
+    guest. `GUESTHOUSE_KOSM_TILES=0` at the helper turns tiled resources off.
+  - The heap an operation names is checked for a twin too, but it is never behind it: all its pages that say
+    "resident" are one tile of the context's own. So whatever two queues do to a twin, it points to no heap the
+    guest has destroyed. A copy from a twin reads nothing useful.
   - From the mip tail on the twin says "resident" when all tiles of the slice's tail are mapped. Which tile
-    of it is behind which level is not known, and this way no hole is ever called resident.
+    of it is behind which level is not known, and this way no hole is called resident. Only when a tail has more
+    than one tile and two queues change it at the same time can its code be that of either order, until the next
+    operation on the slice's tail.
 
 `kosm_host_fuzz tiles` compares what the GPU reads with a model of all this.
 

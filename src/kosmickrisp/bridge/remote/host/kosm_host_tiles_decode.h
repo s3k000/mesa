@@ -11,6 +11,9 @@
  * Two queues have no such order. A tile that is changed from another queue
  * while its last change is still under way may end with either heap behind it,
  * so the heap that was there stays until the resource dies (held).
+ *
+ * A twin (KOSM_TEXTURE_CODES) has none of this: no heap of the guest's is ever
+ * behind it, but the context's twin_tile.
  */
 
 #ifndef DIV_ROUND_UP
@@ -73,6 +76,14 @@ tiles_attach(struct kh_ctx *c, struct kh_obj *o, const struct kh_tiles *layout)
       mtl_residency_set_add_allocation(c->residency, own[1]);
       c->residency_dirty = c->tiles_ready = true;
    }
+   const bool twin = layout->flags & KOSM_TEXTURE_CODES;
+   if (twin && !c->twin_tile) {
+      c->twin_tile = kh_x_new_tile_heap(c->host->device, KOSM_TILE_BYTES);
+      if (!c->twin_tile)
+         return KOSM_ERR_NO_MEMORY;
+      mtl_residency_set_add_allocation(c->residency, c->twin_tile);
+      c->residency_dirty = true;
+   }
    struct kh_tiles *t = malloc(sizeof(*t));
    if (!t)
       return KOSM_ERR_NO_MEMORY;
@@ -89,13 +100,14 @@ tiles_attach(struct kh_ctx *c, struct kh_obj *o, const struct kh_tiles *layout)
       return KOSM_ERR_LIMIT;
    }
    t->count = (uint32_t)n;
-   t->tile = calloc(n, sizeof(*t->tile));
-   if ((t->flags & KOSM_TEXTURE_CODES) && t->tail < t->levels) {
+   const bool tail = twin && t->tail < t->levels;
+   if (!twin)
+      t->tile = calloc(n, sizeof(*t->tile));
+   if (tail) {
       t->tail_on = calloc((uint64_t)t->slices * t->width[t->tail], 1);
       t->tail_mapped = calloc(t->slices, sizeof(*t->tail_mapped));
    }
-   if (!t->tile || (!t->tail_on != !t->tail_mapped) ||
-       ((t->flags & KOSM_TEXTURE_CODES) && t->tail < t->levels && !t->tail_on)) {
+   if ((!twin && !t->tile) || (tail && (!t->tail_on || !t->tail_mapped))) {
       free(t->tail_on);
       free(t->tail_mapped);
       free(t->tile);
@@ -435,11 +447,14 @@ commit_tiles(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg
       memcpy(&b->ops[i].op, rec + KOSM_WORDS(*cm) + i * each, sizeof(b->ops[i].op));
       err = tile_op_check(c, &b->ops[i].op, &resource[i], &heap[i]);
       b->ops[i].resource = resource[i];
-      b->ops[i].heap = heap[i];
       if (!err) {
-         b->ops[i].flags = resource[i]->tiles->flags;
-         b->ops[i].tail = resource[i]->tiles->tail;
-         b->ops[i].leave = kh_twin_tail(resource[i]->tiles, &b->ops[i].op, heap[i] != NULL);
+         struct kh_tiles *t = resource[i]->tiles;
+         b->ops[i].flags = t->flags;
+         b->ops[i].tail = t->tail;
+         if (t->flags & KOSM_TEXTURE_CODES)
+            b->ops[i].heap = kh_twin_tail(t, &b->ops[i].op, heap[i] != NULL) ? c->twin_tile : NULL;
+         else
+            b->ops[i].heap = heap[i] ? heap[i]->mtl : NULL;
       }
       touched += (uint64_t)b->ops[i].op.width * b->ops[i].op.height;
    }
@@ -472,7 +487,8 @@ commit_tiles(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg
       return err;
    struct kh_tiles_left left = {0};
    for (uint32_t i = 0; i < count; i++)
-      tile_op_note(c, resource[i], heap[i], &ops[i], queue, no, done, &left);
+      if (resource[i]->tiles->tile)
+         tile_op_note(c, resource[i], heap[i], &ops[i], queue, no, done, &left);
    tiles_left_bury(c, &left);
    c->pass_extra += (uint32_t)MIN2(touched / 1024, 1u << 16);
    atomic_fetch_add(&c->host->st.commits, 1);

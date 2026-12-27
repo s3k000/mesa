@@ -10,6 +10,7 @@
 #define ST_HEAP     300u              /* 4 of 64 tiles */
 #define ST_BUFFER   310u              /* 4 of 32 */
 #define ST_PLACED   330u              /* 4: buffers in heaps, texel buffers */
+#define ST_VIEW     340u              /* 4: views of the first four textures, and of each other */
 #define ST_TEXTURE  320u              /* 6: 2D, array, cube, depth, blocks, the twin of these */
 
 static void
@@ -95,7 +96,7 @@ static struct sb *
 seed_tiles(void)
 {
    uint64_t s = 77;
-   uint32_t placed = 0;
+   uint32_t placed = 0, viewed = 0;
    struct sb *b = sb_new();
    const struct kosm_create_texture blocks = st_texture_rec(4), twin = st_texture_rec(5);
    SB_RING(b, twin);
@@ -143,6 +144,19 @@ seed_tiles(void)
             SB_RING(b, in);
          else
             SB_RING(b, over);
+      }
+      if (!below(&s, 3)) { /* a view, or a view of one, which may outlive the texture */
+         const uint32_t of = below(&s, 4), chain = viewed >> of & 1 && of != one && below(&s, 2);
+         const uint32_t d[2] = {KOSM_HDR(KOSM_OP_DESTROY, 2, 1), ST_VIEW + one};
+         const struct kosm_create_view v = {
+            .hdr = KOSM_HDR(KOSM_OP_CREATE_VIEW, KOSM_WORDS(v), 0), .id = ST_VIEW + one, .serial = i + 100,
+            .texture = (chain ? ST_VIEW : ST_TEXTURE) + of, .view_type = VK_IMAGE_VIEW_TYPE_2D,
+            .pixel_format = st_texture_rec(of).pixel_format, .samples = 1, .num_levels = 1, .num_layers = 1,
+            .swizzle = {0, 1, 2, 3}};
+         if (viewed >> one & 1)
+            SB_RING(b, d);
+         viewed |= 1u << one;
+         SB_RING(b, v);
       }
       const uint32_t what = below(&s, 8);
       if (what < 3) { /* one goes, mapped or not, and another takes its id */

@@ -272,7 +272,8 @@ struct kh_obj {
     * guest can add to it as often as it has commits, so it has 64 bits. */
    uint64_t holds;
    struct kh_obj *under;              /* held: the heap this is placed in, the buffer
-                                         this texture lies over, or a tiled texture's twin */
+                                         this texture lies over, the texture this is a
+                                         view of, or a tiled texture's twin */
    bool sparse_backing;               /* a heap of kind KOSM_HEAP_SPARSE_BACKING */
    struct kh_obj *sparse_heap;        /* sparse buffer's permanent backing heap */
    _Atomic uint8_t *sparse_pages;      /* allocation owned by this sparse buffer */
@@ -377,32 +378,31 @@ struct kh_tiles {
 
 /* Which part of a mip tail a tile of it is behind is Metal's own affair, and the
  * twin's has other pages. So the twin's tail says "resident" when all tiles of the
- * slice's tail are mapped, and a shader never gets that answer for a hole. Every
- * operation then maps it anew: so it lies in the heap that was mapped last, which
- * the table holds. Said for each operation in the order of the ring. */
+ * slice's tail are mapped. True: they are, with this operation. Said for each
+ * operation in the order of the ring, and each one brings Metal's tail to that state,
+ * also when it was there already: another queue's may have come in between. */
 static inline bool
 kh_twin_tail(struct kh_tiles *t, const struct kosm_tile_op *op, bool map)
 {
    if (!t->tail_on || op->level != t->tail)
-      return false;
+      return map;
    uint8_t *on = t->tail_on + (uint64_t)op->slice * t->width[t->tail];
    uint32_t *mapped = &t->tail_mapped[op->slice];
-   const bool whole = *mapped == t->width[t->tail];
    for (uint32_t x = op->x; x < op->x + op->width; x++) {
       *mapped += map - on[x];
       on[x] = map;
    }
-   return map ? *mapped != t->width[t->tail] : !whole;
+   return *mapped == t->width[t->tail];
 }
 
 /* What a KOSM_COMMIT_TILES asks for, checked. The objects outlive the commit. */
 struct kh_tile_batch {
    uint32_t count;
    struct {
-      const struct kh_obj *resource, *heap;
+      const struct kh_obj *resource;
+      void *heap; /* Metal's, or NULL to take away; for a twin kh_ctx::twin_tile */
       struct kosm_tile_op op;
       uint8_t flags, tail; /* a texture's, as in struct kh_tiles */
-      bool leave; /* a twin's mip tail that has nothing to be done */
    } ops[KOSM_TILE_OPS_MAX];
 };
 
@@ -639,6 +639,7 @@ struct kh_ctx {
    uint32_t range_buffers_made;       /* buffers_made's part over such heaps */
    uint32_t tiles_total;              /* of its live tiled resources */
    bool tiles_ready;                  /* kh_x_tiles_own() is in the residency set */
+   void *twin_tile;                   /* a heap of one tile, behind all twins (KOSM_TEXTURE_CODES) */
    uint64_t range_buffer_bytes_made;
    /* kh_ensure_nothing(): from the first queue or argument table on */
    void *no_table, *nothing;
