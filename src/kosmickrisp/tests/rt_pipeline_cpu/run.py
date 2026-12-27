@@ -158,6 +158,15 @@ def in_parts(name):
         if turns < step: bad += 1; out.append(f'  only {turns} rounds')
     except Exception as e: bad += 1; what = str(e)[-700:]
     return bad, f'{"FAIL" if bad else "PASS"} in parts, {name}: {what}' + ''.join('\n' + x for x in out[:6])
+def values():
+    """What the kernel of all reads of the root, some part has to read, too. Here only a closest-hit shader has its structure from a descriptor, and the head asks for that one's instances."""
+    try:
+        o = work + '/values'; libs, t = make(o, 2, 'address.rgen sky.rmiss more.rchit'.split(), drv, '2', KK_KOSM_RT_PARTS='2'); kind = re.findall(r'ray tracing (pipeline|head|hit kernel) of', t); read = {}
+        for i, (k, d) in enumerate(zip(kind, libs)):
+            open(f'{o}/{i}.bc', 'wb').write(d[d.index(b'\xde\xc0\x17\x0b'):]); must(run([L + 'llvm-dis', f'{o}/{i}.bc', '-o', f'{o}/{i}.ll'])); root = {int(x) for x in re.findall(r'add i64 %\d+, (\d+)$', open(f'{o}/{i}.ll').read(), flags=re.M)}; read.setdefault('all' if k == 'pipeline' else 'parts', []).append({x for x in root if 900 < x < 4096})
+        gone = read['all'][-1] - set().union(*read['parts']); ok = not gone and len(read['all'][-1]) > 1
+        return not ok, f'{"PASS" if ok else "FAIL"} in parts, values of the root: {len(read["all"][-1])}, that no part reads: {sorted(gone)}'
+    except Exception as e: return 1, 'FAIL in parts, values of the root: ' + str(e)[-500:]
 def grow():
     try:
         a = 'plain.rgen shadow.rgen opaque.rgen only.rgen sky.rmiss hit.rchit +skip.rahit'.split(); o = work + '/grow'; one_, _ = make(o, 1, a, drv, '2')
@@ -198,11 +207,11 @@ for f in sorted(os.listdir(here)):
     if f.split('.')[-1] in ('rgen', 'rmiss', 'rchit', 'rahit', 'rint', 'rcall'): must(run([glslang, '-V', '--target-env', 'vulkan1.3', f'{here}/{f}', '-o', f'{work}/{f}.spv']))
 must(run(['cc', '-std=c11', '-O1', '-w', '-I' + vkh, '-I' + here + '/..', here + '/shape.c', '-o', work + '/shape'])); sdk = must(run(['xcrun', '--show-sdk-path'])).stdout.strip()
 if os.environ.get('ONLY') == 'parts':
-    with ThreadPoolExecutor(4) as pool: res = list(pool.map(in_parts, PARTED))
+    with ThreadPoolExecutor(4) as pool: res = list(pool.map(in_parts, PARTED)) + [values()]
     print('\n'.join(t for _, t in res)); sys.exit(any(x for x, _ in res))
 with ThreadPoolExecutor(4) as pool:
     e = pool.submit(endless); a = pool.submit(order, drv, 'new'); b = pool.submit(order, ref, 'ref') if ref else None; res = list(pool.map(one, SHAPES)); res.append(e.result()); a = a.result()
-    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + list(pool.map(in_parts, PARTED)) + [grow(), step(), switches()]
+    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + list(pool.map(in_parts, PARTED)) + [values(), grow(), step(), switches()]
     res.append((a != [1, 1], f'{"PASS" if a == [1, 1] else "FAIL"} the same bytes in six orders of the shaders: {a[0]} different kernels on the stack, {a[1]} by default' + (f' (reference: {b.result()})' if b else '')))
 for _, t in res: print(t)
 n = sum(1 for x, _ in res if x); print(f'{len(res) - n} of {len(res)} pass'); sys.exit(n != 0)

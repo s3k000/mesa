@@ -167,7 +167,10 @@ enum kk_rt_part {
 #define KK_RT_READS_WTO        (1u << 5)
 #define KK_RT_READS_OBJ_RAY    (1u << 6)
 #define KK_RT_READS_POSITIONS  (1u << 7)
-#define KK_RT_READS_HIT        (0xfu << 4)
+/* It traces with a structure from a descriptor: the traversal has to ask the
+ * directory for the instances' offsets into the hit table. */
+#define KK_RT_READS_DIRECTORY  (1u << 8)
+#define KK_RT_READS_HIT        (0x1fu << 4)
 uint32_t kk_rt_reach(const struct nir_shader *nir);
 /* Whether kk_rt_build_uber_shader would first try to inline */
 bool kk_rt_plans_inline(const struct kk_rt_pipeline *pipeline);

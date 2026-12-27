@@ -2335,6 +2335,8 @@ kk_rt_reach(const nir_shader *nir)
          if (intr->intrinsic != nir_intrinsic_trace_ray)
             continue;
          reach |= KK_RT_REACHES_TRACE;
+         if (intr->src[0].ssa->num_components == 1)
+            reach |= KK_RT_READS_DIRECTORY;
          /* A ray's flags stand above those of instances and geometries. */
          const uint32_t flags =
             nir_src_is_const(intr->src[1]) ? nir_src_as_uint(intr->src[1]) : 0;
@@ -2548,6 +2550,8 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       ctx.uses_wto |= (pipeline->hits_read & KK_RT_READS_WTO) != 0;
       ctx.uses_obj_ray |= (pipeline->hits_read & KK_RT_READS_OBJ_RAY) != 0;
       ctx.uses_pos_fetch |= (pipeline->hits_read & KK_RT_READS_POSITIONS) != 0;
+      ctx.uses_sbt_directory |=
+         (pipeline->hits_read & KK_RT_READS_DIRECTORY) != 0;
    }
 
    nir_builder ub = nir_builder_init_simple_shader(
