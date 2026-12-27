@@ -45,6 +45,8 @@
 
 #include "kk_xfb.h"
 
+#include "util/compress.h"
+
 #include "vk_blend.h"
 #include "vk_format.h"
 #include "vk_graphics_state.h"
@@ -1530,7 +1532,30 @@ kk_shader_free_msl(struct kk_shader *shader)
 
 static mesa_shader_stage kk_raster_stage(const struct kk_shader_info *info);
 
-/* All but what kk_shader_target_variant() may need yet */
+/* Where the code cannot be read back it is kept packed, if there is what to pack
+ * it with. */
+static void
+kk_msl_pack(struct msl_compile_data *data, uint32_t *unpacked)
+{
+#ifdef HAVE_COMPRESSION
+   const uint32_t bytes = data->code_size;
+   if (!bytes)
+      return;
+   const size_t most = util_compress_max_compressed_len(bytes);
+   char *packed = ralloc_size(NULL, most);
+   const size_t size = packed ? util_compress_deflate((uint8_t *)data->code, bytes, (uint8_t *)packed, most) : 0;
+   char *exact = size && size < bytes ? ralloc_memdup(NULL, packed, size) : NULL;
+   ralloc_free(packed);
+   if (!exact)
+      return;
+   ralloc_free(data->code);
+   data->code = exact;
+   data->code_size = size;
+   *unpacked = bytes;
+#endif
+}
+
+/* All but what kk_shader_target_variant() may need yet, under its lock */
 static void
 kk_shader_drop_msl(struct kk_device *dev, struct kk_shader *shader)
 {
@@ -1542,6 +1567,7 @@ kk_shader_drop_msl(struct kk_device *dev, struct kk_shader *shader)
       for (uint32_t i = 0; i < ARRAY_SIZE(stages); i++) {
          keep[stages[i]] = shader->msl_data[stages[i]];
          shader->msl_data[stages[i]] = (struct msl_compile_data){0};
+         kk_msl_pack(&keep[stages[i]], &shader->msl_packed[stages[i]]);
       }
    }
    kk_shader_free_msl(shader);
@@ -2637,13 +2663,14 @@ kk_raster_stage(const struct kk_shader_info *info)
 /* The pipeline for a pass with these attachments. What it does not name is not
  * written. */
 static VkResult
-kk_new_raster_pipeline(struct kk_device *device, struct kk_shader *vs, uint16_t targets,
+kk_new_raster_pipeline(struct kk_device *device, struct kk_shader *vs,
+                       const struct msl_compile_data code[MESA_SHADER_MESH_STAGES], uint16_t targets,
                        const enum mtl_pixel_format rt_formats[MAX_DRAW_BUFFERS],
                        mtl_render_pipeline_state **render)
 {
    const mesa_shader_stage vs_stage = kk_raster_stage(&vs->info);
    VkResult result = VK_SUCCESS;
-   const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+   const struct msl_compile_data *vs_data = &code[vs_stage];
    if (vs_data->entrypoint_name == NULL)
       return VK_ERROR_INVALID_SHADER_NV;
    mtl_library *vertex_library = kk_new_library(device, vs_data);
@@ -2658,7 +2685,7 @@ kk_new_raster_pipeline(struct kk_device *device, struct kk_shader *vs, uint16_t 
       goto destroy_vertex;
    }
 
-   const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+   const struct msl_compile_data *fs_data = &code[MESA_SHADER_FRAGMENT];
    if (fs_data->entrypoint_name == NULL) {
       result = VK_ERROR_INVALID_SHADER_NV;
       goto destroy_vertex;
@@ -2739,7 +2766,7 @@ kk_new_raster_pipeline(struct kk_device *device, struct kk_shader *vs, uint16_t 
    if (vs_stage == MESA_SHADER_MESH) {
 #if KK_REMOTE
       mtl_function_descriptor *object = NULL;
-      const struct msl_compile_data *task = &vs->msl_data[MESA_SHADER_TASK];
+      const struct msl_compile_data *task = &code[MESA_SHADER_TASK];
       mtl_library *object_library =
          task->entrypoint_name ? kk_new_library(device, task) : NULL;
       if (object_library)
@@ -2859,7 +2886,58 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    vs->targets = kk_named_targets(&vs->info);
    if (vs->info.vs.has_ds)
       pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
-   return kk_new_raster_pipeline(device, vs, vs->targets, vs->info.vs.rt_formats, &pipe->gfx.render);
+   return kk_new_raster_pipeline(device, vs, vs->msl_data, vs->targets, vs->info.vs.rt_formats, &pipe->gfx.render);
+}
+
+static VkResult
+kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data);
+
+/* The code of the stages kk_new_raster_pipeline() takes, as the shader has it or
+ * packed or from the disk. Under the lock of the variants. */
+static bool
+kk_shader_get_msl(struct kk_device *dev, const struct kk_shader *shader,
+                  struct msl_compile_data code[MESA_SHADER_MESH_STAGES])
+{
+   if (shader->msl_stored) {
+      size_t size = 0;
+      void *file = vk_pipeline_cache_read_stored(dev->vk.mem_cache, shader->vk.pipeline.cache_key,
+                                                 sizeof(shader->vk.pipeline.cache_key), &size);
+      if (!file)
+         return false;
+      /* As kk_shader_serialize() wrote it */
+      struct blob_reader blob;
+      blob_reader_init(&blob, file, size);
+      const void *info = blob_read_bytes(&blob, sizeof(shader->info));
+      bool ok = info && !memcmp(info, &shader->info, sizeof(shader->info)) &&
+                kk_msl_deserialize(&blob, &code[shader->info.stage]) == VK_SUCCESS;
+      u_foreach_bit(stage, shader->info.vs.additional_stages_bits)
+         ok = ok && kk_msl_deserialize(&blob, &code[stage]) == VK_SUCCESS;
+      free(file);
+      return ok;
+   }
+
+   for (uint32_t i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
+      const struct msl_compile_data *from = &shader->msl_data[i];
+      if (!from->code)
+         continue;
+      code[i].entrypoint_name = ralloc_strdup(NULL, from->entrypoint_name);
+      code[i].code_size = from->code_size;
+#ifdef HAVE_COMPRESSION
+      if (shader->msl_packed[i]) {
+         code[i].code_size = shader->msl_packed[i];
+         code[i].code = ralloc_size(NULL, code[i].code_size);
+         if (!code[i].code || !util_compress_inflate((uint8_t *)from->code, from->code_size,
+                                                     (uint8_t *)code[i].code, code[i].code_size))
+            return false;
+         continue;
+      }
+#endif
+      code[i].code = from->code_size ? ralloc_memdup(NULL, from->code, from->code_size)
+                                     : ralloc_strdup(NULL, from->code);
+      if (!code[i].code)
+         return false;
+   }
+   return true;
 }
 
 const struct kk_target_variant *
@@ -2892,9 +2970,15 @@ kk_shader_target_variant(struct kk_device *dev, struct kk_shader *shader,
    /* Metal 4 pipelines know nothing of depth and stencil. */
    if (!((want.targets ^ shader->targets) & BITFIELD_MASK(MAX_DRAW_BUFFERS)))
       v->render = mtl_retain(shader->pipeline.gfx.render);
-   else if (kk_new_raster_pipeline(dev, shader, want.targets, want.rt_formats, &v->render) != VK_SUCCESS)
-      mesa_loge("kk: no pipeline for a pass with other attachments (%#x, the pipeline names %#x)",
-                want.targets, shader->targets);
+   else {
+      struct msl_compile_data code[MESA_SHADER_MESH_STAGES] = {0};
+      const bool have = kk_shader_get_msl(dev, shader, code);
+      if (!have || kk_new_raster_pipeline(dev, shader, code, want.targets, want.rt_formats, &v->render) != VK_SUCCESS)
+         mesa_loge("kk: draws left out: no pipeline for a pass with attachments %#x, the program's names %#x%s",
+                   want.targets, shader->targets, have ? "" : " and its code is gone from the shader cache");
+      for (uint32_t i = 0; i < MESA_SHADER_MESH_STAGES; i++)
+         kk_msl_free(&code[i]);
+   }
 
    const uint16_t missing = shader->targets & ~want.targets;
    if (shader->info.vs.has_ds && missing & (KK_TARGET_DEPTH | KK_TARGET_STENCIL)) {
@@ -3531,11 +3615,30 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
    if (vk_shader->pipeline.cache_obj.weak_owner != NULL &&
        vk_shader->pipeline.cache_obj.weak_owner == vk_dev->mem_cache &&
        !vk_validate_shader_binaries()) {
-      kk_shader_drop_msl(container_of(vk_dev, struct kk_device, vk), shader);
+      struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+      simple_mtx_lock(&dev->variant_lock);
+      kk_shader_drop_msl(dev, shader);
       shader->msl_dropped = true;
+      simple_mtx_unlock(&dev->variant_lock);
    }
 
    return true;
+}
+
+/* Nothing of the code need stay in memory. */
+static void
+kk_shader_stored(struct vk_device *vk_dev, struct vk_shader *vk_shader)
+{
+   struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+   struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
+
+   if (vk_validate_shader_binaries())
+      return;
+   simple_mtx_lock(&dev->variant_lock);
+   kk_shader_free_msl(shader);
+   memset(shader->msl_packed, 0, sizeof(shader->msl_packed));
+   shader->msl_dropped = shader->msl_stored = true;
+   simple_mtx_unlock(&dev->variant_lock);
 }
 
 static VkResult
@@ -3861,6 +3964,7 @@ kk_vk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
 static const struct vk_shader_ops kk_shader_ops = {
    .destroy = kk_vk_shader_destroy,
    .serialize = kk_shader_serialize,
+   .stored = kk_shader_stored,
    .get_executable_properties = kk_shader_get_executable_properties,
    .get_executable_statistics = kk_shader_get_executable_statistics,
    .get_executable_internal_representations =

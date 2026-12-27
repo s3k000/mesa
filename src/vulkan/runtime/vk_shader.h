@@ -158,6 +158,13 @@ struct vk_shader_ops {
                      const struct vk_shader *shader,
                      struct blob *blob);
 
+   /** What serialize() gave can be read back from now on
+    *
+    * See vk_pipeline_cache_object_ops::stored; the key is the shader's
+    * pipeline.cache_key. Optional.
+    */
+   void (*stored)(struct vk_device *device, struct vk_shader *shader);
+
    /** Returns executable properties for this shader
     *
     * This is equivalent to vkGetPipelineExecutableProperties(), only for a

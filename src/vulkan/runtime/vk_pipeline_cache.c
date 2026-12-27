@@ -196,32 +196,33 @@ vk_win32_cache_remove(const struct vk_pipeline_cache *cache,
       DeleteFileW(path);
 }
 
-static void
+/* Whether the file is there afterwards. */
+static bool
 vk_win32_cache_write(const struct vk_pipeline_cache *cache,
                      const void *key_data, size_t key_size, const void *data,
                      size_t data_size)
 {
    if (data == NULL || data_size == 0 || data_size > UINT32_MAX)
-      return;
+      return false;
 
    WCHAR path[MAX_PATH];
    if (!vk_win32_cache_path(cache, key_data, key_size, path, ARRAY_SIZE(path)))
-      return;
+      return false;
 
    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
-      return;
+      return true;
 
    WCHAR tmp[MAX_PATH];
    int n = _snwprintf(tmp, ARRAY_SIZE(tmp), L"%ls.tmp.%lu.%lu", path,
                       (unsigned long)GetCurrentProcessId(),
                       (unsigned long)GetCurrentThreadId());
    if (n < 0 || (size_t)n >= ARRAY_SIZE(tmp))
-      return;
+      return false;
 
    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                           FILE_ATTRIBUTE_NORMAL, NULL);
    if (f == INVALID_HANDLE_VALUE)
-      return;
+      return false;
 
    struct vk_win32_cache_hdr hdr = {
       .magic = VK_WIN32_CACHE_MAGIC,
@@ -242,8 +243,18 @@ vk_win32_cache_write(const struct vk_pipeline_cache *cache,
    }
    CloseHandle(f);
 
-   if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING))
-      DeleteFileW(tmp);
+   if (ok && MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING))
+      return true;
+   DeleteFileW(tmp);
+   return false;
+}
+
+static void
+vk_pipeline_cache_object_stored(struct vk_pipeline_cache *cache,
+                                struct vk_pipeline_cache_object *object)
+{
+   if (cache->weak_ref && object->ops->stored)
+      object->ops->stored(object);
 }
 #endif
 
@@ -613,8 +624,11 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
          object = vk_pipeline_cache_object_deserialize(cache, key_data, key_size,
                                                        wdata, wdata_size, ops);
          free(wdata);
-         if (object != NULL)
-            return vk_pipeline_cache_insert_object(cache, object);
+         if (object != NULL) {
+            object = vk_pipeline_cache_insert_object(cache, object);
+            vk_pipeline_cache_object_stored(cache, object);
+            return object;
+         }
          vk_win32_cache_remove(cache, key_data, key_size);
       }
 #endif
@@ -657,6 +671,18 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
    return object;
 }
 
+void *
+vk_pipeline_cache_read_stored(struct vk_pipeline_cache *cache,
+                              const void *key_data, size_t key_size,
+                              size_t *data_size)
+{
+#if !defined(ENABLE_SHADER_CACHE) && defined(_WIN32)
+   return vk_win32_cache_read(cache, key_data, key_size, data_size);
+#else
+   return NULL;
+#endif
+}
+
 struct vk_pipeline_cache_object *
 vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
                              struct vk_pipeline_cache_object *object)
@@ -691,8 +717,9 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
          blob_init(&blob);
 
          if (object->ops->serialize(object, &blob) && !blob.out_of_memory) {
-            vk_win32_cache_write(cache, object->key_data, object->key_size,
-                                 blob.data, blob.size);
+            if (vk_win32_cache_write(cache, object->key_data, object->key_size,
+                                     blob.data, blob.size))
+               vk_pipeline_cache_object_stored(cache, object);
          }
 
          blob_finish(&blob);

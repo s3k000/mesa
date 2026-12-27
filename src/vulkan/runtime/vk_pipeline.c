@@ -567,7 +567,17 @@ vk_pipeline_shader_destroy(struct vk_device *device,
    vk_shader_destroy(device, shader, &device->alloc);
 }
 
+static void
+vk_pipeline_shader_stored(struct vk_pipeline_cache_object *object)
+{
+   struct vk_shader *shader = vk_shader_from_cache_obj(object);
+
+   if (shader->ops->stored)
+      shader->ops->stored(shader->base.device, shader);
+}
+
 static const struct vk_pipeline_cache_object_ops pipeline_shader_cache_ops = {
+   .stored = vk_pipeline_shader_stored,
    .serialize = vk_pipeline_shader_serialize,
    .deserialize = vk_pipeline_shader_deserialize_cb,
    .destroy = vk_pipeline_shader_destroy,

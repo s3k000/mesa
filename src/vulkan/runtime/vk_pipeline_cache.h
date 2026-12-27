@@ -88,6 +88,16 @@ struct vk_pipeline_cache_object_ops {
     */
    void (*destroy)(struct vk_device *device,
                    struct vk_pipeline_cache_object *object);
+
+   /** What serialize() gave is in a file of its own now
+    *
+    * Only for objects of a cache with weak references, which are never
+    * serialized again, and only where the cache knows the file to be there.
+    * vk_pipeline_cache_read_stored() reads it.
+    *
+    * This function is optional.
+    */
+   void (*stored)(struct vk_pipeline_cache_object *object);
 };
 
 /** Base struct for cached objects
@@ -212,6 +222,15 @@ vk_pipeline_cache_create(struct vk_device *device,
 void
 vk_pipeline_cache_destroy(struct vk_pipeline_cache *cache,
                           const VkAllocationCallbacks *pAllocator);
+
+/** Reads the serialized form of an object that got its stored() call
+ *
+ * Returns NULL when the file is gone. To be freed with free().
+ */
+void *
+vk_pipeline_cache_read_stored(struct vk_pipeline_cache *cache,
+                              const void *key_data, size_t key_size,
+                              size_t *data_size);
 
 /** Attempts to look up an object in the cache by key
  *

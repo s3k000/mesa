@@ -1309,12 +1309,13 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
       mtl_depth_stencil_state *ds = gfx->depth_stencil_state;
       if (vs->targets != gfx->render.bound && unused_ok) {
          const struct kk_target_variant *v = kk_shader_target_variant(device, vs, &gfx->render);
-         if (v && v->render)
-            render = v->render;
+         render = v ? v->render : NULL;
          if (v && v->ds_handle)
             ds = v->ds_handle;
       }
-      mtl_render_set_pipeline_state(enc, render);
+      gfx->no_pipeline = !render;
+      if (render)
+         mtl_render_set_pipeline_state(enc, render);
       if (ds)
          mtl_set_depth_stencil_state(enc, ds);
    }
@@ -3451,6 +3452,8 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    kk_flush_gfx_state(cmd);
+   if (unlikely(cmd->state.gfx.no_pipeline))
+      return;
 
    data->restart = dyn->ia.primitive_restart_enable;
    data->restart_index = dyn->ia.primitive_restart_index;
@@ -4334,6 +4337,8 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
             }
 
             kk_flush_gfx_state(cmd);
+            if (unlikely(gfx->no_pipeline))
+               return;
             mtl_render_encoder *render = cs_get_render(cmd);
             if (gfx->render.view_mask)
                kk_set_view_mask(render, 0);
@@ -4471,6 +4476,8 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
       }
    }
    kk_flush_gfx_state(cmd);
+   if (unlikely(cmd->state.gfx.no_pipeline))
+      return;
    mtl_render_encoder *enc = cs_get_render(cmd);
    if (cmd->state.gfx.render.view_mask)
       kk_set_view_mask(enc, 0);

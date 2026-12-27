@@ -9,6 +9,10 @@
  * pipeline that names just what there is, in the same pass. No window.
  *
  * unused_targets [TEST...]     all without an argument; KK_DRIVER names the driver
+ *
+ * Windows: with GONE=1 and LOCALAPPDATA naming a folder of the test's own, "gone"
+ * deletes the driver's shader cache between making the pipelines and drawing. Then
+ * those draws are left out that need the code again, and all others are not.
  */
 #include "../vk_small.h"
 
@@ -20,7 +24,7 @@
 #define C1 2u
 #define D  4u
 
-enum kind { PLAIN, PART_MASK, BLEND, DYNAMIC, SAMPLES };
+enum kind { PLAIN, PART_MASK, BLEND, DYNAMIC, SAMPLES, GONE };
 
 static struct buf count;
 static VkDescriptorSet s0;
@@ -74,12 +78,30 @@ static VkPipeline pipeline(uint32_t names, enum kind kind)
          VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = kind == SAMPLES ? 4 : 1},
       .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = true, .depthWriteEnable = true,
-         .depthCompareOp = VK_COMPARE_OP_LESS},
+         .depthCompareOp = kind == GONE ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS},
       .pDynamicState = &(VkPipelineDynamicStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
          .dynamicStateCount = kind == DYNAMIC, .pDynamicStates = &(VkDynamicState){VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE}},
       .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 2, .pAttachments = cb}}, NULL, &p));
    return p;
+}
+
+static void forget(void)
+{
+#ifdef _WIN32
+   char at[MAX_PATH], file[MAX_PATH + 300];
+   snprintf(at, sizeof(at), "%s\\ruxn\\vk-shader-cache", getenv("LOCALAPPDATA"));
+   snprintf(file, sizeof(file), "%s\\*.rxvk", at);
+   WIN32_FIND_DATAA d;
+   unsigned n = 0;
+   HANDLE h = FindFirstFileA(file, &d);
+   for (BOOL more = h != INVALID_HANDLE_VALUE; more; more = FindNextFileA(h, &d)) {
+      snprintf(file, sizeof(file), "%s\\%s", at, d.cFileName);
+      n += DeleteFileA(file) != 0;
+   }
+   FindClose(h);
+   CHECK(n >= 8, "only %u files deleted", n);
+#endif
 }
 
 /* behind: the depth of all there is, in front of what is drawn or behind it */
@@ -91,6 +113,8 @@ static void every(enum kind kind, bool behind)
    VkPipeline p[8];
    for (uint32_t i = 0; i < 8; i++)
       p[i] = pipeline(i, kind);
+   if (kind == GONE && !behind)
+      forget();
    memset(count.p, 0, 64 * 8);
    begin();
    for (uint32_t k = 0; k < 2; k++)
@@ -140,7 +164,8 @@ static void every(enum kind kind, bool behind)
       uint32_t first[3] = {0};
       for (uint32_t right = 0; right < 2; right++) {
          const uint32_t both = there & (right ? there : names);
-         const bool drawn = !(both & D) || behind;
+         const bool left_out = kind == GONE && !right && (names ^ there) & (C0 | C1);
+         const bool drawn = !left_out && (!(both & D) || behind);
          /* With several samples the pixels between the strip's two triangles are of both. */
          CHECK(count.p[c * 2 + right] == (drawn ? S * S / 2 + (ms ? S : 0) : 0), "kind %d, names %u, there %u, half %u: %u drawn", kind, names,
                there, right, count.p[c * 2 + right]);
@@ -163,11 +188,12 @@ TEST(mask, PART_MASK)
 TEST(blend, BLEND)
 TEST(dynamic, DYNAMIC)
 TEST(samples, SAMPLES)
+TEST(gone, GONE)
 
 int main(int argc, char **argv)
 {
    static const struct test tests[] = {{"plain", test_plain}, {"mask", test_mask}, {"blend", test_blend}, {"dynamic", test_dynamic},
-                                       {"samples", test_samples}};
+                                       {"samples", test_samples}, {"gone", test_gone}};
    setvbuf(stdout, NULL, _IONBF, 0);
    VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT un = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT};
@@ -198,5 +224,5 @@ int main(int argc, char **argv)
                                                                   &set_layout}, &s0));
    UpdateDescriptorSets_(dev, 1, &(VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, s0, 0, 0, 1,
       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &(VkDescriptorBufferInfo){count.b, 0, VK_WHOLE_SIZE}}, 0, NULL);
-   return run_tests(argc, argv, tests, sizeof(tests) / sizeof(tests[0]));
+   return run_tests(argc, argv, tests, sizeof(tests) / sizeof(tests[0]) - !getenv("GONE"));
 }

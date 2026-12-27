@@ -244,6 +244,7 @@ struct kk_graphics_state {
    mtl_depth_stencil_state *depth_stencil_state;
    mtl_render_pass_descriptor *render_pass_descriptor;
    bool is_depth_stencil_dynamic;
+   bool no_pipeline;     /* none could be made for the pass: draws are left out */
    uint8_t conservative; /* what the viewports and the depth clip mode are for */
    bool is_cull_front_and_back;
    bool need_to_start_render_pass;

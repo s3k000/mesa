@@ -188,7 +188,7 @@ struct kk_target_variant {
    struct kk_target_variant *next;
    uint16_t targets;
    enum mtl_pixel_format rt_formats[MAX_DRAW_BUFFERS];
-   mtl_render_pipeline_state *render; /* NULL: Metal does not build it */
+   mtl_render_pipeline_state *render; /* NULL: draws nothing */
    /* The pipeline's own depth and stencil state without what is not there */
    mtl_depth_stencil_state *ds_handle;
 };
@@ -213,6 +213,8 @@ struct kk_shader {
    /* Transform feedback passes of a GS, code NULL where there is none. */
    struct msl_compile_data gs_xfb[KK_XFB_PASS_NUM];
    bool msl_dropped;
+   bool msl_stored; /* all of it, vk_pipeline_cache_read_stored() has it */
+   uint32_t msl_packed[MESA_SHADER_MESH_STAGES]; /* bytes the code has unpacked */
    uint16_t targets; /* KK_TARGET_* and colours the pipeline names */
    struct kk_target_variant *variants;
 };
