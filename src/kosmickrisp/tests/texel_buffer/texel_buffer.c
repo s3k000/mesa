@@ -175,15 +175,16 @@ main(void)
    VK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
 
-   /* The size of a texel, how many of Metal's make it, and their size */
+   /* The size of a texel, its components, how many of Metal's texels make it,
+    * and their size */
    static const struct {
-      const char *name; VkFormat format; uint32_t size, parts, part;
+      const char *name; VkFormat format; uint32_t size, comps, parts, part;
    } formats[] = {
-      {"R8", VK_FORMAT_R8_UINT, 1, 1, 1},
-      {"R32", VK_FORMAT_R32_UINT, 4, 1, 4},
-      {"RGBA32", VK_FORMAT_R32G32B32A32_UINT, 16, 1, 16},
-      {"RGB32", VK_FORMAT_R32G32B32_UINT, 12, 3, 4},
-      {"RGB8", VK_FORMAT_R8G8B8_UINT, 3, 3, 1},
+      {"R8", VK_FORMAT_R8_UINT, 1, 1, 1, 1},
+      {"R32", VK_FORMAT_R32_UINT, 4, 1, 1, 4},
+      {"RGBA32", VK_FORMAT_R32G32B32A32_UINT, 16, 4, 1, 16},
+      {"RGB32", VK_FORMAT_R32G32B32_UINT, 12, 3, 3, 4},
+      {"RGB8", VK_FORMAT_R8G8B8_UINT, 3, 3, 3, 1},
    };
    int wrong = 0;
    for (unsigned i = 0; i < 5; i++) {
@@ -265,9 +266,9 @@ main(void)
          VK(vkQueueWaitIdle(queue));
 
          /* std430: the size, then the vectors at 16 and 32 */
-         const uint32_t value = part == 1 ? 0x5a : 0x5a5a5a5a;
+         const uint32_t comps = formats[i].comps;
+         const uint32_t value = size / comps == 1 ? 0x5a : 0x5a5a5a5a;
          const uint32_t *t = out + 4, *past = out + 8;
-         const uint32_t comps = size / part;
          bool ok = out[0] == (uint32_t)expect;
          for (uint32_t c = 0; c < 4; c++) {
             ok &= t[c] == (c < comps ? value : c == 3);

@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_atomic_float : require
+
+/* DenormFlushToZero or DenormPreserve, for 32 bits */
+#ifdef FLUSH
+spirv_execution_mode(capabilities = [4465], extensions = ["SPV_KHR_float_controls"], 4460, 32);
+#else
+spirv_execution_mode(capabilities = [4464], extensions = ["SPV_KHR_float_controls"], 4459, 32);
+#endif
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer In { uint a, b, half_, big; } i;
+layout(set = 0, binding = 1, std430) buffer Out { uint r[]; } o;
+layout(set = 0, binding = 2, std430) buffer Atomic { float add; } m;
+
+void main()
+{
+   /* a and b are denormal, -b too, big is 2^100 */
+   float a = uintBitsToFloat(i.a), b = uintBitsToFloat(i.b);
+   float big = uintBitsToFloat(i.big);
+   uint n = 0u;
+   /* These flush */
+   o.r[n++] = floatBitsToUint(-a);
+   o.r[n++] = floatBitsToUint(abs(b));
+   o.r[n++] = floatBitsToUint(-(-a));
+   o.r[n++] = floatBitsToUint(a + abs(b));
+   o.r[n++] = floatBitsToUint(a - b);
+   o.r[n++] = floatBitsToUint(uintBitsToFloat(i.a + 0x007ffffdu) * 0.25);
+   o.r[n++] = floatBitsToUint(min(a, big));
+   o.r[n++] = floatBitsToUint(max(a, -big));
+   o.r[n++] = floatBitsToUint(clamp(a, -big, big));
+   o.r[n++] = floatBitsToUint(mix(a, a, 0.5));
+   o.r[n++] = floatBitsToUint(fma(a, 1.0, 0.0));
+   o.r[n++] = floatBitsToUint(dot(vec2(a), vec2(1.0)));
+   o.r[n++] = floatBitsToUint(subgroupAdd(a));
+   o.r[n++] = floatBitsToUint(subgroupMin(a));
+   o.r[n++] = floatBitsToUint(subgroupInclusiveMax(a));
+   o.r[n++] = floatBitsToUint(length(vec2(a, 0.0)));
+   atomicAdd(m.add, a);
+   o.r[n++] = floatBitsToUint(m.add);
+   /* These keep the bits in either mode */
+   o.r[n++] = floatBitsToUint(a);
+   o.r[n++] = floatBitsToUint(i.half_ != 0u ? b : big);
+   vec4 v = vec4(big, a, b, big);
+   o.r[n++] = floatBitsToUint(v[i.half_]);
+}
