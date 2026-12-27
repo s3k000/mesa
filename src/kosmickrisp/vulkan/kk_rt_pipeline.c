@@ -829,6 +829,16 @@ kk_rt_copy_sbt_region(const VkStridedDeviceAddressRegionKHR *src)
    };
 }
 
+/* KK_KOSM_RT_STACK_MB=N: other than KK_RT_MAX_SCRATCH_BYTES, for measuring */
+DEBUG_GET_ONCE_NUM_OPTION(rt_stack_mb, "KK_KOSM_RT_STACK_MB",
+                          KK_RT_MAX_SCRATCH_BYTES >> 20)
+
+static uint32_t
+max_scratch_bytes(void)
+{
+   return (uint32_t)CLAMP(debug_get_option_rt_stack_mb(), 1, 256) << 20;
+}
+
 static bool
 kk_rt_compute_worker_budget(struct kk_cmd_buffer *cmd,
                             const struct kk_rt_pipeline *pipeline,
@@ -839,6 +849,10 @@ kk_rt_compute_worker_budget(struct kk_cmd_buffer *cmd,
    if (cmd->state.rt.stack_size_set)
       call_stack = MAX2((uint64_t)cmd->state.rt.stack_size,
                         (uint64_t)pipeline->min_stack_size);
+
+   /* No kernel for one shader needs more than this. */
+   if (pipeline->split)
+      call_stack = MAX2(call_stack, (uint64_t)pipeline->default_stack_size);
 
    call_stack = MAX2(call_stack, 256ull);
 
@@ -857,13 +871,8 @@ kk_rt_compute_worker_budget(struct kk_cmd_buffer *cmd,
    const uint32_t stack_stride =
       (uint32_t)MIN2(stride64, KK_RT_MAX_STACK_STRIDE);
 
-   uint32_t cap_workers = KK_RT_MAX_SCRATCH_BYTES / stack_stride;
-   cap_workers &= ~(KK_RT_LOCAL_SIZE - 1u);
-   if (cap_workers < KK_RT_LOCAL_SIZE)
-      cap_workers = KK_RT_LOCAL_SIZE;
-
    *stack_stride_out = stack_stride;
-   *max_workers_out = MIN2(cap_workers, KK_RT_MAX_WORKERS);
+   *max_workers_out = kk_rt_max_workers(stack_stride, max_scratch_bytes());
    return true;
 }
 
@@ -1134,7 +1143,24 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
          tables && tables[0].size >= KK_RT_HANDLE_SIZE ? tables[0].addr : 0u,
       .seen_addr = set.seen_addr,
    };
-   typed_memcpy(prep_args.tries, set.tries, KK_RT_TRIES);
+   for (uint32_t i = 0; i < KK_RT_TRIES; i++) {
+      /* All kernels have the same memory, which each divides by its own need. */
+      const uint32_t own = set.forms[i].own_stack_size
+                              ? kk_rt_own_stride(set.forms[i].own_stack_size)
+                              : stack_stride;
+      if (!set.kernels[i])
+         continue;
+      if (!set.forms[i].inlined && own > stack_stride) {
+         assert(!"a kernel needs more than its pipeline");
+         set.kernels[i] = NULL; /* the kernel of all shaders runs it */
+         continue;
+      }
+      prep_args.tries[i] = set.tries[i];
+      prep_args.try_groups[i] =
+         set.forms[i].inlined ? 0u
+                        : kk_rt_max_workers(own, max_workers * stack_stride) /
+                             KK_RT_LOCAL_SIZE;
+   }
    /* The kernel of all shaders is not there yet: the commands are cut behind
     * the step, which says whose kernel the launch needs. */
    const bool open = pipeline->split && !set.whole;

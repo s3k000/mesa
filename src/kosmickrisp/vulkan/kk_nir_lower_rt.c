@@ -2833,6 +2833,16 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    nir_def *ind_dims_addr = load_rt_param(
       &ub, 1, 64, offsetof(struct kk_rt_dispatch_params, indirect_dims_addr), 8);
 
+   if (pipeline->only_raygen) {
+      /* The step before the launch gave it no more threads than have room. */
+      max_workers = nir_imul_imm(
+         &ub, nir_channel(&ub, nir_load_num_workgroups(&ub), 0),
+         KK_RT_LOCAL_SIZE);
+      if (pipeline->own_stack_size)
+         stack_stride =
+            nir_imm_int(&ub, kk_rt_own_stride(pipeline->own_stack_size));
+   }
+
    nir_push_if(&ub, nir_ult(&ub, worker_id, max_workers));
    {
       nir_def *wbase = nir_iadd(
@@ -3126,7 +3136,8 @@ copy_indirect_tables(nir_builder *b, nir_def *tables_addr, nir_def *params_addr)
  * read, and one whose record is none of ours runs nothing (emit_sbt_lookup). */
 static nir_def *
 choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
-              nir_def *out_addr, nir_def *command)
+              nir_def *out_addr, nir_def *command, nir_def *ray_groups,
+              nir_def *slot_groups)
 {
    static_assert(offsetof(VkTraceRaysIndirectCommand2KHR,
                           raygenShaderRecordAddress) == 0 &&
@@ -3171,11 +3182,18 @@ choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
    nir_def *none = nir_imm_zero(b, 3, 32);
    nir_def *left = nir_ine_imm(b, id, 0);
    nir_def *left_any = left;
+   nir_def *runs = nir_ine_imm(b, nir_channel(b, command, 0), 0);
    command = nir_bcsel(b, left, command, none);
    for (uint32_t i = 0; i < KK_RT_TRIES; i++) {
       nir_def *hit = nir_iand(b, left, nir_ieq(b, id, ARG(tries[i], 32)));
+      nir_def *most = ARG(try_groups[i], 32);
+      nir_def *groups =
+         nir_bcsel(b, nir_ieq_imm(b, most, 0), slot_groups,
+                   nir_umin(b, ray_groups, most));
+      nir_def *its = nir_vec3(b, groups, nir_channel(b, command, 1),
+                              nir_channel(b, command, 2));
       nir_store_global(
-         b, nir_bcsel(b, hit, command, none),
+         b, nir_bcsel(b, nir_iand(b, hit, runs), its, none),
          nir_iadd_imm(b, out_addr,
                       (1u + i) * sizeof(VkDispatchIndirectCommand)),
          .align_mul = 4, .write_mask = 0x7);
@@ -3272,7 +3290,9 @@ kk_rt_build_indirect_prep_nir(bool choose)
 
    nir_def *ls64 = nir_u2u64(b, nir_umax(b, local_size, nir_imm_int(b, 1)));
    nir_def *mg64 = nir_u2u64(b, max_groups);
-   nir_def *max_workers64 = nir_imul(b, mg64, ls64);
+   /* Kernels to choose from may have room for more threads than max_groups. */
+   nir_def *max_workers64 = choose ? nir_imm_int64(b, 1ull << 31)
+                                   : nir_imul(b, mg64, ls64);
 
    /* Saturate intermediate product against max_workers64 so 64-bit math can
     * never overflow even if w, h, d are near UINT32_MAX. */
@@ -3289,11 +3309,12 @@ kk_rt_build_indirect_prep_nir(bool choose)
       nir_iadd_imm(b, root, offsetof(struct kk_rt_indirect_prep_args, thread_per_slot)),
       .align_mul = 4);
    const struct launch_grid grid = build_launch_grid(b, dims);
-   groups64 = nir_bcsel(
-      b, nir_ine_imm(b, per_slot, 0),
-      nir_u2u64(b, nir_udiv(b, nir_iadd(b, grid.slots, nir_iadd_imm(b, local_size, -1)),
-                            local_size)),
-      groups64);
+   nir_def *ray_groups = nir_u2u32(b, groups64);
+   nir_def *slot_groups =
+      nir_udiv(b, nir_iadd(b, grid.slots, nir_iadd_imm(b, local_size, -1)),
+               local_size);
+   groups64 = nir_bcsel(b, nir_ine_imm(b, per_slot, 0),
+                        nir_u2u64(b, slot_groups), groups64);
    nir_def *groups_x = nir_bcsel(
       b, nir_iand(b, run, nir_inot(b, any_zero)),
       nir_u2u32(b, nir_umin(b, groups64, mg64)), nir_imm_int(b, 0));
@@ -3318,7 +3339,8 @@ kk_rt_build_indirect_prep_nir(bool choose)
    nir_pop_if(b, NULL);
 
    if (choose)
-      command = choose_kernel(b, root, tables_addr, out_addr, command);
+      command = choose_kernel(b, root, tables_addr, out_addr, command,
+                              ray_groups, slot_groups);
    nir_store_global(b, command, out_addr, .align_mul = 4, .write_mask = 0x7);
 
    NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);

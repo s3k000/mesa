@@ -55,9 +55,15 @@ VkResult kk_rt_split_create(struct kk_device *dev,
                             struct kk_rt_split **split_out);
 void kk_rt_split_unref(struct kk_rt_split *split);
 
+/* What a launch has to know of a kernel for one shader */
+struct kk_rt_kernel_form {
+   bool inlined;
+   uint32_t own_stack_size; /* of kk_rt_pipeline */
+};
 struct kk_rt_kernel_set {
    uint32_t tries[KK_RT_TRIES]; /* IDs of ray generation shaders, 0 for none */
    mtl_compute_pipeline_state *kernels[KK_RT_TRIES]; /* theirs, or NULL */
+   struct kk_rt_kernel_form forms[KK_RT_TRIES];
    mtl_compute_pipeline_state *whole; /* NULL while it is not ready */
    uint64_t seen_addr;
 };

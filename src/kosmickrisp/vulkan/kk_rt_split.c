@@ -69,6 +69,7 @@ struct kk_rt_kernel {
    uint8_t key[BLAKE3_KEY_LEN];
    enum kernel_state state;
    mtl_compute_pipeline_state *pso;
+   struct kk_rt_kernel_form form;
 };
 
 /* Kernels live as long as the device: a program that grows its pipeline makes
@@ -105,6 +106,7 @@ struct kk_rt_split {
    uint32_t launched_known, try_count;
    uint32_t tries[KK_RT_TRIES];
    mtl_compute_pipeline_state *kernels[KK_RT_TRIES];
+   struct kk_rt_kernel_form forms[KK_RT_TRIES];
    mtl_compute_pipeline_state *whole;
    bool whole_started, whole_said;
 };
@@ -318,7 +320,8 @@ kernel_key(const struct kk_rt_split *split, uint32_t raygen,
 
 /* A pipeline of the shaders of one kernel, for kk_rt_build_uber_shader */
 static mtl_compute_pipeline_state *
-build_kernel(const struct kk_rt_split *split, uint32_t raygen)
+build_kernel(const struct kk_rt_split *split, uint32_t raygen,
+             struct kk_rt_kernel_form *form)
 {
    struct kk_device *dev = split->dev;
    const uint32_t reach = reach_of(split, raygen);
@@ -365,6 +368,16 @@ build_kernel(const struct kk_rt_split *split, uint32_t raygen)
 #undef NOW
    }
 
+   /* How deep callable shaders go, only the program knows and says for the whole
+    * pipeline. */
+   if (raygen && !(reach & KK_RT_REACHES_CALLABLE)) {
+      if (kk_rt_measure_stacks(&part) != VK_SUCCESS)
+         goto out;
+      if (part.default_stack_size <=
+          KK_RT_MAX_STACK_STRIDE - KK_RT_WORKER_HEADER_SIZE)
+         part.own_stack_size = part.default_stack_size;
+   }
+
    nir_shader *uber = NULL;
    if (kk_rt_build_uber_shader(dev, &part, split->layout, split->flags,
                                &uber) == VK_SUCCESS)
@@ -376,13 +389,15 @@ out:
    free(part.stages);
    free(part.groups);
    free(now);
+   *form = (struct kk_rt_kernel_form){part.inline_calls, part.own_stack_size};
    return pso;
 }
 
 /* The kernel of the ray generation shader, or of all for 0. Makes it, or waits
  * for whoever is at it. */
 static mtl_compute_pipeline_state *
-get_kernel(struct kk_rt_split *split, uint32_t raygen)
+get_kernel(struct kk_rt_split *split, uint32_t raygen,
+           struct kk_rt_kernel_form *form_out)
 {
    struct kk_rt_kernels *k = split->dev->rt.kernels;
    uint8_t key[BLAKE3_KEY_LEN];
@@ -410,12 +425,14 @@ get_kernel(struct kk_rt_split *split, uint32_t raygen)
       k->made++;
       mtx_unlock(&k->lock);
 
-      mtl_compute_pipeline_state *pso = build_kernel(split, raygen);
+      struct kk_rt_kernel_form form;
+      mtl_compute_pipeline_state *pso = build_kernel(split, raygen, &form);
       if (!pso)
          mesa_loge("kk: no kernel for ray generation shader %08x", raygen);
 
       mtx_lock(&k->lock);
       kernel->pso = pso;
+      kernel->form = form;
       kernel->state = KERNEL_DONE;
       cnd_broadcast(&k->built);
    } else {
@@ -424,6 +441,8 @@ get_kernel(struct kk_rt_split *split, uint32_t raygen)
          cnd_wait(&k->built, &k->lock);
    }
    mtl_compute_pipeline_state *pso = kernel->pso;
+   if (form_out)
+      *form_out = kernel->form;
    if (!raygen)
       split->whole = pso;
    mtx_unlock(&k->lock);
@@ -471,11 +490,14 @@ static void
 build_try(struct kk_rt_split *split, uint32_t raygen)
 {
    struct kk_rt_kernels *k = split->dev->rt.kernels;
-   mtl_compute_pipeline_state *pso = get_kernel(split, raygen);
+   struct kk_rt_kernel_form form = {0};
+   mtl_compute_pipeline_state *pso = get_kernel(split, raygen, &form);
    mtx_lock(&k->lock);
    for (uint32_t i = 0; raygen && i < split->try_count; i++) {
-      if (split->tries[i] == raygen)
+      if (split->tries[i] == raygen) {
          split->kernels[i] = pso;
+         split->forms[i] = form;
+      }
    }
    mtx_unlock(&k->lock);
 }
@@ -664,6 +686,7 @@ kk_rt_split_kernels(struct kk_rt_split *split, bool may_cut,
       if (!is_ready(split, split->kernels[i]))
          continue;
       set->tries[n] = split->tries[i];
+      set->forms[n] = split->forms[i];
       set->kernels[n++] = split->kernels[i];
    }
    mtx_unlock(&k->lock);
@@ -675,7 +698,7 @@ kk_rt_split_kernels(struct kk_rt_split *split, bool may_cut,
    set->whole = ready_whole(split);
    if (!set->whole && !may_cut) {
       say_whole(split, "commands that may be pending twice are not cut");
-      set->whole = get_kernel(split, 0);
+      set->whole = get_kernel(split, 0, NULL);
    }
    return set->whole || may_cut;
 }
@@ -757,7 +780,7 @@ kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
       why = ours ? "the driver could not make the shader's own"
                  : "the record names a shader of another pipeline";
       if (ours)
-         pso = get_kernel(split, id);
+         pso = get_kernel(split, id, NULL);
       /* Metal may refuse it, and nothing would run. When that takes too long to
        * tell, the helper gets it as it is, and the commands wait for it there. */
       const int64_t start = os_time_get_nano();
@@ -781,7 +804,7 @@ kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
       return false;
    if (!pso) {
       say_whole(split, why);
-      pso = get_kernel(split, 0);
+      pso = get_kernel(split, 0, NULL);
    }
    if (!pso)
       return false;

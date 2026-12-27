@@ -33,6 +33,12 @@ test_deserialize(void *ctx, const nir_shader_compiler_options *o, struct blob_re
    return rzalloc(NULL, nir_shader);
 }
 VkResult
+kk_rt_measure_stacks(struct kk_rt_pipeline *p)
+{
+   p->default_stack_size = 256 + p->only_raygen % 5 * 16;
+   return VK_SUCCESS;
+}
+VkResult
 kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *p, const struct vk_pipeline_layout *l, VkPipelineCreateFlags2KHR f, nir_shader **out)
 {
    makes_whole = !p->only_raygen;
@@ -40,6 +46,8 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *p, const s
    if (p->only_raygen ? p->only_raygen == p_atomic_read(&failing)
                       : p_atomic_read(&failing_whole))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   /* Only a kernel for one shader goes by its own stack. */
+   CHECK(p->own_stack_size == (p->only_raygen ? 256 + p->only_raygen % 5 * 16 : 0));
    *out = rzalloc(NULL, nir_shader);
    return VK_SUCCESS;
 }
@@ -157,6 +165,7 @@ runs(struct kk_rt_split *split, uint32_t raygen)
    CHECK(kk_rt_split_kernels(split, false, &set) && set.whole && set.seen_addr == 0x5000);
    for (uint32_t i = 0; i < KK_RT_TRIES; i++) {
       CHECK(!set.tries[i] == !set.kernels[i]);
+      CHECK(!set.tries[i] || set.forms[i].own_stack_size == 256 + set.tries[i] % 5 * 16);
       if (set.tries[i] == raygen)
          return *(uint32_t *)set.kernels[i];
    }

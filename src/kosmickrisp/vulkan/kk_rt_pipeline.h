@@ -41,6 +41,14 @@ struct vk_pipeline_layout;
 #define KK_RT_MAX_SCRATCH_BYTES         (32u << 20)
 #define KK_RT_MAX_STACK_STRIDE          (4u << 20)
 
+/* The workers that have room in so many bytes, at least one threadgroup */
+static inline uint32_t
+kk_rt_max_workers(uint32_t stack_stride, uint32_t bytes)
+{
+   const uint32_t room = (bytes / stack_stride) & ~(KK_RT_LOCAL_SIZE - 1u);
+   return CLAMP(room, KK_RT_LOCAL_SIZE, KK_RT_MAX_WORKERS);
+}
+
 /* Per-worker header at offset 0 of each worker's stack slice:
  *   [0..31]  candidate hit attributes (written by Intersection, read by AnyHit)
  *   [32..63] committed procedural hit attributes (copied to CHIT frame on hit)
@@ -174,14 +182,17 @@ struct kk_rt_indirect_prep_args {
    /* For pipelines that are split (kk_rt_split.h). dispatch_out_addr gets
     * 1 + KK_RT_TRIES commands then: when the ray generation shader's record
     * names tries[i], the one at 1 + i has the launch, else the first. The
-    * others are empty, and all of them when there is nothing to run. */
+    * others are empty, and all of them when there is nothing to run.
+    * try_groups[i] is the most threadgroups that have room for that kernel's
+    * stack, or 0 for an inlined one, with a thread for each slot. */
    uint64_t record_addr; /* or 0, when it is in the command at tables_addr */
    uint64_t seen_addr;   /* KK_RT_SEEN_IDS words */
    uint32_t tries[KK_RT_TRIES];
+   uint32_t try_groups[KK_RT_TRIES];
    uint64_t found_addr; /* or 0: gets the ID, or ~0 when nothing runs */
 };
 static_assert(sizeof(struct kk_rt_indirect_prep_args) ==
-                 88 + 4 * KK_RT_TRIES,
+                 88 + 8 * KK_RT_TRIES,
               "kk_rt_indirect_prep_args layout");
 
 /* IDs of a shader and of the parts it is split into where it calls others.
@@ -234,6 +245,10 @@ struct kk_rt_pipeline {
     * for, or 0 for all. The step before the launch gives it no others. */
    uint32_t only_raygen;
    bool never_inline;
+   /* With only_raygen: the stack that the shaders of this kernel need, not those
+    * of the whole pipeline, or 0 to go by the launch's stack_stride. The launch
+    * has only as many threads as have room (kk_rt_own_stride). */
+   uint32_t own_stack_size;
    uint32_t used_tex_sets_mask;
 
    uint32_t stage_count;
@@ -244,6 +259,12 @@ struct kk_rt_pipeline {
 
    mtl_compute_pipeline_state *uber_pso;
 };
+
+static inline uint32_t
+kk_rt_own_stride(uint32_t own_stack_size)
+{
+   return align(KK_RT_WORKER_HEADER_SIZE + own_stack_size, 16u);
+}
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE)
