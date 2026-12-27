@@ -46,7 +46,8 @@ int main(int c,char**v){
   VkCommandPool cp;VkCommandBuffer cb;OK(F(CreateCommandPool)(dev,&(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&cp));
   OK(F(AllocateCommandBuffers)(dev,&(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,NULL,cp,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1},&cb));
   OK(F(BeginCommandBuffer)(cb,&(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=getenv("SIMULTANEOUS")?VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT:0}));F(CmdBindPipeline)(cb,VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,p);
-  VkStridedDeviceAddressRegionKHR r={0x100000,64,64},z={0};F(CmdTraceRaysKHR)(cb,&r,&z,&z,&z,8,4,1);F(CmdTraceRaysIndirectKHR)(cb,&r,&z,&z,&z,0x200000);
+  VkStridedDeviceAddressRegionKHR r={0x100000,64,64},z={0};struct timespec x0,x1;const int many=getenv("LAUNCHES")?atoi(getenv("LAUNCHES")):1;clock_gettime(CLOCK_MONOTONIC,&x0);for(int i=0;i<many;i++)F(CmdTraceRaysKHR)(cb,&r,&z,&z,&z,8,4,1);
+  clock_gettime(CLOCK_MONOTONIC,&x1);if(many>1)printf("launches %d recorded in %ld us\n",many,(x1.tv_sec-x0.tv_sec)*1000000+(x1.tv_nsec-x0.tv_nsec)/1000);F(CmdTraceRaysIndirectKHR)(cb,&r,&z,&z,&z,0x200000);
   VkResult e=F(EndCommandBuffer)(cb);printf("recorded %d\n",e);fflush(stdout);
   if(submit){VkQueue q;F(GetDeviceQueue)(dev,0,0,&q);const char*rg=getenv("RG"); /* the shader that the step finds */
    if(rg){char t[16];sprintf(t,"%x",h[atoi(rg)*8+1]);setenv("KOSM_TEST_ANSWER",t,1);}
@@ -56,7 +57,7 @@ int main(int c,char**v){
    if(open==2)OK(F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,&sg,.signalSemaphoreCount=1,.pSignalSemaphores=&sem},0));
    struct timespec a,b;for(int i=0;i<times;i++){clock_gettime(CLOCK_MONOTONIC,&a);e=F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,open?&ts:NULL,.waitSemaphoreCount=!!open,.pWaitSemaphores=&sem,.pWaitDstStageMask=&all,.commandBufferCount=1,.pCommandBuffers=&cb},0);clock_gettime(CLOCK_MONOTONIC,&b);
     if(open==1)OK(F(SignalSemaphore)(dev,&(VkSemaphoreSignalInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,NULL,sem,1}));
-    printf("submitted %d in %ld ms, idle %d\n",e,(b.tv_sec-a.tv_sec)*1000+(b.tv_nsec-a.tv_nsec)/1000000,F(QueueWaitIdle)(q));fflush(stdout);}}
+    printf("submitted %d in %ld ms, idle %d\n",e,(b.tv_sec-a.tv_sec)*1000+(b.tv_nsec-a.tv_nsec)/1000000,F(QueueWaitIdle)(q));clock_gettime(CLOCK_MONOTONIC,&b);printf("done in %ld us\n",(b.tv_sec-a.tv_sec)*1000000+(b.tv_nsec-a.tv_nsec)/1000);fflush(stdout);}}
   F(DestroyCommandPool)(dev,cp,NULL);}
  if(more){((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);puts("another pipeline");fflush(stdout);at=more;more=0;goto again;}
  ((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);((PFN_vkDestroyPipelineLayout)g(dev,"vkDestroyPipelineLayout"))(dev,pl,NULL);((PFN_vkDestroyDescriptorSetLayout)g(dev,"vkDestroyDescriptorSetLayout"))(dev,sl,NULL);

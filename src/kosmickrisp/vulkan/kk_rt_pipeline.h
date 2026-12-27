@@ -145,8 +145,9 @@ bool kk_rt_stats(void);
 /* KK_RT_MAX_STEPS or less */
 uint32_t kk_rt_max_steps(void);
 
-/* How many kernels for one ray generation shader a launch may choose from */
-#define KK_RT_TRIES 8u
+/* How many kernels for one ray generation shader a launch may choose from. Only
+ * those that are there cost it something. */
+#define KK_RT_TRIES 16u
 
 /* Where launches write what they found: an ID has its place by its low bits. */
 #define KK_RT_SEEN_IDS 256u

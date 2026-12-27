@@ -211,10 +211,10 @@ record_many(void *data)
 {
    struct kk_rt_split **splits = data;
    for (uint32_t i = 0; i < 200; i++) {
-      if (i % 20 == 0)
-         found(100 + i / 20);
+      if (i % 10 == 0)
+         found(100 + i / 10);
       kk_rt_split_heed(splits[0]->dev);
-      runs(splits[i % 2], 100 + i % 12);
+      runs(splits[i % 2], 100 + i % 22);
    }
    return 0;
 }
@@ -280,7 +280,7 @@ main(int argc, char **argv)
    tells = true;
 
    /* Eight threads record launches of two equal pipelines, and the GPU finds
-    * ten shaders meanwhile. */
+    * twenty shaders meanwhile. */
    start(&w);
    struct kk_rt_split *ab[2] = {pipeline(&w, 2), pipeline(&w, 2)};
    thrd_t threads[8];
@@ -292,9 +292,9 @@ main(int argc, char **argv)
    whole(ab[0]), whole(ab[1]);
    util_queue_finish(&w.dev.rt.kernels->queue);
    const uint32_t made = p_atomic_read(&built);
-   CHECK(made >= 1 + KK_RT_TRIES && made <= 11); /* the one of all is one of them */
+   CHECK(made >= 1 + KK_RT_TRIES && made <= 21); /* the one of all is one of them */
    uint32_t small = 0;
-   for (uint32_t id = 100; id < 110; id++)
+   for (uint32_t id = 100; id < 120; id++)
       small += runs(ab[0], id) != whole(ab[0]);
    CHECK(small == KK_RT_TRIES); /* the others run the one of all */
    CHECK(whole(ab[0]) == whole(ab[1]) && p_atomic_read(&published) >= made);

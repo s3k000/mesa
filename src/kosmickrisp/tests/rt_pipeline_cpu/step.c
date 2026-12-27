@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-enum { TRIES = 8, SEEN = 256, MAGIC = 0x4b4b5254 };
+enum { TRIES = 16, SEEN = 256, MAGIC = 0x4b4b5254 };
 struct args { uint64_t dims, out, cond; uint32_t max_groups, local, cond_on, cond_inv; uint64_t tables, params; uint32_t per_slot, pad; uint64_t record, seen; uint32_t tries[TRIES]; uint64_t found; };
 extern void main_entrypoint(void *);
 void tick(void) {}
