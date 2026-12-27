@@ -1080,11 +1080,12 @@ kk_rt_record_parts(struct kk_cmd_buffer *cmd, struct kk_rt_pipeline *pipeline,
       const uint64_t command =
          rounds->gpu + (1u + r) * sizeof(VkDispatchIndirectCommand);
       for (uint32_t n = 0; n <= hits; n++) {
-         /* The hit kernels have different threads to go on with. */
-         if (n == 0 || n == hits)
-            mtl_barrier_after_encoder_stages(
-               encoder, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
-               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         /* Also between two hit kernels: each of them reads what every thread
+          * that waits has left, to see whether it has the shader, and begins a
+          * frame on its stack. The one that has it writes both. */
+         mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
          places[cut->place_count++] = kosm_compute_leave_pipeline(encoder);
          mtl_dispatch_threadgroups_with_indirect_buffer(encoder, command,
                                                         local_size);
