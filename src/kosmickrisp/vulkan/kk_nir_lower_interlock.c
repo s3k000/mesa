@@ -101,7 +101,11 @@ once(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * first to pass them, as Metal does not run it for the others.
  *
  * What an atomic returns is known to that sample only; the colours of the
- * others are undefined where they depend on it. */
+ * others are undefined where they depend on it.
+ *
+ * Still written twice (M6, a plain Metal program as well): the pixels along the
+ * cut where the GPU cuts a triangle that leaves the viewport or the depths from 0
+ * to 1. Each part is a triangle of its own there, with some of the samples. */
 bool
 kk_nir_write_once_a_pixel(nir_shader *nir)
 {
