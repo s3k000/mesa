@@ -362,7 +362,7 @@ static void touch(unsigned how, uint32_t samples)
    const VkResult r = pipeline(touch_frag, sizeof(touch_frag), samples, true, &p);
    conservative = 0;
    OK(r);
-   unsigned touched = 0, missed = 0, more = 0, too_far = 0, twice = 0, wrong = 0, face = 0, part = 0, by_kind[8] = {0};
+   unsigned touched = 0, missed = 0, more = 0, too_far = 0, twice = 0, wrong = 0, horizon = 0, face = 0, part = 0, by_kind[8] = {0};
    for (uint32_t round = 0; round < 60; round++) {
       float (*v)[4] = (void *)tris.p;
       for (uint32_t i = 0; i < 8; i++)
@@ -425,23 +425,27 @@ static void touch(unsigned how, uint32_t samples)
             const float *f = (const float *)o;
             /* The depth is not clamped yet when the shader has it. */
             const double e = 1e-3 * (1 + most) + steep, ea = (2e-3 * (1 + most / over) + steep / over * (3 + most / over)) / over;
-            wrong += fabs(f[1] - a) > ea || fabs(f[2] - b) > 2 * ea || fabs(f[4] - z) > e || fabs(f[5] - over) > e ||
+            const bool bad = fabs(f[1] - a) > ea || fabs(f[2] - b) > 2 * ea || fabs(f[4] - z) > e || fabs(f[5] - over) > e ||
                      (i < 7 && fabs(f[3] - X) > 1e-3 * (1 + most / over) + steep / over * (1 + most / over));
+            /* With several samples w is held still in the pixels that the line goes
+             * through where the plane is behind the eye. */
+            const double slope = (fabs(c[0][0] + c[1][0] + c[2][0]) + fabs(c[0][1] + c[1][1] + c[2][1])) / fabs(det) * 2 / S;
+            const bool on_line = samples > 1 && over < 0.55 * slope;
+            wrong += bad && !on_line;
+            horizon += bad && on_line;
          }
       }
    }
    printf("  %s%s, %u samples: %u pixels touched, %u missed (by kind: %u %u %u %u %u %u %u %u), %u more drawn, %u of them half a pixel "
-          "off and more, %u twice, %u not covered whole, %u with wrong values, %u with the wrong side\n", clip ? "clipped" : "clamped",
+          "off and more, %u twice, %u not covered whole, %u with wrong values, %u more at the horizon, %u with the wrong side\n", clip ? "clipped" : "clamped",
           how & 4 ? ", geometry shader" : "", samples, touched, missed, by_kind[0], by_kind[1], by_kind[2], by_kind[3],
-          by_kind[4], by_kind[5], by_kind[6], by_kind[7], more, too_far, twice, part, wrong, face);
+          by_kind[4], by_kind[5], by_kind[6], by_kind[7], more, too_far, twice, part, wrong, horizon, face);
    CHECK(touched > 50000, "too little drawn");
    CHECK(!missed, "pixels missed");
    CHECK(!too_far, "pixels drawn that are not near");
    CHECK(!twice, "pixels drawn twice");
    CHECK(!part, "samples not covered");
-   /* With several samples the pixels in a steep triangle that are nearest to where
-    * its plane goes behind the eye have the values of a w held still. */
-   CHECK(wrong <= (samples > 1 ? touched / 500 : 0), "values");
+   CHECK(!wrong, "values");
    CHECK(!face, "side");
 }
 
