@@ -155,22 +155,24 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    mtl_offset_B -= skip_B;
 
    enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
-   uint32_t width_px = view->vk.elements;
    enum pipe_format component = kk_held_as_component_format(pdev, p_format);
    /* The aligned offset need not be a multiple of three components away. */
    if (skip_B)
       component = kk_texel_buffer_component_format(p_format);
    if (component != PIPE_FORMAT_NONE) {
       p_format = component;
-      width_px *= 3u;
       view->three_component = true;
    }
    assert(skip_B % util_format_get_blocksize(p_format) == 0);
    view->first_texel = skip_B / util_format_get_blocksize(p_format);
-   width_px += view->first_texel;
    /* D3D12 has no limit for the elements of a view, and the helper gives up a
-    * context that asks for more than Metal takes. */
-   width_px = MIN2(width_px, KK_MAX_TEXEL_BUFFER_WIDTH);
+    * context that asks for more than Metal takes. Whole elements are left out:
+    * the shader takes the size from the width. */
+   const uint32_t texels = view->three_component ? 3u : 1u;
+   const uint32_t elements =
+      MIN2(view->vk.elements,
+           (KK_MAX_TEXEL_BUFFER_WIDTH - view->first_texel) / texels);
+   const uint32_t width_px = view->first_texel + elements * texels;
    const struct kk_va_format *supported_format = kk_get_va_format(p_format);
 
    /* If we reached here, we support reading at least */
