@@ -68,6 +68,7 @@ struct kk_rt_kernels {
    struct set *launched; /* ray generation shaders, by their IDs */
    struct util_queue queue;
    mtl_compute_pipeline_state *nothing;
+   bool closing; /* the device goes: what waits in the queue is not made */
    bool distrust; /* a kernel was chosen wrong: only whole ones from now on */
    uint32_t made, reused;
 };
@@ -132,6 +133,11 @@ kk_rt_split_finish(struct kk_device *dev)
    struct kk_rt_kernels *k = dev->rt.kernels;
    if (!k)
       return;
+   /* Jobs that a queue still has when it is destroyed are not cleaned up. */
+   mtx_lock(&k->lock);
+   k->closing = true;
+   mtx_unlock(&k->lock);
+   util_queue_finish(&k->queue);
    util_queue_destroy(&k->queue);
    if (k->nothing)
       mtl_release(k->nothing);
@@ -402,7 +408,12 @@ static void
 build_ahead(void *job, void *gdata, int thread_index)
 {
    const struct ahead *ahead = job;
-   (void)get_kernel(ahead->split, ahead->raygen);
+   struct kk_rt_kernels *k = ahead->split->dev->rt.kernels;
+   mtx_lock(&k->lock);
+   const bool closing = k->closing;
+   mtx_unlock(&k->lock);
+   if (!closing)
+      (void)get_kernel(ahead->split, ahead->raygen);
 }
 
 static void

@@ -35,6 +35,7 @@ struct vk_pipeline_layout;
 int kk_rt_split_mode(void);
 
 void kk_rt_split_init(struct kk_device *dev);
+/* Before the shaders of kk_rt_know_shader go: kernels may still be made */
 void kk_rt_split_finish(struct kk_device *dev);
 
 /* Whether the pipeline, which has its shaders and groups, shall be split */
@@ -55,7 +56,8 @@ mtl_compute_pipeline_state *kk_rt_split_nothing(struct kk_device *dev);
  * raygen is the ID of its ray generation shader, 0 when nobody knows it. */
 void kk_rt_split_bind(struct kk_rt_split *split, uint32_t raygen,
                       uint32_t *place);
-/* For whenever work is done: whether a kernel found another shader's record */
+/* When ray tracing work is submitted: whether a kernel found another shader's
+ * record */
 void kk_rt_split_heed(struct kk_device *dev);
 #endif
 

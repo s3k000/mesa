@@ -49,6 +49,7 @@ kk_rt_device_init(struct kk_device *dev)
 void
 kk_rt_device_finish(struct kk_device *dev)
 {
+   kk_rt_split_finish(dev);
    if (dev->rt.indirect_prep) {
       mtl_release(dev->rt.indirect_prep);
       dev->rt.indirect_prep = NULL;
@@ -62,7 +63,6 @@ kk_rt_device_finish(struct kk_device *dev)
       kk_destroy_bo(dev, dev->rt.report);
       dev->rt.report = NULL;
    }
-   kk_rt_split_finish(dev);
    kk_rt_tables_finish(dev);
    simple_mtx_destroy(&dev->rt.lock);
 }
