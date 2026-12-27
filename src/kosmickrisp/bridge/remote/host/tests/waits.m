@@ -296,6 +296,27 @@ left(id<MTLDevice> device)
    return ok;
 }
 
+/* The queue has begun with a large kernel, but the compiler has not got it yet, when somebody
+ * comes to wait for it: it is to go there at the high priority, as nothing raises it later. */
+static bool
+between(id<MTLDevice> device)
+{
+   P = kosm_host_pipelines_create((__bridge void *)device, "");
+   kosm_host_pipeline_test_hold_ms = 400;
+   struct kosm_host_pipeline *pl = ask(true, 20);
+   usleep(150000);
+   const bool built = kosm_host_pipeline_get(pl) != NULL;
+   kosm_host_pipeline_test_hold_ms = 0;
+   struct kosm_host_pipeline_stats st;
+   kosm_host_pipelines_stats(P, &st);
+   kosm_host_pipeline_release(pl);
+   kosm_host_pipelines_destroy(P);
+   const bool ok = built && st.hurried + st.raised == 1;
+   printf("%s: large, waited for on its way to the compiler: %llu hurried, %llu raised, 1 of both wanted\n",
+          ok ? "PASS" : "FAIL", (unsigned long long)st.hurried, (unsigned long long)st.raised);
+   return ok;
+}
+
 /* Who waits for a large kernel raises it. */
 static bool
 raises(id<MTLDevice> device)
@@ -388,8 +409,8 @@ main(int argc, char **argv)
       const char *dir = argv[1], *part = argc == 3 ? argv[2] : NULL;
       bool ok = true;
       if (!part || !strcmp(part, "raise"))
-         for (unsigned i = 0; i < 3; i++)
-            ok = (bool (*[])(id<MTLDevice>)){raises, high, told}[i](device) && ok;
+         for (unsigned i = 0; i < 4; i++)
+            ok = (bool (*[])(id<MTLDevice>)){raises, high, told, between}[i](device) && ok;
       if (!part || !strcmp(part, "crowd"))
          for (unsigned i = 0; i < 2; i++)
             ok = (bool (*[])(id<MTLDevice>)){crowd, left}[i](device) && ok;

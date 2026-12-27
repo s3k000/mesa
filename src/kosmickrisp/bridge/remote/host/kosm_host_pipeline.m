@@ -1859,16 +1859,25 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          if (max_threads)
             d.maxTotalThreadsPerThreadgroup = max_threads;
          const bool raisable = pl->large_bytes && p->large_most && !soon;
-         dispatch_block_t build = ^{
-            d.computeFunctionDescriptor = again_as(pl, d.computeFunctionDescriptor);
-            if (raisable && build_large(p, pl, d))
-               return;
+         dispatch_block_t ask = ^{
             [p->compiler newComputePipelineStateWithDescriptor:d
                                            compilerTaskOptions:copy_options(p)
                                              completionHandler:^(id<MTLComputePipelineState> s, NSError *e) {
                                                 if (!compiled(p, pl, s != nil, e, false))
                                                    pipeline_ended(pl, s, e, "compute", d);
                                              }];
+         };
+         dispatch_block_t build = ^{
+            d.computeFunctionDescriptor = again_as(pl, d.computeFunctionDescriptor);
+            if (raisable && build_large(p, pl, d))
+               return;
+            if (raisable && qos_class_self() < QOS_CLASS_USER_INITIATED) {
+               /* somebody came to wait when the queue had begun with it: nothing raises it later */
+               atomic_fetch_add(&p->st.hurried, 1);
+               dispatch_async(p->urgent, ask);
+               return;
+            }
+            ask();
          };
          if (raisable)
             large_start(p, pl, ^{ compile(p, pl, build); });

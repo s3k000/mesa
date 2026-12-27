@@ -160,7 +160,7 @@ struct kosm_host_pipeline_stats {
    uint64_t built;
    uint64_t refused;
    uint64_t waits;              /* get() calls that had to wait */
-   uint64_t hurried;            /* of them, builds the waiter started at
+   uint64_t hurried;            /* of them, builds the waiter started or sent on at
                                    user-initiated QoS ahead of the queue */
    uint64_t wait_ns;            /* their summed wait */
    uint64_t wait_max_ns;
