@@ -14,7 +14,7 @@ drv, host, glslang, vkh, work = map(os.path.abspath, sys.argv[1:6]); ref = os.pa
 here = os.path.dirname(os.path.abspath(__file__)); L = os.environ.get('LLVM', '/opt/homebrew/opt/llvm/bin/'); os.makedirs(work, exist_ok=True)
 bound = 1 << int(re.search(r'define KK_RT_MAX_STEPS \(1u << (\d+)\)', open(here + '/../../vulkan/kk_rt_pipeline.h').read())[1])
 WALLS = '0,3,1,0,1,0,0/2,6,2,0,1,1,0/1,8,3,0,1,0,1'; SOFT = '0,3,1,0,0,0,0/2,6,2,0,0,1,0/1,8,3,0,0,0,1/0,5,4,0,0,1,1'; BOX = '0,3,1,1,1,0,0/2,6,2,1,0,1,0/5,8,3,0,1,0,0'
-AHEAD = '0,8,1,0,1,0,0'  # one wall in front of every pixel
+AHEAD = '0,8,1,0,1,0,0'; SOFTLY = '0,8,1,0,0,0,0'  # one wall in front of every pixel, and one that asks an any-hit shader
 SHAPES = {  # name: depth, stages, scene, table record that is empty, launch
  'raygen only': (1, 'only.rgen', '-', ''), 'miss': (1, 'plain.rgen sky.rmiss', '-', ''), 'two misses': (1, 'two.rgen sky.rmiss sky2.rmiss', WALLS, ''),
  'closest hit': (1, 'plain.rgen sky.rmiss hit.rchit', WALLS, ''), 'any hit': (1, 'plain.rgen sky.rmiss hit.rchit +skip.rahit hit2.rchit +skip.rahit', SOFT, ''),
@@ -70,15 +70,14 @@ def endless(form, what, stages):
     try:
         o, inl = build(stages, form, drv, 'new')
         if inl != (form in ('default', 'split inlined')): raise RuntimeError('not the form that was asked for')
-        r = run([o + '/run', o + '/handles', '8', '4', AHEAD, '1000000'], env=dict(os.environ, STEPS='4096'), timeout=50); t = r.stdout
+        wall = SOFTLY if 'any-hit' in what else AHEAD; r = run([o + '/run', o + '/handles', '8', '4', wall, '1000000'], env=dict(os.environ, STEPS='4096'), timeout=50); t = r.stdout
         ok = r.returncode == 0 and 'report 1' in t and len(re.findall(r'\b(?:[12]?\d|3[01]):00000005', t)) == 32 and '00000006' not in t
-        t0 = time.time(); r = run([o + '/run', o + '/handles', '1', '1', AHEAD, '1000000000'], env=dict(os.environ, STEPS=str(bound)), timeout=50); full = r.returncode == 0 and 'report 1' in r.stdout
+        t0 = time.time(); r = run([o + '/run', o + '/handles', '1', '1', wall, '1000000000'], env=dict(os.environ, STEPS=str(bound)), timeout=50); full = r.returncode == 0 and 'report 1' in r.stdout
         return not (ok and full), f'{"PASS" if ok and full else "FAIL"} {what} that never ends, {form}: cut off at 4096 steps {ok}, at the real bound of {bound} {full} ({time.time() - t0:.1f} s on the CPU)'
     except Exception as e: return 1, f'FAIL {what} that never ends, {form}: ' + str(e)[-400:]
-ENDLESS = [x for x in [('stack', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit'), ('split stack', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit'),
- ('split inlined', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit'), ('split inlined', 'a loop without a trace', 'spin.rgen sky.rmiss hit.rchit'),
- ('split inlined', 'a loop in a hit shader', 'once.rgen sky.rmiss spin.rchit'), ('default', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit'),
- ('default', 'a loop without a trace', 'spin.rgen sky.rmiss hit.rchit'), ('default', 'a loop in a hit shader', 'once.rgen sky.rmiss spin.rchit')] if x[0] in FORMS]
+ENDLESS = [('stack', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit')] + [(form, what, stages) for form in FORMS if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read() for what, stages in (
+ ('a loop of traces', 'endless.rgen sky.rmiss hit.rchit'), ('a loop without a trace', 'spin.rgen sky.rmiss hit.rchit'), ('a loop in a hit shader', 'once.rgen sky.rmiss spin.rchit'),
+ ('a loop in an any-hit shader', 'once.rgen sky.rmiss hit.rchit +spin.rahit')) if (form, what) != ('stack', 'a loop of traces')]
 def order(driver, name):
     st = 'plain.rgen sky.rmiss sky2.rmiss hit.rchit +skip.rahit hit2.rchit more.rchit +stop.rahit leaf.rcall nest.rcall'.split(); units = []
     for s in st:

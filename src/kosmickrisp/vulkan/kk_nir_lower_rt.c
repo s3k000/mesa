@@ -2536,7 +2536,7 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       may_inline && !pipeline->never_inline && plan_inline_calls(&ctx);
    ctx.vars.local_stack = ctx.inline_calls;
    pipeline->inline_calls = ctx.inline_calls;
-   if (ctx.inline_calls && any_loop) {
+   if (any_loop) {
       ctx.vars.steps = nir_variable_create(ctx.uber, nir_var_shader_temp,
                                            glsl_uint_type(), "rt.loop_steps");
       ctx.vars.max_steps = nir_variable_create(
@@ -3032,9 +3032,9 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             nir_store_var(&ub, v->shader_id, rg_sbt.general_or_chit_id, 0x1);
 
             /* Switch-dispatch loop: RayGen -> Traversal/Callable -> Resume -> 0. */
+            if (v->steps)
+               nir_store_var(&ub, v->steps, z32, 0x1);
             if (ctx.inline_calls) {
-               if (v->steps)
-                  nir_store_var(&ub, v->steps, z32, 0x1);
                emit_switch_dispatch(&ub, rg_sbt.general_or_chit_id,
                                     &ctx.main_cases);
                if (v->steps)
@@ -3056,6 +3056,13 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                   emit_rt_return(&ub, v);
                   nir_store_var(&ub, v->call_frame_size, z32, 0x1);
                   emit_switch_dispatch(&ub, sid, &ctx.main_cases);
+                  if (v->steps) {
+                     /* The shader broke off in one of its loops. */
+                     nir_def *loops_over =
+                        nir_ult(&ub, max_steps, nir_load_var(&ub, v->steps));
+                     nir_store_var(&ub, over_var, loops_over, 0x1);
+                     nir_break_if(&ub, loops_over);
+                  }
                   emit_transfer(&ub, v);
                }
                nir_pop_loop(&ub, dispatch_loop);

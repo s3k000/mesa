@@ -137,9 +137,10 @@ static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
  * program's work on real hardware. An invocation that reaches the bound ends
  * where it is, and so does its thread, with what it had left of the launch.
  *
- * An inlined kernel counts the rounds of all loops of its shaders instead
- * (kk_nir_bound_loops). It has no others but the traversal's, which ends with
- * the ray's candidates. */
+ * The rounds of all loops of a launch's shaders are counted apart from that and
+ * have the same bound (kk_nir_bound_loops), as a loop need not trace. An inlined
+ * kernel has no steps, only those. The traversal's own loop ends with the ray's
+ * candidates. */
 #define KK_RT_MAX_STEPS (1u << 24)
 
 /* What a shader may lead to */
