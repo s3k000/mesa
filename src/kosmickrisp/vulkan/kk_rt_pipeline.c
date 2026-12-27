@@ -695,9 +695,13 @@ kk_rt_compute_worker_budget(struct kk_cmd_buffer *cmd,
 
    const uint64_t stride64 =
       align64(KK_RT_WORKER_HEADER_SIZE + call_stack, 16ull);
-   if (!pipeline->inline_calls && stride64 > KK_RT_MAX_STACK_STRIDE) {
+   /* A program may ask for far more than its shaders can use. Only what the
+    * pipeline itself says it needs has to fit. */
+   const uint64_t need = MIN2(call_stack, (uint64_t)pipeline->default_stack_size);
+   if (!pipeline->inline_calls &&
+       KK_RT_WORKER_HEADER_SIZE + need > KK_RT_MAX_STACK_STRIDE) {
       mesa_loge("kk: a ray tracing stack of %" PRIu64 " bytes, more than %u",
-                call_stack, KK_RT_MAX_STACK_STRIDE);
+                need, KK_RT_MAX_STACK_STRIDE);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return false;
    }
