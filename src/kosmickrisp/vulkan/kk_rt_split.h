@@ -39,6 +39,7 @@ struct vk_pipeline_layout;
 /* KK_KOSM_RT_SPLIT: 0 for never, 1 for large pipelines. For tests and all
  * pipelines with a stack: 2 makes the first KK_RT_TRIES kernels and the one of
  * all at once, 3 never makes the one of all and cuts before every launch. */
+#define KK_RT_SPLIT_RULE 4 /* 3 without waiting, as far as kk_rt_table.h knows */
 int kk_rt_split_mode(void);
 
 void kk_rt_split_init(struct kk_device *dev);

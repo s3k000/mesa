@@ -74,6 +74,11 @@ kk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                                   dst->metal.handle,
                                   kk_buffer_mtl_offset(dst, dstOffset),
                                   dataSize);
+#if KK_RAY_QUERY && KK_AIR
+   if (dst->vk.device_address)
+      kk_rt_tables_note_copy(cmd, 0, dst->vk.device_address + dstOffset,
+                             dataSize);
+#endif
 }
 
 struct kk_buffer_image_copy_info {
@@ -257,6 +262,19 @@ kk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
       const VkBufferImageCopy2 *region = &info->pRegions[r];
       copy_buffer_image(encoder, image, region, buffer->metal.handle,
                         kk_buffer_mtl_offset(buffer, region->bufferOffset), false);
+#if KK_RAY_QUERY && KK_AIR
+      if (buffer->vk.device_address) {
+         const struct vk_image_buffer_layout layout =
+            vk_image_buffer_copy_layout(&image->vk, region);
+         const uint32_t slices =
+            MAX2(region->imageExtent.depth,
+                 vk_image_subresource_layer_count(&image->vk,
+                                                  &region->imageSubresource));
+         kk_rt_tables_note_copy(
+            cmd, 0, buffer->vk.device_address + region->bufferOffset,
+            layout.image_stride_B * slices);
+      }
+#endif
    }
 }
 
