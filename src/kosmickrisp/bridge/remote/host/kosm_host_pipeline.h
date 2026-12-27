@@ -46,9 +46,10 @@ bool kosm_host_logic_supported(void);
  * kosm-pipelines.mtl4archive. An empty string turns the archive off. The
  * archives lie in a store, the folder named after the path without its
  * extension (PROTOCOL.md section 8): checked and opened in the background,
- * builds wait for it. Least recently used files go first above 512 MiB
- * (GUESTHOUSE_KOSM_ARCHIVE_MB) or 128 files (GUESTHOUSE_KOSM_ARCHIVE_FILES,
- * 0 for bytes only). NULL if Metal refuses a compiler. */
+ * builds wait for it. Least recently used files go first above 2 GiB
+ * (GUESTHOUSE_KOSM_ARCHIVE_MB) or 1024 files (GUESTHOUSE_KOSM_ARCHIVE_FILES,
+ * 0 for bytes only), above the bytes the large ones first and above the files
+ * the small ones. NULL if Metal refuses a compiler. */
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
 

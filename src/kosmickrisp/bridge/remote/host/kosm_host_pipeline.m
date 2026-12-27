@@ -28,8 +28,9 @@
  * own lookup, which never compiles). A process that built nothing new
  * writes nothing.
  * A generation that serves a pipeline gets the time of that use; when the
- * store holds more than its cap (bytes, files) the least recently used go
- * (their pipelines are built again once and land in a new generation).
+ * store holds more than its cap (bytes, files) the least recently used go,
+ * large ones first for the bytes, small ones for the files (store_victim()).
+ * Their pipelines are built again once and land in a new generation.
  * Nothing here asks Metal to fail on an archive miss (crashes when
  * asynchronous).
  *
@@ -63,9 +64,13 @@
 #define KOSM_PIPELINE_ARCHIVE_NAME "kosm-pipelines.mtl4archive"
 #define KOSM_PIPELINE_SAVE_DELAY_S 3
 /* Each idle flush adds a generation. Allow many small bursts, but bound
- * startup and the number of Metal lookups per miss by default. */
-#define KOSM_PIPELINE_GENERATIONS 128
-#define KOSM_PIPELINE_STORE_MB    512
+ * startup and the number of Metal lookups per miss by default. A game with
+ * ray tracing asks for hundreds of kernels of 1 to 30 MB. */
+#define KOSM_PIPELINE_GENERATIONS 1024
+#define KOSM_PIPELINE_STORE_MB    2048
+/* A generation from this size on was expensive to build: size stands for
+ * time (M6: 0.9 MB for 0.8 s, 3.8 MB for 8 s, 16 MB for 60 s and more). */
+#define KOSM_PIPELINE_LARGE       (512ull << 10)
 #define KOSM_PIPELINE_LIB_CACHE_MAX 1024u
 #define KOSM_PIPELINE_LIB_CACHE_BYTES (512ull << 20) /* and no more than this of blobs */
 #define KOSM_PIPELINE_ARCHIVE_QUEUE_MAX 128u
@@ -331,46 +336,60 @@ store_files(struct kosm_host_pipelines *p)
    return files;
 }
 
-/* The public store and the helper's private pins have the same limits. */
-static const char *
-store_limit(struct kosm_host_pipelines *p, NSUInteger count, uint64_t bytes, uint64_t next)
+/* Which file goes when the store is over a cap, by their sizes, most
+ * recently used first.
+ * Too many files: the least recently used small one, since many of those cost
+ * less to build again than one large one. Only when the small ones are down
+ * to a quarter of the cap does the least recently used of all go, so that
+ * large ones nobody asks for any more do not stay for good.
+ * Too many bytes: the least recently used large one, since the small ones
+ * would all go for little room. */
+static NSUInteger
+store_victim(struct kosm_host_pipelines *p, NSArray<NSNumber *> *sizes, bool bytes)
 {
-   if (count >= p->cap_files)
-      return "file";
-   if (bytes > p->cap_bytes || next > p->cap_bytes - bytes)
-      return "byte";
-   return NULL;
+   NSUInteger last[2] = {0, 0}, count[2] = {0, 0};
+   for (NSUInteger i = 0; i < sizes.count; i++) {
+      bool large = sizes[i].unsignedLongLongValue >= KOSM_PIPELINE_LARGE;
+      last[large] = i;
+      count[large]++;
+   }
+   if (bytes ? count[1] > 0 : count[0] > p->cap_files / 4)
+      return last[bytes];
+   return sizes.count - 1;
 }
 
-/* Removes the least recently used generations beyond the caps, never
- * `keep` (this process's own). Returns the kept generations, newest first. */
+/* Removes generations beyond the caps, never `keep` (this process's own).
+ * Returns the kept generations, newest first. */
 static NSMutableArray<NSURL *> *
 store_trim(struct kosm_host_pipelines *p, NSURL *keep)
 {
-   NSFileManager *fm = [NSFileManager defaultManager];
-   uint64_t bytes = keep ? file_size(keep) : 0;
-   NSUInteger count = keep ? 1 : 0;
-   const char *limit = NULL;
-   NSMutableArray<NSURL *> *kept = [NSMutableArray array];
-   for (NSURL *u in store_files(p)) {
-      if (keep && [u.lastPathComponent isEqual:keep.lastPathComponent])
-         continue;
-      uint64_t n = file_size(u);
-      /* from the first that does not fit on, all go: none older stays in its place */
-      if (!limit)
-         limit = store_limit(p, count, bytes, n);
-      if (limit) {
-         fprintf(stderr, "kosm: pipeline archive %s leaves the store (%s cap)\n",
-                 u.lastPathComponent.UTF8String, limit);
-         [fm removeItemAtURL:u error:nil];
+   uint64_t bytes = 0;
+   const uint64_t own = keep ? file_size(keep) : 0;
+   const uint64_t cap_bytes = own < p->cap_bytes ? p->cap_bytes - own : 0;
+   const NSUInteger cap_files = p->cap_files - (keep ? 1 : 0);
+   NSMutableArray<NSURL *> *kept = store_files(p);
+   NSMutableArray<NSNumber *> *sizes = [NSMutableArray arrayWithCapacity:kept.count];
+   for (NSUInteger i = 0; i < kept.count;) {
+      if (keep && [kept[i].lastPathComponent isEqual:keep.lastPathComponent]) {
+         [kept removeObjectAtIndex:i];
          continue;
       }
+      const uint64_t n = file_size(kept[i++]);
+      [sizes addObject:@(n)];
       bytes += n;
-      count++;
-      [kept addObject:u];
+   }
+   while (kept.count > cap_files || bytes > cap_bytes) {
+      const bool full = bytes > cap_bytes;
+      const NSUInteger i = store_victim(p, sizes, full);
+      fprintf(stderr, "kosm: pipeline archive %s leaves the store (%s cap)\n",
+              kept[i].lastPathComponent.UTF8String, full ? "byte" : "file");
+      [[NSFileManager defaultManager] removeItemAtURL:kept[i] error:nil];
+      bytes -= sizes[i].unsignedLongLongValue;
+      [kept removeObjectAtIndex:i];
+      [sizes removeObjectAtIndex:i];
    }
    if (keep)
-      p->st.archive_bytes = bytes;
+      p->st.archive_bytes = bytes + own;
    return kept;
 }
 
@@ -626,26 +645,32 @@ attach_generation_locked(struct kosm_host_pipelines *p, NSURL *to, uint64_t byte
       return;
    }
    /* Only save_queue mutates archives after store_open has completed. Insert
-    * newest-first and retire the oldest lookup entry once at cap_files so
-    * Metal's lookupArchives stays bounded while in-session flushes still hit. */
-   os_unfair_lock_lock(&p->archives_lock);
+    * newest-first and retire a lookup entry once at cap_files, by the store's
+    * rule, so Metal's lookupArchives stays bounded while in-session flushes
+    * still hit. */
    NSMutableArray<id<MTL4Archive>> *na =
       p->archives ? [p->archives mutableCopy] : [NSMutableArray arrayWithCapacity:1];
    NSMutableArray<NSURL *> *nu =
       p->archive_urls ? [p->archive_urls mutableCopy] : [NSMutableArray arrayWithCapacity:1];
+   if (na.count >= p->cap_files) {
+      NSMutableArray<NSNumber *> *sizes = [NSMutableArray arrayWithCapacity:nu.count];
+      for (NSURL *u in nu)
+         [sizes addObject:@(file_size(u))];
+      while (na.count && na.count >= p->cap_files) {
+         NSUInteger i = store_victim(p, sizes, false);
+         [p->retired_archives addObject:na[i]];
+         [na removeObjectAtIndex:i];
+         [nu removeObjectAtIndex:i];
+         [sizes removeObjectAtIndex:i];
+      }
+   }
    [na insertObject:a atIndex:0];
    [nu insertObject:pin atIndex:0];
-   while (na.count > p->cap_files) {
-      [p->retired_archives addObject:na.lastObject];
-      [na removeLastObject];
-      [nu removeLastObject];
-   }
-   NSArray<id<MTL4Archive>> *immut_a = [na copy];
-   NSArray<NSURL *> *immut_u = [nu copy];
    MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
-   opts.lookupArchives = immut_a;
-   p->archives = immut_a;
-   p->archive_urls = immut_u;
+   opts.lookupArchives = na;
+   os_unfair_lock_lock(&p->archives_lock);
+   p->archives = [na copy];
+   p->archive_urls = [nu copy];
    p->pinned_bytes += bytes;
    p->pinned_files += 1;
    p->options = opts;

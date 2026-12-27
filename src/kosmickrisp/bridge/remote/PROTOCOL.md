@@ -1642,9 +1642,11 @@ value slot is written only after its object exists).
     exercises eviction with a live reader and recovery after a reader dies.
   - **The store cleans itself.** A generation's first hit in a process updates its modification
     time. At startup and after each save the helper evicts the least recently used generations
-    above 512 MiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) or 128 files (`GUESTHOUSE_KOSM_ARCHIVE_FILES`).
-    Set the file limit to `0` to use only the byte budget. More files cost time at startup and
-    on each lookup miss. A flush larger than the entire budget is discarded.
+    above 2 GiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) or 1024 files (`GUESTHOUSE_KOSM_ARCHIVE_FILES`).
+    Above the file limit those smaller than 512 KiB go first, until they are a quarter of it:
+    size stands for build time, and one kernel of a ray tracing pipeline costs more than all of
+    them. Above the byte limit the larger ones go first. Set the file limit to `0` to use only the byte budget. More files cost time at startup
+    and on each lookup miss. A flush larger than the entire budget is discarded.
     Pipelines from evicted generations are built again once and land
     in a new generation. Entries are found by what they are made of (library bytes, entry
     points, the pipeline's descriptor), so those of different games, guests and guest driver

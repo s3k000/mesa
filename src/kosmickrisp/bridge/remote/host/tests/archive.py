@@ -3,6 +3,7 @@
 """Usage: python3 archive.py  (macOS, Metal 4, Xcode, no guest required)."""
 
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import select
@@ -13,7 +14,9 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 HOST = HERE.parent
 MESA = HOST.parents[4]
-CAP = 128  # KOSM_PIPELINE_GENERATIONS
+CAP = 128
+DEFAULT_CAP = 1024  # KOSM_PIPELINE_GENERATIONS
+LARGE = 512 << 10  # KOSM_PIPELINE_LARGE
 
 
 def require(condition, message):
@@ -42,6 +45,19 @@ def reader(command, env, tag):
         finally:
             if child.poll() is None:
                 child.kill()
+
+
+def copies(source, count, size, start):
+    """Generations of `size` bytes: `source` with other bytes behind it. The first is the most recently used."""
+    data = source.read_bytes()
+    made = []
+    for i in range(count):
+        padded = data + b'\0' * (size - len(data) - 8) + (start + i).to_bytes(8, 'big')
+        f = source.with_name(hashlib.sha256(padded).hexdigest()[:32] + source.suffix)
+        f.write_bytes(padded)
+        os.utime(f, (start - i, start - i))
+        made.append(f)
+    return made
 
 
 def exercise(tmp):
@@ -75,6 +91,7 @@ def exercise(tmp):
                 f'render after rename: status {child.returncode}, counts {output!r}')
     print('PASS: compute and render hits survive a store rename')
 
+    env['GUESTHOUSE_KOSM_ARCHIVE_FILES'] = str(CAP)
     run(0, 1, 'seed0')
     seed, = files()
     tags = [f'seed{i}' for i in range(1, CAP)]
@@ -111,17 +128,17 @@ def exercise(tmp):
 
     run(0, 1, 'invalid', GUESTHOUSE_KOSM_ARCHIVE_FILES='3junk',
         GUESTHOUSE_KOSM_ARCHIVE_MB=str(1 << 44))  # overflows uint64_t in bytes
-    require(len(files()) == CAP, 'invalid limits did not use the defaults')
+    require(len(files()) == CAP + 1, 'invalid limits did not use the defaults')
     run(1, 0, 'invalid', GUESTHOUSE_KOSM_ARCHIVE_FILES='-1',
         GUESTHOUSE_KOSM_ARCHIVE_MB='0')
-    require(len(files()) == CAP, 'negative/zero-MB limits did not use the defaults')
+    require(len(files()) == CAP + 1, 'negative/zero-MB limits did not use the defaults')
 
     # The Metal archive size varies across devices. Exceed both the default
     # file limit and a 1 MiB test budget before lowering the byte limit.
     env['GUESTHOUSE_KOSM_ARCHIVE_FILES'] = '0'
     budget = 1 << 20
     run(0, 1, 'extra')
-    require(len(files()) == CAP + 1, 'zero file limit still evicted a generation')
+    require(len(files()) == CAP + 2, 'zero file limit still evicted a generation')
     while sum(f.stat().st_size for f in files()) <= budget:
         start = len(files())
         run(0, 32, *(f'extra{i}' for i in range(start, start + 32)))
@@ -147,6 +164,34 @@ def exercise(tmp):
     run(1, 1, 'limited', 'limited', GUESTHOUSE_KOSM_ARCHIVE_FILES='3')
     require(len(files()) == 3, 'configured file limit ignored after save')
     print('PASS: custom file limit enforced on open and save (steady-state hit)')
+
+    # Over the file limit the small generations go first, however old the
+    # large ones are, until they are a quarter of it.
+    del env['GUESTHOUSE_KOSM_ARCHIVE_FILES']
+    for f in files():
+        f.unlink()
+    run(0, 1, 'base')
+    base, = files()
+    now = int(base.stat().st_mtime)
+    small = copies(base, 10, LARGE - 1, now - 100)
+    large = copies(base, 6, LARGE, now - 1000)
+    run(1, 0, 'base', GUESTHOUSE_KOSM_ARCHIVE_FILES='12')
+    require(files() == {base, *small[:5], *large}, 'the oldest small generations did not go first')
+    run(0, 1, 'next', GUESTHOUSE_KOSM_ARCHIVE_FILES='8')
+    after = files()
+    require(len(after) == 8 and {base, small[0], *large[:5]} < after,
+            'the small generations did not keep a quarter of the limit')
+    # Over the byte limit it is the large ones: the small ones make no room.
+    run(2, 0, 'base', 'next', GUESTHOUSE_KOSM_ARCHIVE_MB='2')
+    require(files() == after - set(large[2:]), 'the oldest large generations did not go first')
+    print('PASS: small generations go first for the file limit, large ones for the byte limit')
+
+    for f in files() - {base}:
+        f.unlink()
+    copies(base, DEFAULT_CAP + 5, base.stat().st_size + 8, now - 100)
+    run(1, 0, 'base')
+    require(len(files()) == DEFAULT_CAP, 'the default file limit is another')
+    print('PASS: default file limit')
 
 
 if __name__ == '__main__':
