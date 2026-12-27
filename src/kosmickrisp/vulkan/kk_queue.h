@@ -52,6 +52,7 @@ struct kk_queue {
       uint64_t copy;    /* this commit */
       uint64_t latest, latest_fragment; /* ticks: what is read is done */
       uint64_t all, idle, answer, frames, stamps, missing, again;
+      uint64_t buffers, left_out;
       uint64_t printed_ms;
       struct hash_table *sums;
    } gpu_time;

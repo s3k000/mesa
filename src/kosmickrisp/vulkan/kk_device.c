@@ -501,9 +501,6 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_alloc;
 
    dev->vk.shader_ops = &kk_device_shader_ops;
-#if KK_GPU_TIME
-   simple_mtx_init(&dev->gpu_time.lock, mtx_plain);
-#endif
    result = kk_take_mtl_device(pdev, &dev->mtl_handle);
    if (result != VK_SUCCESS) {
       result = vk_error(pdev, result);
@@ -597,6 +594,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    kk_rt_device_init(dev);
 #endif
 
+#if KK_GPU_TIME
+   kk_gpu_time_device_init(dev);
+#endif
+
    if (pdev->settings.gpu_capture_immediately) {
       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
       dev->gpu_capture_active = true;
@@ -680,7 +681,6 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    kk_device_finish_queues(dev);
 #if KK_GPU_TIME
    kk_gpu_time_device_finish(dev);
-   simple_mtx_destroy(&dev->gpu_time.lock);
 #endif
 
 #if KK_RAY_QUERY

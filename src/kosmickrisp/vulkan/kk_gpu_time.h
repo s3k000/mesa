@@ -33,10 +33,15 @@ struct kk_device;
 struct kk_gpu_time_block;
 struct kk_queue;
 
+/* KK_KOSM_GPU_TIME_HEAPS: fewer of them. A recording for which there is no room is
+ * left out and counted. */
+#define KK_GPU_TIME_HEAPS 4
+
 /* Of a recording */
 struct kk_gpu_time_cmd {
    struct kk_gpu_time_block *first, *last;
    uint32_t draws;
+   bool left_out; /* not measured, though it was to be */
 };
 
 #if KK_GPU_TIME
@@ -62,6 +67,7 @@ void kk_gpu_time_release(struct kk_device *dev, struct kk_cmd_buffer *cmd);
 void kk_gpu_time_submit(struct kk_queue *queue, struct kk_cmd_buffer *cmd);
 void kk_gpu_time_collect(struct kk_queue *queue);
 void kk_gpu_time_queue_finish(struct kk_queue *queue);
+void kk_gpu_time_device_init(struct kk_device *dev);
 void kk_gpu_time_device_finish(struct kk_device *dev);
 #else
 static inline void

@@ -51,7 +51,7 @@ if o.start is None:
 inside = [w for w in windows if (o.start is None or w[0]['t'] >= o.start) and (o.end is None or w[0]['t'] <= o.end)]
 sums, rows = collections.Counter(), collections.defaultdict(collections.Counter)
 for v, r in inside:
-    sums.update({k: v[k] for k in ('frames', 'all_us', 'idle_us', 'answer_us', 'stamps', 'missing', 'again')})
+    sums.update({k: v.get(k, 0) for k in ('frames', 'all_us', 'idle_us', 'answer_us', 'stamps', 'missing', 'again', 'buffers', 'left_out')})
     for name, x in r:
         rows[name].update({k: x[k] for k in ('us', 'fragment_us', 'times', 'draws')})
 if not sums['frames']:
@@ -84,8 +84,12 @@ print('\nby kind')
 for k, c in sorted(kinds.items(), key=lambda r: -r[1]['us']):
     show(label.get(k, k), c)
 passes_us = sum(c['us'] for n, c in rows.items() if n.startswith('pass')); fragment = sum(c['fragment_us'] for n, c in rows.items() if n.startswith('pass'))
-print('\nchecks: render passes by their second reading (fragment stage) %.2f ms, by the first %.2f; %d stamps, %d without a time of their own (never submitted, or done during earlier work), %d recordings left out'
+print('\nchecks: render passes by their second reading (fragment stage) %.2f ms, by the first %.2f; %d stamps, %d without a time of their own (never submitted, or done during earlier work), %d recordings read too late'
       % (fragment / f / 1e3, passes_us / f / 1e3, sums['stamps'], sums['missing'], sums['again']))
+
+if sums['left_out']:
+    print('NOT ALL IS MEASURED: %d of %d command buffers (%.1f%%) had no room for time stamps, or may run twice at a time. Their time is missing above.'
+          % (sums['left_out'], sums['buffers'], 100 * sums['left_out'] / max(sums['buffers'], 1)))
 
 # On against off, second by second, from the driver's own counts of frames.
 sides, before = {0: [0, 0.0], 1: [0, 0.0]}, {}
