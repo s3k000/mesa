@@ -19,6 +19,11 @@
  * cut before each launch: the driver waits for what the step finds and puts the
  * kernel of that shader in the place of the one of all. This needs a helper that
  * says when a kernel is ready. With another one no pipeline is split.
+ *
+ * Even that kernel takes long when a pipeline has a hundred hit shaders, and one
+ * more of them makes it another. KK_KOSM_RT_PARTS=1: until it is ready the
+ * launch runs in parts, see enum kk_rt_part. The kernels of closest-hit shaders
+ * are shared by all ray generation shaders and all pipelines.
  */
 
 #ifndef KK_RT_SPLIT_H
@@ -74,6 +79,18 @@ struct kk_rt_cut {
    uint32_t *found; /* what the step writes at its end: 0 until then */
    uint32_t *place; /* in the next part, for the kernel */
    mtl_compute_pipeline_state *idle; /* any kernel, for a launch of nothing */
+
+   /* For a launch in parts (enum kk_rt_part), all 0 without: the commands that
+    * run it, between the two others; the places in them for its kernels, the
+    * head's first and then those of each round, the head last; the parameters of
+    * the head's first turn and of all others; the launch's command, which goes to
+    * rounds[0], and those of the rounds behind it. */
+   mtl_command_buffer *parts;
+   uint32_t **places;
+   uint32_t place_count, hit_count;
+   struct kk_rt_dispatch_params *params, *again;
+   VkDispatchIndirectCommand *launch, *rounds;
+   uint32_t passes;
 };
 /* Cuts the command buffer. NULL without memory. */
 struct kk_rt_cut *kk_rt_cut_add(struct kk_cmd_buffer *cmd,
@@ -82,9 +99,23 @@ struct kk_rt_cut *kk_rt_cut_add(struct kk_cmd_buffer *cmd,
 /* With the part before it committed as the queue's last commit: puts the kernel
  * in its place. Waits until the step has said which one, or the kernel of all
  * shaders is ready. Without an answer it takes the latter, and the helper waits
- * for it. False when the device is lost or there is no kernel to be had. */
-bool kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
-                     const struct kk_rt_cut *cut);
+ * for it. LOST when the device is, or there is no kernel to be had. */
+enum kk_rt_closed {
+   KK_RT_CLOSED_LOST,
+   KK_RT_CLOSED,
+   KK_RT_CLOSED_PARTS, /* cut->parts is to be committed first */
+};
+enum kk_rt_closed kk_rt_cut_close(struct kk_device *dev,
+                                  mtl_command_queue *queue,
+                                  struct kk_rt_cut *cut);
+/* With cut->parts as the queue's last commit: waits for the GPU. PARTS when rays
+ * still wait, and the same has to be committed once more. */
+enum kk_rt_closed kk_rt_cut_next(struct kk_device *dev,
+                                 mtl_command_queue *queue,
+                                 struct kk_rt_cut *cut);
+/* How many hit kernels a launch in parts takes. 0: none of this pipeline runs
+ * in parts. */
+uint32_t kk_rt_split_hit_kernels(const struct kk_rt_split *split);
 void kk_rt_cuts_forget(struct kk_cmd_buffer *cmd, bool finish);
 /* When ray tracing work is submitted: takes over what launches found */
 void kk_rt_split_heed(struct kk_device *dev);

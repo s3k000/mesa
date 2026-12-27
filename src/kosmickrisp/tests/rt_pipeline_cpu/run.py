@@ -46,11 +46,11 @@ def build(shape, form, driver, name):
     open(o + '/handles', 'w').write(t + 'stack %d depth %d\n' % (int(re.search(r'stack (\d+)', t)[1]) + 64, depth))
     must(run([L + 'clang', '-O1', '-w', '-fsanitize=address,undefined', '-Wno-override-module', o + '/cpu.ll', here + '/cpu.c', '-o', o + '/run', '-isysroot', sdk])); return o, 'inlined, ' in t
 def launch(o, scene, empty, size, **env):
-    e = dict(os.environ, STEPS=str(bound), **env)
+    e = {**os.environ, 'STEPS': str(bound), **env}
     if empty: e['EMPTY'] = empty
     try: r = run([o + '/run', o + '/handles', str(size[0]), str(size[1]), scene], env=e, timeout=50)
     except subprocess.TimeoutExpired: return 'TIME LIMIT', 1
-    m = re.search(r'ENDLESS|BAD \w+|AddressSanitizer: [\w-]+|runtime error: .*', r.stdout + r.stderr)
+    m = re.search(r'ENDLESS|BAD:? \w+|AddressSanitizer: [\w-]+|runtime error: .*', r.stdout + r.stderr)
     return (m[0] if r.returncode and m else 'code %d' % r.returncode if r.returncode else r.stdout), r.returncode
 def one(shape):
     out = []; bad = 0; _, _, scene, empty = SHAPES[shape][:4]; size = SHAPES[shape][4] if len(SHAPES[shape]) > 4 else (8, 4); words = 0; how = []
@@ -86,16 +86,20 @@ def order(driver, name):
 SPLITS = {  # one kernel for each ray generation shader (KK_KOSM_RT_SPLIT): depth, ray generation shaders, the rest, scene
  'hits': (3, 'plain two shadow opaque only', 'sky.rmiss sky2.rmiss hit.rchit +skip.rahit more.rchit +stop.rahit', SOFT), 'boxes': (1, 'shadow plain opaque', 'sky.rmiss hit.rchit +box.rint hit2.rchit +box.rint +skip.rahit', BOX),
  'callables': (1, 'call plain only', 'sky.rmiss hit.rchit leaf.rcall nest.rcall', WALLS), 'one shader twice': (2, 'plain plain loop', 'sky.rmiss hit.rchit hit2.rchit more.rchit', WALLS)}
+PARTED = {  # launches in parts: as above, and the rounds that there have to be at least
+ 'hits': (3, 'plain two shadow opaque only', 'sky.rmiss sky2.rmiss hit.rchit +skip.rahit hit2.rchit more.rchit +stop.rahit', SOFT, 2), 'boxes': (1, 'plain opaque', 'sky.rmiss hit.rchit +box.rint hit2.rchit +box.rint +skip.rahit', BOX, 1),
+ 'recursion': (3, 'plain', 'sky.rmiss more.rchit fork.rchit', WALLS, 4), '31 levels': (31, 'plain', 'sky.rmiss deep.rchit', 'deep:40', 30), 'callables': (1, 'call plain', 'sky.rmiss hit.rchit leaf.rcall nest.rcall', WALLS, 1),
+ 'many traces': (1, 'loop', 'sky.rmiss hit.rchit hit2.rchit', WALLS, 3)}
 def compile_run(o, d, t, depth):
     os.makedirs(o, exist_ok=True); open(o + '/k.bc', 'wb').write(d[d.index(b'\xde\xc0\x17\x0b'):])
     must(run([L + 'llvm-dis', o + '/k.bc', '-o', o + '/k.ll'])); must(run([sys.executable, '-I', here + '/tocpu.py', o + '/k.ll', o + '/cpu.ll']))
     open(o + '/handles', 'w').write(t + 'stack %d depth %d\n' % (max(int(x) for x in re.findall(r'stack (\d+)', t)) + 64, depth))
     must(run([L + 'clang', '-O1', '-w', '-fsanitize=address,undefined', '-Wno-override-module', o + '/cpu.ll', here + '/cpu.c', '-o', o + '/run', '-isysroot', sdk])); return o
-def make(o, depth, stages, driver, split):
+def make(o, depth, stages, driver, split, **more):
     os.makedirs(o, exist_ok=True)
     for f in os.listdir(o):
         if f.endswith('.metallib'): os.unlink(f'{o}/{f}')
-    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', KK_KOSM_RT_INLINE='0', KK_KOSM_RT_SPLIT=split, MallocScribble='1', MallocPreScribble='1', RECORD='1')
+    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', KK_KOSM_RT_INLINE='0', KK_KOSM_RT_SPLIT=split, MallocScribble='1', MallocPreScribble='1', RECORD='1', **more)
     t = must(run([work + '/shape', str(depth)] + [re.sub(r'(\.r\w+)', r'\1.spv', s) for s in stages], env=env, cwd=work))
     if 'device destroyed' not in t.stdout: raise RuntimeError('the device was not destroyed')
     return [open(f'{o}/{f}', 'rb').read() for f in sorted(os.listdir(o)) if f.startswith('rt-')], t.stdout + t.stderr
@@ -118,6 +122,42 @@ def split(name):
         what = ', '.join(f'{g} {x}' for g, x in zip(kinds + ['all'], n))
     except Exception as e: bad += 1; what = str(e)[-600:]
     return bad, f'{"FAIL" if bad else "PASS"} split, {name}: shaders in each kernel: {what}' + ''.join('\n' + x for x in out[:6])
+def in_parts(name):
+    """A launch in parts (KK_KOSM_RT_PARTS): the head and the kernels of closest-hit shaders take turns, and it has to do what the kernel of all does."""
+    out = []; bad = 0; depth, rg, rest, scene, step = PARTED[name]; rgens = rg.split(); base = f'{work}/parts-{name}'.replace(' ', '_'); turns = 0; what = ''; cut_off = False
+    try:
+        stages = [r + '.rgen' for r in rgens] + rest.split(); libs, t = make(base, depth, stages, drv, '2', KK_KOSM_RT_PARTS='2'); kinds = list(dict.fromkeys(rgens))
+        r, rt = make(base + '-ref', depth, stages, ref or drv, '0'); r = compile_run(base + '-ref', r[0], rt, depth); order_ = re.findall(r'ray tracing (pipeline|head|hit kernel) of (\d+) stages, depth', t); hits = [i for i, x in enumerate(order_) if x[0] == 'hit kernel']; heads = [i for i, x in enumerate(order_) if x[0] == 'head']
+        if len(heads) != len(kinds) or not hits or len(hits) > 4 or len(order_) != len(libs): raise RuntimeError(f'{order_}')
+        def cpu(i, fn):
+            o = f'{base}/{i}'; os.makedirs(o, exist_ok=True); d = libs[i]; open(o + '/k.bc', 'wb').write(d[d.index(b'\xde\xc0\x17\x0b'):]); must(run([L + 'llvm-dis', o + '/k.bc', '-o', o + '/k.ll'])); must(run([sys.executable, '-I', here + '/tocpu.py', o + '/k.ll', o + '/cpu.ll']))
+            must(run([L + 'clang', '-O1', '-w', '-fsanitize=address,undefined', '-Wno-override-module', '-c', o + '/cpu.ll', '-o', o + '/all.o', '-isysroot', sdk])); keep = {'_main_entrypoint'}
+            u = {x.split()[-1] for x in must(run([L + 'llvm-nm', '-g', '--defined-only', o + '/all.o'])).stdout.splitlines() if ' ' in x} - keep; a = [f'--localize-symbol={x}' for x in u]
+            must(run([L + 'llvm-objcopy', *a, f'--redefine-sym=_main_entrypoint=_{fn}', o + '/all.o', o + '/k.o'])); return o + '/k.o'
+        whole = compile_run(base + '-whole', libs[max(i for i, x in enumerate(order_) if x[0] == 'pipeline')], t, depth); H = [cpu(i, f'hits_{n}') for n, i in enumerate(hits)]; spare = base + '/spare.c'; open(spare, 'w').write(''.join(f'void hits_{n}(void) {{ __builtin_trap(); }}\n' for n in range(len(hits), 4)))
+        for g, i in zip(kinds, heads):
+            o = f'{base}/run-{g}'; os.makedirs(o, exist_ok=True); open(o + '/handles', 'w').write(t + 'stack %d depth %d\n' % (max(int(x) for x in re.findall(r'stack (\d+)', rt)) + 64, depth))
+            must(run([L + 'clang', '-O1', '-w', '-fsanitize=address,undefined', f'-DPARTS={len(hits)}', cpu(i, 'main_entrypoint'), *H, spare, here + '/cpu.c', '-o', o + '/run', '-isysroot', sdk])); k = rgens.index(g)
+            for size in (8, 4), (32, 9): # the second gives each thread several places
+                want = launch(r, scene, '', size, RG=str(k), DIRT='1')
+                for env in {'DIRT': '1'}, {'DIRT': '2', 'BACK': '1'}:
+                    got = launch(o, scene, '', size, RG=str(k), **env)
+                    if got != want or got[1]: bad += 1; out.append(f'  {g} {size}: {got[0][:160]!r}, not {want[0][:160]!r}')
+                turns = max(turns, int(re.search(r'(\d+) rounds', run([o + '/run', o + '/handles', str(size[0]), str(size[1]), scene], env=dict(os.environ, STEPS=str(bound), RG=str(k)), timeout=50).stderr)[1]))
+            for e in 'mh': # a shader that nobody has returns at once, and a launch without an end reaches the same bound at the same place
+                want = launch(r, scene, '', (8, 4), RG=str(k), FOREIGN=e); got = launch(o, scene, '', (8, 4), RG=str(k), FOREIGN=e)
+                if got != want or got[1]: bad += 1; out.append(f'  {g}, foreign {e}: {got[0][:160]!r}, not {want[0][:160]!r}')
+            want, got = ((re.findall(r'\d+:[0-9a-f]{8}|p\d+,\d+:\S+|report \d', x[0]), x[1]) for x in (launch(q_, scene, '', (8, 4), RG=str(k), **{'STEPS': '3'}) for q_ in (whole, o)))
+            cut_off |= 'report 1' in got[0]
+            if got != want: bad += 1; out.append(f'  {g}, bound of 3 steps: {got}'[:300] + f' not {want}'[:200])
+            for e in 'rmh': # empty tables: the same as the kernel of all
+                want = launch(r, scene, e, (8, 4), RG=str(k)); got = launch(o, scene, e, (8, 4), RG=str(k)); 
+                if got != want: bad += 1; out.append(f'  {g}, empty {e}: {got[0][:160]!r}, not {want[0][:160]!r}')
+        what = f'{len(kinds)} heads, {len(hits)} hit kernels, up to {turns} rounds'
+        if step > 1 and not cut_off: bad += 1; out.append('  nothing reached the bound of 3 steps')
+        if turns < step: bad += 1; out.append(f'  only {turns} rounds')
+    except Exception as e: bad += 1; what = str(e)[-700:]
+    return bad, f'{"FAIL" if bad else "PASS"} in parts, {name}: {what}' + ''.join('\n' + x for x in out[:6])
 def grow():
     try:
         a = 'plain.rgen shadow.rgen opaque.rgen only.rgen sky.rmiss hit.rchit +skip.rahit'.split(); o = work + '/grow'; one_, _ = make(o, 1, a, drv, '2')
@@ -157,9 +197,12 @@ def step():
 for f in sorted(os.listdir(here)):
     if f.split('.')[-1] in ('rgen', 'rmiss', 'rchit', 'rahit', 'rint', 'rcall'): must(run([glslang, '-V', '--target-env', 'vulkan1.3', f'{here}/{f}', '-o', f'{work}/{f}.spv']))
 must(run(['cc', '-std=c11', '-O1', '-w', '-I' + vkh, '-I' + here + '/..', here + '/shape.c', '-o', work + '/shape'])); sdk = must(run(['xcrun', '--show-sdk-path'])).stdout.strip()
+if os.environ.get('ONLY') == 'parts':
+    with ThreadPoolExecutor(4) as pool: res = list(pool.map(in_parts, PARTED))
+    print('\n'.join(t for _, t in res)); sys.exit(any(x for x, _ in res))
 with ThreadPoolExecutor(4) as pool:
     e = pool.submit(endless); a = pool.submit(order, drv, 'new'); b = pool.submit(order, ref, 'ref') if ref else None; res = list(pool.map(one, SHAPES)); res.append(e.result()); a = a.result()
-    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + [grow(), step(), switches()]
+    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + list(pool.map(in_parts, PARTED)) + [grow(), step(), switches()]
     res.append((a != [1, 1], f'{"PASS" if a == [1, 1] else "FAIL"} the same bytes in six orders of the shaders: {a[0]} different kernels on the stack, {a[1]} by default' + (f' (reference: {b.result()})' if b else '')))
 for _, t in res: print(t)
 n = sum(1 for x, _ in res if x); print(f'{len(res) - n} of {len(res)} pass'); sys.exit(n != 0)

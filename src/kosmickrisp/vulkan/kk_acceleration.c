@@ -2294,8 +2294,11 @@ kk_as_submit(struct kk_cmd_buffer *cmd)
       kk_as_submit_directory(&s);
    /* The parts before its cuts use these too, and should the last one never be
     * committed they are alone (kk_rt_split.h). */
-   util_dynarray_foreach(&cmd->rt_cuts, struct kk_rt_cut, cut)
+   util_dynarray_foreach(&cmd->rt_cuts, struct kk_rt_cut, cut) {
       kosm_cmdbuf_share(cmd->metal.cmd_buf, cut->before);
+      if (cut->parts)
+         kosm_cmdbuf_share(cmd->metal.cmd_buf, cut->parts);
+   }
    pthread_mutex_unlock(&s.st->order);
    kk_as_dev_state_unref(s.st);
    return result == VK_SUCCESS ? result : vk_error(dev, result);

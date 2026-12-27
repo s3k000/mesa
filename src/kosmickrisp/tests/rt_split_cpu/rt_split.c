@@ -24,6 +24,11 @@ static uint32_t built, failing, released, pause_us = 2000, logged;
 static bool failing_whole;
 static _Thread_local bool makes_whole;
 static uint32_t whole_number;
+static uint32_t failing_part;
+struct kernel_kind { uint32_t raygen, part, stages, reads; bool later; };
+static struct kernel_kind kinds[4096];
+static _Thread_local struct kernel_kind makes;
+static bool with_parts;
 static uint32_t objects[4096];
 
 static nir_shader *
@@ -35,8 +40,11 @@ test_deserialize(void *ctx, const nir_shader_compiler_options *o, struct blob_re
 VkResult
 kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *p, const struct vk_pipeline_layout *l, VkPipelineCreateFlags2KHR f, nir_shader **out)
 {
-   makes_whole = !p->only_raygen;
+   makes_whole = !p->only_raygen && !p->part;
+   makes = (struct kernel_kind){p->only_raygen, p->part, p->stage_count, p->hits_read};
    os_time_sleep(p_atomic_read(&pause_us));
+   if (p->part && p->part == p_atomic_read(&failing_part))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (p->only_raygen ? p->only_raygen == p_atomic_read(&failing)
                       : p_atomic_read(&failing_whole))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -46,8 +54,10 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *p, const s
 VkResult
 kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir, bool rq, bool later, mtl_compute_pipeline_state **out)
 {
-   CHECK(later == makes_whole); /* nobody waits soon for that one alone */
+   CHECK(with_parts ? !later || !makes.part : later == makes_whole); /* nobody waits soon for that one alone */
    const uint32_t n = p_atomic_inc_return(&built);
+   makes.later = later;
+   kinds[n] = makes;
    if (makes_whole)
       p_atomic_set(&whole_number, n);
    objects[n] = n;
@@ -84,7 +94,7 @@ void kk_cmd_pool_return_cmd_buf(struct kk_cmd_pool *pool, mtl_command_buffer *b)
 bool kk_rt_plans_inline(const struct kk_rt_pipeline *p) { return false; }
 void mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...) { p_atomic_inc(&logged); if (getenv("LOUD")) { va_list a; va_start(a, format); vprintf(format, a); va_end(a); puts(""); } }
 
-enum { RAYGENS = 40, HITS = 6 };
+enum { RAYGENS = 40, HITS = 60 };
 static uint32_t code = 0x51ade2;
 static struct vk_pipeline_layout layout = {.ref_cnt = 1};
 
@@ -386,11 +396,279 @@ only_when_launched(void)
    stop(&w);
 }
 
+/* Launches in parts, KK_KOSM_RT_PARTS=1. A pipeline of all ray generation shaders
+ * and the closest-hit shaders from..to, each in a group and of 100 KiB. */
+static struct kk_rt_split *
+big(struct world *w, uint32_t from, uint32_t to, uint32_t kib)
+{
+   struct kk_rt_stage stages[RAYGENS + HITS] = {0};
+   struct kk_rt_group groups[HITS];
+   struct kk_rt_pipeline p = {.stages = stages, .groups = groups, .max_recursion_depth = 2};
+   for (uint32_t i = 0; i < RAYGENS + HITS; i++) {
+      if (i >= RAYGENS && (i - RAYGENS < from || i - RAYGENS >= to))
+         continue;
+      if (i >= RAYGENS) {
+         /* Once, as the driver does: other threads read it. */
+         if (w->known[i]->nir_size == 4) {
+            w->known[i]->nir_size = kib << 10;
+            w->known[i]->reach = i == RAYGENS + 5 ? KK_RT_READS_WTO : 0;
+         }
+         groups[p.group_count++] = (struct kk_rt_group){.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR, .general_or_chit = p.stage_count, .anyhit = VK_SHADER_UNUSED_KHR, .isec = VK_SHADER_UNUSED_KHR};
+      }
+      stages[p.stage_count++] = (struct kk_rt_stage){.known = w->known[i], .shader_id = w->known[i]->id, .stage = i < RAYGENS ? MESA_SHADER_RAYGEN : MESA_SHADER_CLOSEST_HIT};
+   }
+   struct kk_rt_split *split = NULL;
+   CHECK(kk_rt_split_create(&w->dev, &p, &layout, 0, &split) == VK_SUCCESS);
+   return split;
+}
+
+/* A launch as kk_rt_record_parts has it, with the answer there already */
+struct launch {
+   struct kk_rt_cut cut;
+   uint32_t answer, place, kernels[1 + KK_RT_ROUNDS * (KK_RT_HITS + 1)];
+   uint32_t *places[1 + KK_RT_ROUNDS * (KK_RT_HITS + 1)];
+   struct kk_rt_dispatch_params params, again;
+   VkDispatchIndirectCommand command, rounds[2 + KK_RT_ROUNDS];
+};
+static enum kk_rt_closed
+launch(struct launch *l, struct kk_rt_split *split, uint32_t raygen)
+{
+   const uint32_t hits = kk_rt_split_hit_kernels(split);
+   memset(l, 0xee, sizeof(*l));
+   memset(l->kernels, 0, sizeof(l->kernels));
+   l->answer = raygen;
+   l->place = 0;
+   l->command = (VkDispatchIndirectCommand){7, 1, 1};
+   l->params.again = 0;
+   l->cut = (struct kk_rt_cut){.split = split, .found = &l->answer, .place = &l->place, .idle = (void *)&idle_kernel, .parts = hits ? (void *)&parts : NULL, .places = l->places, .place_count = hits ? 1 + KK_RT_ROUNDS * (hits + 1) : 0, .hit_count = hits, .params = &l->params, .again = &l->again, .launch = &l->command, .rounds = l->rounds};
+   for (uint32_t i = 0; i < l->cut.place_count; i++)
+      l->places[i] = &l->kernels[i];
+   const enum kk_rt_closed closed = kk_rt_cut_close(split->dev, NULL, &l->cut);
+   if (closed != KK_RT_CLOSED_PARTS) {
+      CHECK(l->command.x == 7);
+      return closed;
+   }
+   /* Every kernel stands in its places, and the launch is the head's */
+   CHECK(l->place == idle_kernel && l->command.x == 0 && l->rounds[0].x == 7 && l->rounds[0].y == 1);
+   CHECK(l->again.again == 1 && l->params.again == 0 && l->again.max_steps == l->params.max_steps);
+   for (uint32_t i = 1; i < 2 + KK_RT_ROUNDS; i++)
+      CHECK(!l->rounds[i].x && !l->rounds[i].y);
+   for (uint32_t i = 0; i < l->cut.place_count; i++) {
+      const struct kernel_kind *kind = &kinds[l->kernels[i]];
+      const uint32_t n = i % (hits + 1);
+      CHECK(l->kernels[i] && kind->part == (n ? KK_RT_PART_HITS : KK_RT_PART_HEAD) && kind->raygen == (n ? 0 : raygen));
+      CHECK(l->kernels[i] == l->kernels[n]);
+   }
+   return closed;
+}
+
+static void
+settle(struct world *w)
+{
+   util_queue_finish(&w->dev.rt.kernels->queue);
+   util_queue_finish(&w->dev.rt.kernels->slow);
+}
+
+static struct launch some[8];
+
+static int
+launch_many(void *data)
+{
+   struct { struct kk_rt_split *split; uint32_t raygen; } *d = data;
+   struct launch *l = &some[d->raygen % 8];
+   bool own = false;
+   const int64_t end = os_time_get_nano() + 10ll * 1000000000ll;
+   while (!own && os_time_get_nano() < end) {
+      os_time_sleep(200); /* the GPU's time */
+      const enum kk_rt_closed closed = launch(l, d->split, d->raygen);
+      CHECK(closed != KK_RT_CLOSED_LOST);
+      if (closed == KK_RT_CLOSED_PARTS) {
+         CHECK(kk_rt_cut_next(d->split->dev, NULL, &l->cut) == KK_RT_CLOSED);
+      } else {
+         own = true;
+         CHECK(kinds[l->place].raygen == d->raygen && !kinds[l->place].part);
+      }
+   }
+   CHECK(own);
+   return 0;
+}
+
+static void
+in_parts(void)
+{
+   static struct world w;
+   static struct launch l;
+   with_parts = tells = true;
+   completed = 1;
+   start(&w);
+   CHECK(w.dev.rt.kernels->parts);
+   /* Five shaders of 100 KiB are three kernels, and nobody makes them yet */
+   struct kk_rt_split *a = big(&w, 0, 5, 100);
+   settle(&w);
+   CHECK(kk_rt_split_hit_kernels(a) == 3 && built == 0);
+   /* A launch waits for the head and the three, not for its own kernel */
+   p_atomic_set(&pause_us, 20000);
+   CHECK(launch(&l, a, 103) == KK_RT_CLOSED_PARTS);
+   CHECK(kk_rt_cut_next(&w.dev, NULL, &l.cut) == KK_RT_CLOSED); /* no ray waits */
+   settle(&w);
+   CHECK(built == 5);
+   uint32_t kind[3] = {0}, later = 0, hit_stages = 0;
+   for (uint32_t i = 1; i <= built; i++) {
+      kind[kinds[i].part]++;
+      later += kinds[i].later;
+      hit_stages += kinds[i].part == KK_RT_PART_HITS ? kinds[i].stages : 0;
+      CHECK(!kinds[i].later == (kinds[i].part != 0));
+      CHECK(kinds[i].part != KK_RT_PART_HEAD || kinds[i].stages == 1);
+   }
+   CHECK(kind[0] == 1 && kind[1] == 1 && kind[2] == 3 && later == 1 && hit_stages == 5);
+   /* Its own is there now, and takes over */
+   const uint32_t before = logged;
+   CHECK(launch(&l, a, 103) == KK_RT_CLOSED && kinds[l.place].raygen == 103 && !kinds[l.place].part);
+   CHECK(logged == before + 1 && launch(&l, a, 103) == KK_RT_CLOSED && logged == before + 1);
+
+   /* Rays wait: the same again, with the command that the last round left */
+   p_atomic_set(&pause_us, 1000);
+   CHECK(launch(&l, a, 104) == KK_RT_CLOSED_PARTS);
+   for (uint32_t i = 0; i < 5; i++) {
+      memset(l.rounds, 0x11, sizeof(l.rounds));
+      l.rounds[1 + KK_RT_ROUNDS] = (VkDispatchIndirectCommand){9 + i, 1, 1};
+      CHECK(kk_rt_cut_next(&w.dev, NULL, &l.cut) == KK_RT_CLOSED_PARTS);
+      CHECK(l.rounds[1].x == 9 + i && !l.rounds[0].x && !l.rounds[2].x && !l.rounds[1 + KK_RT_ROUNDS].x);
+   }
+   l.rounds[1 + KK_RT_ROUNDS].x = 0;
+   CHECK(kk_rt_cut_next(&w.dev, NULL, &l.cut) == KK_RT_CLOSED);
+   /* One that never ends */
+   CHECK(launch(&l, a, 106) == KK_RT_CLOSED_PARTS);
+   uint32_t passes = 0;
+   do {
+      l.rounds[1 + KK_RT_ROUNDS] = (VkDispatchIndirectCommand){1, 1, 1};
+   } while (++passes < 10000 && kk_rt_cut_next(&w.dev, NULL, &l.cut) == KK_RT_CLOSED_PARTS);
+   CHECK(passes == KK_RT_MAX_PASSES);
+   settle(&w);
+
+   /* A shader more: one kernel for it. The heads are the same, and are not even
+    * asked for before a launch, nor are the shaders' own. */
+   uint32_t was = built;
+   struct kk_rt_split *b = big(&w, 0, 7, 100);
+   settle(&w);
+   CHECK(kk_rt_split_hit_kernels(b) == 4);
+   uint32_t heads = 0;
+   for (uint32_t i = was + 1; i <= built; i++) {
+      CHECK(kinds[i].part);
+      heads += kinds[i].part == KK_RT_PART_HEAD;
+      CHECK(kinds[i].part != KK_RT_PART_HEAD || kinds[i].reads == KK_RT_READS_WTO);
+   }
+   CHECK(heads == 3 && built == was + 4); /* one of them reads what no other did */
+   was = built;
+   struct kk_rt_split *c = big(&w, 0, 8, 100);
+   settle(&w);
+   CHECK(built == was + 1 && kinds[built].part == KK_RT_PART_HITS && kinds[built].stages == 1);
+   CHECK(launch(&l, c, 103) == KK_RT_CLOSED_PARTS);
+   settle(&w);
+   CHECK(built == was + 2 && kinds[built].raygen == 103 && kinds[built].later);
+
+   /* The program has gone on: its own kernel is not made any more */
+   mtx_lock(&w.dev.rt.kernels->lock);
+   struct split_try *t = find_try(c, 103);
+   t->own_started = true;
+   CHECK(still_wanted(c, 103) && t->own_started);
+   t->last -= KK_RT_STALE_NS;
+   CHECK(!still_wanted(c, 103) && !t->own_started);
+   mtx_unlock(&w.dev.rt.kernels->lock);
+
+   /* A shader whose rays call no closest-hit shader has its own at once */
+   w.known[20]->reach = KK_RT_REACHES_TRACE;
+   was = built;
+   CHECK(launch(&l, c, 120) == KK_RT_CLOSED && kinds[l.place].raygen == 120);
+   settle(&w);
+   CHECK(built == was + 1 && !kinds[built].later);
+   /* A small pipeline has no parts, and one of very many shaders has larger ones */
+   struct kk_rt_split *small = big(&w, 58, 60, 100), *huge = big(&w, 8, 48, 200);
+   CHECK(!kk_rt_split_hit_kernels(small));
+   CHECK(kk_rt_split_hit_kernels(huge) > 3 && kk_rt_split_hit_kernels(huge) <= KK_RT_HITS);
+   settle(&w);
+
+   /* A head that cannot be made, a hit kernel that Metal refuses: its own, and
+    * the launch waits for it */
+   failing_part = KK_RT_PART_HEAD;
+   int64_t from = os_time_get_nano();
+   CHECK(launch(&l, c, 110) == KK_RT_CLOSED && kinds[l.place].raygen == 110 && !kinds[l.place].part);
+   CHECK(os_time_get_nano() - from < KK_RT_ANSWER_NS / 2); /* seen at once */
+   failing_part = 0;
+   settle(&w);
+   was = built;
+   struct kk_rt_split *d = big(&w, 48, 51, 100);
+   refused = was + 1;
+   for (uint32_t i = 0; i < 2; i++) {
+      uint32_t hit = 0;
+      from = os_time_get_nano();
+      const enum kk_rt_closed closed = launch(&l, d, 111 + i);
+      const bool quick = os_time_get_nano() - from < KK_RT_ANSWER_NS / 2;
+      settle(&w);
+      for (uint32_t n = was + 1; n <= built; n++)
+         hit = kinds[n].part == KK_RT_PART_HITS ? n : hit;
+      if (i) {
+         CHECK(quick && closed == KK_RT_CLOSED && kinds[l.place].raygen == 112 && !kinds[l.place].part);
+      } else {
+         refused = hit;
+      }
+   }
+   refused = 0;
+   /* The device goes meanwhile, also between two rounds */
+   CHECK(launch(&l, huge, 112) == KK_RT_CLOSED_PARTS);
+   completed = 0;
+   struct later change = {&lost, 1, 20000};
+   thrd_t t1;
+   thrd_create(&t1, write_later, &change);
+   from = os_time_get_nano();
+   CHECK(kk_rt_cut_next(&w.dev, NULL, &l.cut) == KK_RT_CLOSED_LOST && os_time_get_nano() - from < KK_RT_ANSWER_NS / 2);
+   thrd_join(t1, NULL);
+   CHECK(launch(&l, huge, 113) == KK_RT_CLOSED_LOST);
+   lost = 0;
+   /* The GPU does not come to an end */
+   from = os_time_get_nano();
+   CHECK(kk_rt_cut_next(&w.dev, NULL, &l.cut) == KK_RT_CLOSED_LOST && os_time_get_nano() - from >= KK_RT_ANSWER_NS);
+   completed = 1;
+   settle(&w);
+   kk_rt_split_unref(d);
+   kk_rt_split_unref(b);
+   kk_rt_split_unref(a); /* its hit kernels stay for the others */
+   CHECK(launch(&l, c, 104) != KK_RT_CLOSED_LOST);
+
+   /* Many at once, from pipelines that share kernels */
+   p_atomic_set(&pause_us, 3000);
+   struct kk_rt_split *e = big(&w, 10, 40, 60), *f = big(&w, 12, 45, 60);
+   struct { struct kk_rt_split *split; uint32_t raygen; } job[8];
+   thrd_t many[8];
+   for (uint32_t i = 0; i < 8; i++) {
+      job[i].split = i % 2 ? e : f;
+      job[i].raygen = 128 + i;
+      thrd_create(&many[i], launch_many, &job[i]);
+   }
+   for (uint32_t i = 0; i < 8; i++)
+      thrd_join(many[i], NULL);
+   kk_rt_split_unref(e);
+   kk_rt_split_unref(f);
+   kk_rt_split_unref(c);
+   kk_rt_split_unref(small);
+   /* The device is destroyed with kernels on their way */
+   CHECK(launch(&l, huge, 114) == KK_RT_CLOSED_PARTS);
+   kk_rt_split_unref(huge);
+   stop(&w);
+}
+
 int
 main(int argc, char **argv)
 {
    setenv("KK_KOSM_RT_SPLIT", "1", 1);
    static struct world w;
+   if (argc > 1 && !strcmp(argv[1], "parts")) {
+      setenv("KK_KOSM_RT_SPLIT", "3", 1);
+      setenv("KK_KOSM_RT_PARTS", "1", 1);
+      in_parts();
+      printf("%s, %d checks, in parts\n", bad ? "FAIL" : "PASS", checks);
+      return bad != 0;
+   }
    if (argc > 1) {
       only_when_launched();
       many_threads();

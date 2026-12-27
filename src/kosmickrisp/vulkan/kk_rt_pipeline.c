@@ -1043,6 +1043,58 @@ kk_CmdTraceRaysKHR(
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }
 
+#if KK_REMOTE
+/* Records the launch in parts, for kk_rt_cut_close to use or not: the head, and
+ * then rounds of all hit kernels and the head, each empty when nobody waits. */
+static bool
+kk_rt_record_parts(struct kk_cmd_buffer *cmd, struct kk_rt_pipeline *pipeline,
+                   struct kk_rt_cut *cut, const struct kk_ptr *params,
+                   const struct kk_ptr *launch, const struct kk_ptr *rounds)
+{
+   const uint32_t hits = kk_rt_split_hit_kernels(pipeline->split);
+   const struct mtl_size local_size = {KK_RT_LOCAL_SIZE, 1u, 1u};
+   struct kk_ptr again =
+      kk_pool_alloc(cmd, sizeof(struct kk_rt_dispatch_params), 16u);
+   uint32_t **places =
+      malloc((1u + KK_RT_ROUNDS * (hits + 1u)) * sizeof(*places));
+   if (!again.gpu || !places) {
+      free(places);
+      return false;
+   }
+   cut->places = places;
+   cut->hit_count = hits;
+   cut->params = params->cpu;
+   cut->again = again.cpu;
+   cut->launch = launch->cpu;
+   cut->rounds = rounds->cpu;
+
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   if (!kk_rt_flush_state(cmd, pipeline, params->gpu, encoder))
+      return false;
+   places[cut->place_count++] = kosm_compute_leave_pipeline(encoder);
+   mtl_dispatch_threadgroups_with_indirect_buffer(encoder, rounds->gpu,
+                                                  local_size);
+   if (!kk_rt_flush_state(cmd, pipeline, again.gpu, encoder))
+      return false;
+   for (uint32_t r = 0; r < KK_RT_ROUNDS; r++) {
+      const uint64_t command =
+         rounds->gpu + (1u + r) * sizeof(VkDispatchIndirectCommand);
+      for (uint32_t n = 0; n <= hits; n++) {
+         /* The hit kernels have different threads to go on with. */
+         if (n == 0 || n == hits)
+            mtl_barrier_after_encoder_stages(
+               encoder, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         places[cut->place_count++] = kosm_compute_leave_pipeline(encoder);
+         mtl_dispatch_threadgroups_with_indirect_buffer(encoder, command,
+                                                        local_size);
+      }
+   }
+   cut->parts = kk_cmd_buffer_cut(cmd);
+   return cut->parts != NULL;
+}
+#endif
+
 /* The launch size is at dims_addr. The shader binding tables come from
  * tables, or from a VkTraceRaysIndirectCommand2KHR at tables_addr. */
 static void
@@ -1081,15 +1133,30 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    if (!kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers))
       return;
 
+   /* The kernel of all shaders is not there yet: the commands are cut behind
+    * the step, which says whose kernel the launch needs. */
+   const bool open = pipeline->split && !set.whole;
+   bool in_parts = false;
    uint64_t stack_base = 0;
    if (pipeline->inline_calls) {
       max_workers = 1u << 31;
    } else {
-      stack_base = kk_rt_ensure_scratch(cmd, max_workers * stack_stride);
+      /* What the threads of a launch in parts leave is behind their stacks. */
+      in_parts = open && kk_rt_split_hit_kernels(pipeline->split) > 0u;
+      stack_base = kk_rt_ensure_scratch(
+         cmd, max_workers * (stack_stride + (in_parts ? KK_RT_SAVED_SIZE : 0u)));
       if (unlikely(!stack_base))
          return;
    }
    const uint32_t max_groups = max_workers / KK_RT_LOCAL_SIZE;
+
+   struct kk_ptr rounds = {0};
+   if (in_parts) {
+      rounds = kk_pool_alloc(
+         cmd, (2u + KK_RT_ROUNDS) * sizeof(VkDispatchIndirectCommand), 16u);
+      if (unlikely(!rounds.gpu))
+         return;
+   }
 
    /* The first is for the kernel of all shaders. */
    struct kk_ptr dispatch_out = kk_pool_alloc(
@@ -1114,6 +1181,10 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .report_addr = report_address(dev),
       .found_addr = kk_rt_tables_note_launch(cmd, pipeline,
                                              tables ? tables[0].addr : 0),
+      .saved_base =
+         in_parts ? stack_base + (uint64_t)max_workers * stack_stride : 0u,
+      .rounds_addr =
+         in_parts ? rounds.gpu + sizeof(VkDispatchIndirectCommand) : 0u,
    };
    struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
    if (unlikely(!params_ptr.gpu))
@@ -1135,9 +1206,6 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .seen_addr = set.seen_addr,
    };
    typed_memcpy(prep_args.tries, set.tries, KK_RT_TRIES);
-   /* The kernel of all shaders is not there yet: the commands are cut behind
-    * the step, which says whose kernel the launch needs. */
-   const bool open = pipeline->split && !set.whole;
    struct kk_ptr found = {0};
    if (open) {
       found = kk_pool_alloc(cmd, sizeof(uint32_t), 16u);
@@ -1167,6 +1235,13 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
+#if KK_REMOTE
+      if (in_parts && !kk_rt_record_parts(cmd, pipeline, cut, &params_ptr,
+                                          &dispatch_out, &rounds)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+#endif
       encoder = cs_get_compute(cmd);
    } else {
       mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
