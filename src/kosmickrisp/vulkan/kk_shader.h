@@ -102,6 +102,7 @@ struct kk_shader_info {
             bool enable;
             uint8_t source_rgb, destination_rgb, rgb_operation;
             uint8_t source_alpha, destination_alpha, alpha_operation;
+            uint8_t write_mask; /* MTLColorWriteMask, where not the shader's */
          } blend[MAX_DRAW_BUFFERS];
          bool has_ms;
          bool has_ds;
@@ -175,6 +176,23 @@ struct kk_pipeline_handles {
    };
 };
 
+/* A pass's attachments, or those a pipeline was built for: a bit for each
+ * colour in the shader's numbering, and two more. */
+#define KK_TARGET_DEPTH   BITFIELD_BIT(MAX_DRAW_BUFFERS)
+#define KK_TARGET_STENCIL BITFIELD_BIT(MAX_DRAW_BUFFERS + 1)
+
+/* The Metal pipeline again, for passes with other attachments than it names
+ * (VK_EXT_dynamic_rendering_unused_attachments). Never changed once in the
+ * shader's list, which only grows. */
+struct kk_target_variant {
+   struct kk_target_variant *next;
+   uint16_t targets;
+   enum mtl_pixel_format rt_formats[MAX_DRAW_BUFFERS];
+   mtl_render_pipeline_state *render; /* NULL: Metal does not build it */
+   /* The pipeline's own depth and stencil state without what is not there */
+   mtl_depth_stencil_state *ds_handle;
+};
+
 struct msl_compile_data {
    /* Metal's shading language as text, or with code_size a Metal library
     * that src/air wrote. */
@@ -195,6 +213,8 @@ struct kk_shader {
    /* Transform feedback passes of a GS, code NULL where there is none. */
    struct msl_compile_data gs_xfb[KK_XFB_PASS_NUM];
    bool msl_dropped;
+   uint16_t targets; /* KK_TARGET_* and colours the pipeline names */
+   struct kk_target_variant *variants;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
@@ -289,6 +309,12 @@ bool kk_nir_lower_image_view_min_lod(nir_shader *nir);
 VkResult kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
                                const VkAllocationCallbacks *alloc,
                                struct kk_shader **shader_out);
+
+struct kk_rendering_state;
+/* The variant for a pass whose `bound` is not the shader's `targets`. */
+const struct kk_target_variant *
+kk_shader_target_variant(struct kk_device *dev, struct kk_shader *shader,
+                         const struct kk_rendering_state *render);
 
 void kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd,
                                 struct kk_shader *shader);

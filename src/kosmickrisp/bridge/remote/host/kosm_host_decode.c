@@ -4551,8 +4551,8 @@ skip_dispatch(struct kh_stream *s, uint64_t local)
  * Metal 4's own pipelines know nothing of depth and stencil, and a pass may
  * have either beside them; the classic ones want them alike too, but for the
  * mesh ones. Its validation layer ends the process on a mismatch. A Vulkan
- * guest cannot mean one (dynamicRenderingUnusedAttachments is not offered) but
- * for draws_nothing(). */
+ * guest that offers dynamicRenderingUnusedAttachments makes a pipeline for each
+ * kind of pass, so none means one but for draws_nothing(). */
 static uint32_t
 pass_fits(struct kh_stream *s, const struct kh_obj *p)
 {

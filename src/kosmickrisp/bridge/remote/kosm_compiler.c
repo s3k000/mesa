@@ -235,6 +235,26 @@ mtl_render_pipeline_descriptor_set_color_attachment_blend(
 }
 
 void
+kosm_render_pipeline_descriptor_set_write_mask(mtl_render_pipeline_descriptor *descriptor,
+                                               uint8_t index, uint8_t mask)
+{
+   if (index < KOSM_MAX_COLOR)
+      ((struct kosm_render_pipeline_descriptor *)descriptor)->unwritten[index] = ~mask & 0xf;
+}
+
+/* The record's flag for write masks, and the masks: of all colours or none. */
+static uint32_t
+write_masks(const struct kosm_render_pipeline_descriptor *d, struct kosm_blend blend[KOSM_MAX_COLOR])
+{
+   static const uint8_t none[KOSM_MAX_COLOR];
+   if (!memcmp(d->unwritten, none, sizeof(none)))
+      return 0;
+   for (unsigned i = 0; i < KOSM_MAX_COLOR; i++)
+      blend[i].pad = ~d->unwritten[i] & 0xf;
+   return KOSM_PL_WRITE_MASK;
+}
+
+void
 mtl_render_pipeline_descriptor_set_depth_attachment_format(
    mtl_render_pipeline_descriptor *descriptor, enum mtl_pixel_format format)
 {
@@ -284,7 +304,7 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
       kosm_device_supports_multi_draw(c->dev) && r.max_amplification <= 1;
    r.hdr = KOSM_HDR(KOSM_OP_CREATE_RENDER_PIPELINE,
                    KOSM_WORDS(struct kosm_create_render_pipeline),
-                   multi ? KOSM_PL_MULTI_DRAW : 0);
+                   (multi ? KOSM_PL_MULTI_DRAW : 0) | write_masks(descriptor, r.blend));
    r.id = p->h.id;
    p->multi_draw = multi;
    kosm_ring_write(c->dev, &r, sizeof(r), false);
@@ -313,8 +333,6 @@ kosm_new_mesh_pipeline(mtl_compiler *compiler,
    if (!pipeline)
       return NULL;
    struct kosm_create_mesh_pipeline r = {
-      .hdr = KOSM_HDR(KOSM_OP_CREATE_MESH_PIPELINE,
-                      KOSM_WORDS(struct kosm_create_mesh_pipeline), 0),
       .id = pipeline->h.id,
       .object_fn = obj ? obj->h.id : 0,
       .payload_bytes = (uint16_t)payload_bytes,
@@ -326,6 +344,8 @@ kosm_new_mesh_pipeline(mtl_compiler *compiler,
    };
    memcpy(r.color_format, state->color_format, sizeof(r.color_format));
    memcpy(r.blend, state->blend, sizeof(r.blend));
+   r.hdr = KOSM_HDR(KOSM_OP_CREATE_MESH_PIPELINE, KOSM_WORDS(struct kosm_create_mesh_pipeline),
+                    write_masks(desc, r.blend));
    kosm_ring_write(c->dev, &r, sizeof(r), false);
    return pipeline;
 }

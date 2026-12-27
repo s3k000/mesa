@@ -132,6 +132,8 @@ struct kk_device {
       bool tried[KK_XFB_KERNEL_NUM];
    } xfb_kernels;
 
+   simple_mtx_t variant_lock; /* additions to every kk_shader::variants */
+
 #if KK_RAY_QUERY && KK_AIR
    /* Lazy-compiled 1-thread prep kernel for vkCmdTraceRaysIndirectKHR and
     * per-device monotonic IDs for RT pipeline stages & cookies. */

@@ -276,6 +276,7 @@ struct kosm_counter_heap {
 struct kosm_render_pipeline_descriptor {
    struct kosm_object base;
    struct kosm_create_render_pipeline rec;
+   uint8_t unwritten[KOSM_MAX_COLOR]; /* channels, in MTLColorWriteMask's bits */
 };
 
 #define KOSM_ATT_DEPTH  KOSM_MAX_COLOR

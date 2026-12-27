@@ -206,6 +206,7 @@ struct kk_rendering_state {
    struct kk_attachment depth_att;
    struct kk_attachment stencil_att;
    struct kk_attachment fsr_att;
+   uint16_t bound; /* what there is of them, as kk_shader::targets */
 
    bool ms_bresenham_lines;
    /* Barrier tracking to understand if we need to split render passes. */

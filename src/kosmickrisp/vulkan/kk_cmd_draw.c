@@ -218,6 +218,8 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
       kk_clear_common_attachment_description(attachment_descriptor);
    }
+   render->bound = (render->depth_att.iview ? KK_TARGET_DEPTH : 0) |
+                   (render->stencil_att.iview ? KK_TARGET_STENCIL : 0);
    for (uint32_t i = 0; i < ARRAY_SIZE(render->color_att); i++) {
       struct kk_attachment *color_att = &render->color_att[i];
       const struct kk_image_view *iview = color_att->iview;
@@ -230,6 +232,8 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor,
                                                          logical_index);
+
+      render->bound |= BITFIELD_BIT(logical_index);
 
       assert(iview->plane_count ==
              1); /* TODO_KOSMICKRISP Handle multiplanar images? */
@@ -1278,6 +1282,8 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
+   const bool unused_ok = device->vk.enabled_features.dynamicRenderingUnusedAttachments;
+
    /* Depth/stencil state may be dynamic, handle it as part of the pipeline. */
    if (cmd->state.gfx.is_depth_stencil_dynamic &&
        (IS_DIRTY(DS_DEPTH_TEST_ENABLE) | IS_DIRTY(DS_DEPTH_WRITE_ENABLE) |
@@ -1286,9 +1292,10 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
         IS_DIRTY(DS_STENCIL_WRITE_MASK))) {
       kk_cmd_release_dynamic_ds_state(cmd);
 
-      bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
+      const uint16_t there = unused_ok ? gfx->render.bound : ~0;
+      bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT && there & KK_TARGET_DEPTH;
       bool has_stencil =
-         dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
+         dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT && there & KK_TARGET_STENCIL;
       gfx->depth_stencil_state = kk_compile_depth_stencil_state(
          device, &dyn->ds, has_depth, has_stencil);
       mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
@@ -1298,9 +1305,18 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_MESH];
       if (!vs)
          vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
-      if (gfx->depth_stencil_state)
-         mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+      mtl_render_pipeline_state *render = vs->pipeline.gfx.render;
+      mtl_depth_stencil_state *ds = gfx->depth_stencil_state;
+      if (vs->targets != gfx->render.bound && unused_ok) {
+         const struct kk_target_variant *v = kk_shader_target_variant(device, vs, &gfx->render);
+         if (v && v->render)
+            render = v->render;
+         if (v && v->ds_handle)
+            ds = v->ds_handle;
+      }
+      mtl_render_set_pipeline_state(enc, render);
+      if (ds)
+         mtl_set_depth_stencil_state(enc, ds);
    }
 
    /* Merge tess info before GS construction since that depends on

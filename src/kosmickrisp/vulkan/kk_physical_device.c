@@ -301,6 +301,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_fault = KK_REMOTE,
+      .EXT_dynamic_rendering_unused_attachments = KK_REMOTE,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_metal = true,
       .EXT_fragment_shader_interlock = KK_AIR,
@@ -646,6 +647,9 @@ kk_get_device_features(
 
       /* VK_EXT_device_fault */
       .deviceFaultEXT = supported_extensions->EXT_device_fault,
+
+      /* VK_EXT_dynamic_rendering_unused_attachments */
+      .dynamicRenderingUnusedAttachments = supported_extensions->EXT_dynamic_rendering_unused_attachments,
 
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3DepthClampEnable = true,
@@ -1861,6 +1865,12 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    /* Its memory is that without pages. */
    pdev->tiled = !pages && mtl_device_has_pageless_heaps(pdev->mtl_dev_handle) &&
                  kk_tiled_offer(pdev, &supported_features, &properties);
+   /* A pass may have what the pipeline does not name, and that stays. */
+   pdev->write_masks = kosm_device_supports_write_masks(pdev->mtl_dev_handle);
+   if (!pdev->write_masks) {
+      supported_extensions.EXT_dynamic_rendering_unused_attachments = false;
+      supported_features.dynamicRenderingUnusedAttachments = false;
+   }
 #endif
 #if KK_REMOTE && !defined(_WIN32)
    if (pages) {

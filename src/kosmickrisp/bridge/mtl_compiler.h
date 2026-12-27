@@ -80,6 +80,12 @@ void mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
    mtl_render_pipeline_descriptor *descriptor, uint32_t count);
 
 /* Kosmodrom protocol 1.10, mesh pipeline with an optional object function. */
+/* MTLColorWriteMask of a colour, all without it; for
+ * kosm_device_supports_write_masks(). */
+void
+kosm_render_pipeline_descriptor_set_write_mask(mtl_render_pipeline_descriptor *descriptor,
+                                               uint8_t index, uint8_t mask);
+
 mtl_render_pipeline_state *
 kosm_new_mesh_pipeline(mtl_compiler *compiler,
                        mtl_render_pipeline_descriptor *desc,

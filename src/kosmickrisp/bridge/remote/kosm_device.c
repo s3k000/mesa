@@ -1633,6 +1633,14 @@ kosm_device_supports_mesh(mtl_device *dev)
    return (CAPS(dev)->features & KOSM_FEATURE_MESH) != 0;
 }
 
+/* KOSM_PL_WRITE_MASK came with protocol 1.10. */
+bool
+kosm_device_supports_write_masks(mtl_device *device)
+{
+   const uint32_t version = ((struct kosm_device *)device)->k.page->version;
+   return version >> 16 == KOSM_VERSION_MAJOR && (version & 0xffff) >= 10;
+}
+
 bool
 kosm_device_supports_mesh_range(mtl_device *dev)
 {

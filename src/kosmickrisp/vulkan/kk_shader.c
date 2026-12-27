@@ -25,6 +25,7 @@
 #include "kk_format.h"
 #include "kk_instance.h"
 #include "kk_nir_lower_vbo.h"
+#include "kk_image_view.h"
 #include "kk_physical_device.h"
 #include "kk_sampler.h"
 
@@ -493,6 +494,7 @@ kk_hash_graphics_state(struct vk_physical_device *device,
    }
 
    KK_HASH(c, (uint32_t)kk_make_feature_key(enabled_features, pdev));
+   KK_HASH(c, pdev->write_masks);
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
 }
@@ -732,12 +734,37 @@ kk_mtl_blend_operation(VkBlendOp op)
 }
 #endif
 
+/* Whether the pipeline leaves channels of attachment i unwritten in place of the
+ * fragment shader, which would have to read the attachment for it, for every
+ * sample: no logic operation, and the format's channels where Metal has them. */
+static bool
+kk_pipeline_masks(const struct kk_physical_device *pdev,
+                  const struct vk_graphics_pipeline_state *state, uint32_t i)
+{
+   if (!pdev->write_masks || !state->cb || state->cb->logic_op_enable ||
+       i >= state->cb->attachment_count || i >= state->rp->color_attachment_count)
+      return false;
+   const struct vk_color_blend_attachment_state *att = &state->cb->attachments[i];
+   const VkFormat format = state->rp->color_attachment_formats[i];
+   return att->write_mask != 0xf && format != VK_FORMAT_UNDEFINED &&
+          (!att->blend_enable || att->color_blend_op < VK_BLEND_OP_ZERO_EXT) &&
+          kk_get_va_format(vk_format_to_pipe_format(format))->is_native;
+}
+
+static uint8_t
+kk_mtl_write_mask(VkColorComponentFlags mask)
+{
+   return (mask & VK_COLOR_COMPONENT_R_BIT ? 8 : 0) | (mask & VK_COLOR_COMPONENT_G_BIT ? 4 : 0) |
+          (mask & VK_COLOR_COMPONENT_B_BIT ? 2 : 0) | (mask & VK_COLOR_COMPONENT_A_BIT ? 1 : 0);
+}
+
 /* Whether the pipeline blends attachment i in place of the fragment shader:
  * on the bridge of the Linux guest, for blending on, all four channels
- * written, no logic operation, and factors and operations Metal's pipeline
+ * written or the pipeline's mask, no logic operation, and factors and operations Metal's pipeline
  * has. src/air does not read an attachment in a shader yet. */
 static bool
-kk_pipeline_blends(const struct vk_graphics_pipeline_state *state, uint32_t i,
+kk_pipeline_blends(const struct kk_physical_device *pdev,
+                   const struct vk_graphics_pipeline_state *state, uint32_t i,
                    uint8_t mtl[6])
 {
 #if KK_PVG
@@ -746,7 +773,7 @@ kk_pipeline_blends(const struct vk_graphics_pipeline_state *state, uint32_t i,
       return false;
    const struct vk_color_blend_attachment_state *att =
       &state->cb->attachments[i];
-   if (!att->blend_enable || att->write_mask != 0xf ||
+   if (!att->blend_enable || (att->write_mask != 0xf && !kk_pipeline_masks(pdev, state, i)) ||
        att->color_blend_op >= VK_BLEND_OP_ZERO_EXT)
       return false;
    int v[6] = {
@@ -770,7 +797,7 @@ kk_pipeline_blends(const struct vk_graphics_pipeline_state *state, uint32_t i,
 }
 
 static void
-kk_lower_fs_blend(nir_shader *nir,
+kk_lower_fs_blend(const struct kk_physical_device *pdev, nir_shader *nir,
                   const struct vk_graphics_pipeline_state *state)
 {
    nir_lower_blend_options opts = {
@@ -793,11 +820,12 @@ kk_lower_fs_blend(nir_shader *nir,
       nir_lower_blend_rt *rt = &opts.rt[logical_index];
 
       /* Left to the pipeline: no lowering for this attachment. */
-      if (kk_pipeline_blends(state, i, NULL))
-         continue;
-
       const struct vk_color_blend_attachment_state *att =
          &state->cb->attachments[i];
+      if (kk_pipeline_blends(pdev, state, i, NULL) ||
+          (!att->blend_enable && kk_pipeline_masks(pdev, state, i)))
+         continue;
+
       rt->format =
          vk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
       rt->colormask = att->write_mask;
@@ -874,7 +902,7 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, msl_nir_lower_sample_shading);
 
    if (state->cb)
-      kk_lower_fs_blend(nir, state);
+      kk_lower_fs_blend(pdev, nir, state);
 
    enum pipe_format rts[MAX_DRAW_BUFFERS] = {PIPE_FORMAT_NONE};
    const struct vk_render_pass_state *rp = state->rp;
@@ -1500,6 +1528,26 @@ kk_shader_free_msl(struct kk_shader *shader)
       kk_msl_free(&shader->gs_xfb[i]);
 }
 
+static mesa_shader_stage kk_raster_stage(const struct kk_shader_info *info);
+
+/* All but what kk_shader_target_variant() may need yet */
+static void
+kk_shader_drop_msl(struct kk_device *dev, struct kk_shader *shader)
+{
+   struct msl_compile_data keep[MESA_SHADER_MESH_STAGES] = {0};
+   if (dev->vk.enabled_features.dynamicRenderingUnusedAttachments &&
+       (shader->info.stage == MESA_SHADER_VERTEX || shader->info.stage == MESA_SHADER_MESH)) {
+      const mesa_shader_stage stages[] = {kk_raster_stage(&shader->info), MESA_SHADER_FRAGMENT,
+                                          MESA_SHADER_TASK};
+      for (uint32_t i = 0; i < ARRAY_SIZE(stages); i++) {
+         keep[stages[i]] = shader->msl_data[stages[i]];
+         shader->msl_data[stages[i]] = (struct msl_compile_data){0};
+      }
+   }
+   kk_shader_free_msl(shader);
+   memcpy(shader->msl_data, keep, sizeof(keep));
+}
+
 static void
 kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
                   const VkAllocationCallbacks *pAllocator)
@@ -1531,6 +1579,15 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
          mtl_release(pipe->gfx.ds_handle);
       pipe->gfx.render = NULL;
       pipe->gfx.ds_handle = NULL;
+      for (struct kk_target_variant *v = shader->variants, *next; v; v = next) {
+         next = v->next;
+         if (v->render)
+            mtl_release(v->render);
+         if (v->ds_handle)
+            mtl_release(v->ds_handle);
+         free(v);
+      }
+      shader->variants = NULL;
    }
 
    kk_shader_free_msl(shader);
@@ -2424,6 +2481,7 @@ kk_msl_move(struct msl_compile_data *dst, struct msl_compile_data *src)
  * shader and gathers information for pipeline compilation. */
 static void
 gather_graphics_pipeline_create_info(
+   const struct kk_physical_device *pdev,
    const struct vk_graphics_pipeline_state *state, struct kk_shader **shaders,
    uint32_t shader_count, struct kk_shader *vs)
 {
@@ -2440,6 +2498,7 @@ gather_graphics_pipeline_create_info(
       for (uint8_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
          info->vs.rt_formats[i] = MTL_PIXEL_FORMAT_INVALID;
          info->vs.blend[i].enable = false;
+         info->vs.blend[i].write_mask = 0xf;
       }
       for (uint8_t i = 0u; i < state->rp->color_attachment_count; ++i) {
          uint8_t logical_index = kk_get_logical_color_att_index(state, i);
@@ -2453,7 +2512,10 @@ gather_graphics_pipeline_create_info(
                : vk_format_to_mtl_pixel_format(format);
          uint8_t mtl[6];
          info->vs.blend[logical_index].enable =
-            format != VK_FORMAT_UNDEFINED && kk_pipeline_blends(state, i, mtl);
+            format != VK_FORMAT_UNDEFINED && kk_pipeline_blends(pdev, state, i, mtl);
+         if (kk_pipeline_masks(pdev, state, i) &&
+             (info->vs.blend[logical_index].enable || !state->cb->attachments[i].blend_enable))
+            info->vs.blend[logical_index].write_mask = kk_mtl_write_mask(state->cb->attachments[i].write_mask);
          if (info->vs.blend[logical_index].enable) {
             info->vs.blend[logical_index].source_rgb = mtl[0];
             info->vs.blend[logical_index].destination_rgb = mtl[1];
@@ -2550,6 +2612,178 @@ gather_graphics_pipeline_create_info(
       vk_primitive_topology_to_mtl_primitive_topology_class(topology);
 }
 
+static uint16_t
+kk_named_targets(const struct kk_shader_info *info)
+{
+   uint16_t targets = 0;
+   for (uint32_t i = 0; i < MAX_DRAW_BUFFERS; i++)
+      if (info->vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+         targets |= BITFIELD_BIT(i);
+   if (info->vs.d_format != MTL_PIXEL_FORMAT_INVALID)
+      targets |= KK_TARGET_DEPTH;
+   if (info->vs.s_format != MTL_PIXEL_FORMAT_INVALID)
+      targets |= KK_TARGET_STENCIL;
+   return targets;
+}
+
+/* The stage whose code rasterizes, next to the fragment shader. */
+static mesa_shader_stage
+kk_raster_stage(const struct kk_shader_info *info)
+{
+   const uint32_t between = info->vs.additional_stages_bits & BITFIELD_MASK(MESA_SHADER_FRAGMENT);
+   return info->stage != MESA_SHADER_MESH && between ? util_last_bit(between) - 1 : info->stage;
+}
+
+/* The pipeline for a pass with these attachments. What it does not name is not
+ * written. */
+static VkResult
+kk_new_raster_pipeline(struct kk_device *device, struct kk_shader *vs, uint16_t targets,
+                       const enum mtl_pixel_format rt_formats[MAX_DRAW_BUFFERS],
+                       mtl_render_pipeline_state **render)
+{
+   const mesa_shader_stage vs_stage = kk_raster_stage(&vs->info);
+   VkResult result = VK_SUCCESS;
+   const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+   if (vs_data->entrypoint_name == NULL)
+      return VK_ERROR_INVALID_SHADER_NV;
+   mtl_library *vertex_library = kk_new_library(device, vs_data);
+   if (vertex_library == NULL)
+      return VK_ERROR_INVALID_SHADER_NV;
+
+   mtl_function_descriptor *vertex_function =
+      mtl_new_library_function_descriptor(vertex_library,
+                                          vs_data->entrypoint_name);
+   if (vertex_function == NULL) {
+      result = VK_ERROR_INVALID_SHADER_NV;
+      goto destroy_vertex;
+   }
+
+   const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+   if (fs_data->entrypoint_name == NULL) {
+      result = VK_ERROR_INVALID_SHADER_NV;
+      goto destroy_vertex;
+   }
+   mtl_library *fragment_library = kk_new_library(device, fs_data);
+   if (fragment_library == NULL) {
+      result = VK_ERROR_INVALID_SHADER_NV;
+      goto destroy_vertex;
+   }
+   mtl_function_descriptor *fragment_function =
+      mtl_new_library_function_descriptor(fragment_library,
+                                          fs_data->entrypoint_name);
+   if (fragment_function == NULL) {
+      result = VK_ERROR_INVALID_SHADER_NV;
+      goto destroy_fragment;
+   }
+
+   mtl_render_pipeline_descriptor *pipeline_descriptor =
+      mtl_new_render_pipeline_descriptor();
+   if (pipeline_descriptor == NULL) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto destroy_fragment;
+   }
+   if (vs_stage != MESA_SHADER_MESH)
+      mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
+                                                       vertex_function);
+   mtl_render_pipeline_descriptor_set_fragment_shader(pipeline_descriptor,
+                                                      fragment_function);
+
+   /* Layered rendering in Metal requires setting primitive topology class */
+   mtl_render_pipeline_descriptor_set_input_primitive_topology(
+      pipeline_descriptor, vs->info.vs.topology);
+
+   /* If color attachments are reordered there might be unused / invalid gaps
+    * in the array so need to check them all, not just first
+    * color_attachment_count entries.
+    */
+   for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
+      if (!(targets & BITFIELD_BIT(i)))
+         continue;
+      mtl_render_pipeline_descriptor_set_color_attachment_format(
+         pipeline_descriptor, i, rt_formats[i]);
+#if KK_REMOTE
+      const uint8_t mask = vs->targets & BITFIELD_BIT(i) ? vs->info.vs.blend[i].write_mask : 0;
+      if (mask != 0xf)
+         kosm_render_pipeline_descriptor_set_write_mask(pipeline_descriptor, i, mask);
+#endif
+#if KK_PVG
+      if (vs->info.vs.blend[i].enable)
+         mtl_render_pipeline_descriptor_set_color_attachment_blend(
+            pipeline_descriptor, i, vs->info.vs.blend[i].source_rgb,
+            vs->info.vs.blend[i].destination_rgb,
+            vs->info.vs.blend[i].rgb_operation,
+            vs->info.vs.blend[i].source_alpha,
+            vs->info.vs.blend[i].destination_alpha,
+            vs->info.vs.blend[i].alpha_operation);
+#endif
+   }
+
+   if (targets & KK_TARGET_DEPTH)
+      mtl_render_pipeline_descriptor_set_depth_attachment_format(
+         pipeline_descriptor, vs->info.vs.d_format);
+   if (targets & KK_TARGET_STENCIL)
+      mtl_render_pipeline_descriptor_set_stencil_attachment_format(
+         pipeline_descriptor, vs->info.vs.s_format);
+
+   if (vs->info.vs.view_mask && vs_stage != MESA_SHADER_MESH) {
+      uint32_t max_amplification = util_bitcount(vs->info.vs.view_mask);
+      mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
+         pipeline_descriptor, max_amplification);
+   }
+
+   if (vs->info.vs.has_ms) {
+      mtl_render_pipeline_descriptor_set_raster_sample_count(
+         pipeline_descriptor, vs->info.vs.sample_count);
+   }
+
+   if (vs_stage == MESA_SHADER_MESH) {
+#if KK_REMOTE
+      mtl_function_descriptor *object = NULL;
+      const struct msl_compile_data *task = &vs->msl_data[MESA_SHADER_TASK];
+      mtl_library *object_library =
+         task->entrypoint_name ? kk_new_library(device, task) : NULL;
+      if (object_library)
+         object = mtl_new_library_function_descriptor(object_library, task->entrypoint_name);
+      if (object) {
+         *render = kosm_new_mesh_pipeline(
+            device->mtl_compiler_handle, pipeline_descriptor, object, vertex_function,
+            vs->info.payload_bytes);
+         mtl_release(object);
+      }
+      if (object_library)
+         mtl_release(object_library);
+#else
+      result = VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
+   } else {
+#if KK_METAL
+      *render =
+         device->mtl_archive
+            ? kk_mtl_archive_new_render_pipeline(device->mtl_archive,
+                                                 pipeline_descriptor)
+            : mtl_new_render_pipeline(device->mtl_compiler_handle,
+                                      pipeline_descriptor);
+#else
+      *render = mtl_new_render_pipeline(device->mtl_compiler_handle,
+                                                 pipeline_descriptor);
+#endif
+   }
+   if (*render == NULL && result == VK_SUCCESS)
+      result = VK_ERROR_INVALID_SHADER_NV;
+
+   mtl_release(pipeline_descriptor);
+destroy_fragment:
+   if (fragment_function)
+      mtl_release(fragment_function);
+   mtl_release(fragment_library);
+destroy_vertex:
+   if (vertex_function)
+      mtl_release(vertex_function);
+   mtl_release(vertex_library);
+
+   return result;
+}
+
 static VkResult
 kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 {
@@ -2622,144 +2856,62 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       }
    }
 
-   const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
-   if (vs_data->entrypoint_name == NULL)
-      return VK_ERROR_INVALID_SHADER_NV;
-   mtl_library *vertex_library = kk_new_library(device, vs_data);
-   if (vertex_library == NULL)
-      return VK_ERROR_INVALID_SHADER_NV;
-
-   mtl_function_descriptor *vertex_function =
-      mtl_new_library_function_descriptor(vertex_library,
-                                          vs_data->entrypoint_name);
-   if (vertex_function == NULL) {
-      result = VK_ERROR_INVALID_SHADER_NV;
-      goto destroy_vertex;
-   }
-
-   const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
-   if (fs_data->entrypoint_name == NULL) {
-      result = VK_ERROR_INVALID_SHADER_NV;
-      goto destroy_vertex;
-   }
-   mtl_library *fragment_library = kk_new_library(device, fs_data);
-   if (fragment_library == NULL) {
-      result = VK_ERROR_INVALID_SHADER_NV;
-      goto destroy_vertex;
-   }
-   mtl_function_descriptor *fragment_function =
-      mtl_new_library_function_descriptor(fragment_library,
-                                          fs_data->entrypoint_name);
-   if (fragment_function == NULL) {
-      result = VK_ERROR_INVALID_SHADER_NV;
-      goto destroy_fragment;
-   }
-
-   mtl_render_pipeline_descriptor *pipeline_descriptor =
-      mtl_new_render_pipeline_descriptor();
-   if (pipeline_descriptor == NULL) {
-      result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto destroy_fragment;
-   }
-   if (vs_stage != MESA_SHADER_MESH)
-      mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
-                                                       vertex_function);
-   mtl_render_pipeline_descriptor_set_fragment_shader(pipeline_descriptor,
-                                                      fragment_function);
-
-   /* Layered rendering in Metal requires setting primitive topology class */
-   mtl_render_pipeline_descriptor_set_input_primitive_topology(
-      pipeline_descriptor, vs->info.vs.topology);
-
-   /* If color attachments are reordered there might be unused / invalid gaps
-    * in the array so need to check them all, not just first
-    * color_attachment_count entries.
-    */
-   for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
-      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
-         mtl_render_pipeline_descriptor_set_color_attachment_format(
-            pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
-#if KK_PVG
-      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID &&
-          vs->info.vs.blend[i].enable)
-         mtl_render_pipeline_descriptor_set_color_attachment_blend(
-            pipeline_descriptor, i, vs->info.vs.blend[i].source_rgb,
-            vs->info.vs.blend[i].destination_rgb,
-            vs->info.vs.blend[i].rgb_operation,
-            vs->info.vs.blend[i].source_alpha,
-            vs->info.vs.blend[i].destination_alpha,
-            vs->info.vs.blend[i].alpha_operation);
-#endif
-   }
-
-   if (vs->info.vs.d_format != MTL_PIXEL_FORMAT_INVALID)
-      mtl_render_pipeline_descriptor_set_depth_attachment_format(
-         pipeline_descriptor, vs->info.vs.d_format);
-   if (vs->info.vs.s_format != MTL_PIXEL_FORMAT_INVALID)
-      mtl_render_pipeline_descriptor_set_stencil_attachment_format(
-         pipeline_descriptor, vs->info.vs.s_format);
-
-   if (vs->info.vs.has_ds) {
+   vs->targets = kk_named_targets(&vs->info);
+   if (vs->info.vs.has_ds)
       pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
+   return kk_new_raster_pipeline(device, vs, vs->targets, vs->info.vs.rt_formats, &pipe->gfx.render);
+}
+
+const struct kk_target_variant *
+kk_shader_target_variant(struct kk_device *dev, struct kk_shader *shader,
+                         const struct kk_rendering_state *render)
+{
+   struct kk_target_variant want = {.targets = render->bound};
+   for (uint32_t i = 0; i < ARRAY_SIZE(render->color_att); i++) {
+      const uint8_t slot = render->color_map[i];
+      if (render->color_att[i].iview && slot < MAX_DRAW_BUFFERS)
+         want.rt_formats[slot] = shader->targets & BITFIELD_BIT(slot)
+                                    ? shader->info.vs.rt_formats[slot]
+                                    : vk_format_to_mtl_pixel_format(render->color_att[i].vk_format);
    }
 
-   if (vs->info.vs.view_mask && vs_stage != MESA_SHADER_MESH) {
-      uint32_t max_amplification = util_bitcount(vs->info.vs.view_mask);
-      mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
-         pipeline_descriptor, max_amplification);
-   }
+   struct kk_target_variant *v = p_atomic_read(&shader->variants);
+   for (; v; v = v->next)
+      if (v->targets == want.targets && !memcmp(v->rt_formats, want.rt_formats, sizeof(v->rt_formats)))
+         return v;
 
-   if (vs->info.vs.has_ms) {
-      mtl_render_pipeline_descriptor_set_raster_sample_count(
-         pipeline_descriptor, vs->info.vs.sample_count);
-   }
+   simple_mtx_lock(&dev->variant_lock);
+   for (v = shader->variants; v; v = v->next)
+      if (v->targets == want.targets && !memcmp(v->rt_formats, want.rt_formats, sizeof(v->rt_formats)))
+         goto out;
 
-   if (vs_stage == MESA_SHADER_MESH) {
-#if KK_REMOTE
-      mtl_function_descriptor *object = NULL;
-      const struct msl_compile_data *task = &vs->msl_data[MESA_SHADER_TASK];
-      mtl_library *object_library =
-         task->entrypoint_name ? kk_new_library(device, task) : NULL;
-      if (object_library)
-         object = mtl_new_library_function_descriptor(object_library, task->entrypoint_name);
-      if (object) {
-         pipe->gfx.render = kosm_new_mesh_pipeline(
-            device->mtl_compiler_handle, pipeline_descriptor, object, vertex_function,
-            vs->info.payload_bytes);
-         mtl_release(object);
+   v = malloc(sizeof(*v));
+   if (!v)
+      goto out;
+   *v = want;
+   /* Metal 4 pipelines know nothing of depth and stencil. */
+   if (!((want.targets ^ shader->targets) & BITFIELD_MASK(MAX_DRAW_BUFFERS)))
+      v->render = mtl_retain(shader->pipeline.gfx.render);
+   else if (kk_new_raster_pipeline(dev, shader, want.targets, want.rt_formats, &v->render) != VK_SUCCESS)
+      mesa_loge("kk: no pipeline for a pass with other attachments (%#x, the pipeline names %#x)",
+                want.targets, shader->targets);
+
+   const uint16_t missing = shader->targets & ~want.targets;
+   if (shader->info.vs.has_ds && missing & (KK_TARGET_DEPTH | KK_TARGET_STENCIL)) {
+      struct kk_shader_info info = shader->info;
+      if (missing & KK_TARGET_DEPTH) {
+         info.vs.has_depth_write = false;
+         info.vs.depth_compare_op = VK_COMPARE_OP_ALWAYS;
       }
-      if (object_library)
-         mtl_release(object_library);
-#else
-      result = VK_ERROR_FEATURE_NOT_PRESENT;
-#endif
-   } else {
-#if KK_METAL
-      pipe->gfx.render =
-         device->mtl_archive
-            ? kk_mtl_archive_new_render_pipeline(device->mtl_archive,
-                                                 pipeline_descriptor)
-            : mtl_new_render_pipeline(device->mtl_compiler_handle,
-                                      pipeline_descriptor);
-#else
-      pipe->gfx.render = mtl_new_render_pipeline(device->mtl_compiler_handle,
-                                                 pipeline_descriptor);
-#endif
+      if (missing & KK_TARGET_STENCIL)
+         info.vs.has_stencil_test = false;
+      v->ds_handle = kk_compile_ds_state(dev, &info);
    }
-   if (pipe->gfx.render == NULL && result == VK_SUCCESS)
-      result = VK_ERROR_INVALID_SHADER_NV;
-
-   mtl_release(pipeline_descriptor);
-destroy_fragment:
-   if (fragment_function)
-      mtl_release(fragment_function);
-   mtl_release(fragment_library);
-destroy_vertex:
-   if (vertex_function)
-      mtl_release(vertex_function);
-   mtl_release(vertex_library);
-
-   return result;
+   v->next = shader->variants;
+   p_atomic_set(&shader->variants, v);
+out:
+   simple_mtx_unlock(&dev->variant_lock);
+   return v;
 }
 
 static bool
@@ -3280,7 +3432,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                result = vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
          }
          if (result == VK_SUCCESS) {
-            gather_graphics_pipeline_create_info(state, shaders, total_shaders, owner);
+            gather_graphics_pipeline_create_info(pdev, state, shaders, total_shaders, owner);
             owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX || conservative_gs;
             owner->info.vs.conservative = conservative;
             result = kk_compile_graphics_pipeline(dev, owner);
@@ -3379,7 +3531,7 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
    if (vk_shader->pipeline.cache_obj.weak_owner != NULL &&
        vk_shader->pipeline.cache_obj.weak_owner == vk_dev->mem_cache &&
        !vk_validate_shader_binaries()) {
-      kk_shader_free_msl(shader);
+      kk_shader_drop_msl(container_of(vk_dev, struct kk_device, vk), shader);
       shader->msl_dropped = true;
    }
 
