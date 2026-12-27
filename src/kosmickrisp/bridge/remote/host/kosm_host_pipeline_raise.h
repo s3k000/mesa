@@ -126,15 +126,16 @@ large_ended(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl)
 static void pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const char *what,
                            MTL4PipelineDescriptor *d);
 
-/* A large kernel's build on a thread that can be raised. False: somebody waits already,
- * so it is to be built like any other, at user-initiated. */
+/* A large kernel's build on a thread that can be raised. False: it is to be built like any
+ * other, at user-initiated. Somebody waits already, or did when it was started and has left
+ * since: then it has no place, and must not take a thread. */
 static bool
 build_large(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, MTL4ComputePipelineDescriptor *d)
 {
    os_unfair_lock_lock(&p->large_lock);
-   const bool wanted = pl->waiters;
+   const bool thread = pl->placed && !pl->waiters;
    os_unfair_lock_unlock(&p->large_lock);
-   if (wanted)
+   if (!thread)
       return false;
    dispatch_async(p->large, ^{
       @autoreleasepool {
