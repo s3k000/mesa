@@ -103,6 +103,8 @@ static struct targets targets_of(uint32_t samples)
    return t;
 }
 
+static VkPipeline before; /* draws first in the same pass, if there is one */
+
 static void draw(const struct targets *t, VkPipeline p, uint32_t first, uint32_t count, bool keep_depth)
 {
    const VkRenderingAttachmentInfo c = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = t->color,
@@ -115,8 +117,12 @@ static void draw(const struct targets *t, VkPipeline p, uint32_t first, uint32_t
    barrier();
    CmdBeginRendering_(cmd, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {S, S}},
       .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &c, .pDepthAttachment = &d});
-   CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
    CmdBindDescriptorSets_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &s0, 0, NULL);
+   if (before) {
+      CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, before);
+      CmdDraw_(cmd, 3 * count, 1, 3 * first, 0);
+   }
+   CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
    CmdDraw_(cmd, 3 * count, 1, 3 * first, 0);
    CmdEndRendering_(cmd);
    barrier();
@@ -362,7 +368,9 @@ static void touch(unsigned how, uint32_t samples)
    const VkResult r = pipeline(touch_frag, sizeof(touch_frag), samples, true, &p);
    conservative = 0;
    OK(r);
+   OK(pipeline(plain_frag, sizeof(plain_frag), samples, false, &before));
    unsigned touched = 0, missed = 0, more = 0, too_far = 0, twice = 0, wrong = 0, horizon = 0, face = 0, part = 0, by_kind[8] = {0};
+   double nearest = 0;
    for (uint32_t round = 0; round < 60; round++) {
       float (*v)[4] = (void *)tris.p;
       for (uint32_t i = 0; i < 8; i++)
@@ -423,19 +431,24 @@ static void touch(unsigned how, uint32_t samples)
                continue; /* at the horizon */
             a = (X * 0.5 + 1) / over, b = (Y - 2) / over;
             const float *f = (const float *)o;
+            const bool on_edge = over * fmax(v[3 * i][3], fmax(v[3 * i + 1][3], v[3 * i + 2][3])) < 0.1 || samples > 1;
             /* The depth is not clamped yet when the shader has it. */
-            const double e = 1e-3 * (1 + most) + steep, ea = (2e-3 * (1 + most / over) + steep / over * (3 + most / over)) / over;
-            const bool bad = fabs(f[1] - a) > ea || fabs(f[2] - b) > 2 * ea || fabs(f[4] - z) > e || fabs(f[5] - over) > e ||
+            const double e = 1e-3 * (1 + most) + steep;
+            const double largest = fmax(v[3 * i][3], fmax(v[3 * i + 1][3], v[3 * i + 2][3]));
+            /* A varying is a sum over the corners, of no more than these, over 1 / w; each term is off by e at most, and seen
+             * by a quarter of it. */
+            const double ea = e * (1.5 * largest + fabs(a)) / over / 2, eb = e * (3 * largest + fabs(b)) / over / 2;
+            nearest = fmax(nearest, on_edge ? 0 : fmax(fabs(f[1] - a) / ea, fabs(f[2] - b) / eb));
+            const bool bad = fabs(f[1] - a) > ea || fabs(f[2] - b) > eb || fabs(f[4] - z) > e || fabs(f[5] - over) > e ||
                      (i < 7 && fabs(f[3] - X) > 1e-3 * (1 + most / over) + steep / over * (1 + most / over));
             /* With several samples w is held still in the pixels that the line goes
              * through where the plane is behind the eye. */
             const double slope = (fabs(c[0][0] + c[1][0] + c[2][0]) + fabs(c[0][1] + c[1][1] + c[2][1])) / fabs(det) * 2 / S;
             /* With one, 1 / w is no less than 1/16 of that of the largest w. */
-            const double largest = fmax(v[3 * i][3], fmax(v[3 * i + 1][3], v[3 * i + 2][3]));
             const bool on_line = samples > 1 ? over < 0.55 * slope : over * largest < 1 / 16.0 + 1e-3;
             if (bad && !on_line && getenv("TOUCH_SAY"))
                printf("BAD kind %u round %u over %g slope %g most %g gap %g steep %g a %g/%g b %g/%g z %g/%g w %g x %g\n", i, round, over,
-                      slope, most, gap, steep, fabs(f[1] - a), ea, fabs(f[2] - b), 2 * ea, fabs(f[4] - z), e, fabs(f[5] - over), fabs(f[3] - X));
+                      slope, most, gap, steep, fabs(f[1] - a), ea, fabs(f[2] - b), eb, fabs(f[4] - z), e, fabs(f[5] - over), fabs(f[3] - X));
             wrong += bad && !on_line;
             horizon += bad && on_line;
          }
@@ -445,6 +458,9 @@ static void touch(unsigned how, uint32_t samples)
           "off and more, %u twice, %u not covered whole, %u with wrong values, %u more at the horizon, %u with the wrong side\n", clip ? "clipped" : "clamped",
           how & 4 ? ", geometry shader" : "", samples, touched, missed, by_kind[0], by_kind[1], by_kind[2], by_kind[3],
           by_kind[4], by_kind[5], by_kind[6], by_kind[7], more, too_far, twice, part, wrong, horizon, face);
+   before = VK_NULL_HANDLE;
+   if (getenv("TOUCH_SAY"))
+      printf("NEAREST %g of what is allowed\n", nearest);
    CHECK(touched > 50000, "too little drawn");
    CHECK(!missed, "pixels missed");
    CHECK(!too_far, "pixels drawn that are not near");
