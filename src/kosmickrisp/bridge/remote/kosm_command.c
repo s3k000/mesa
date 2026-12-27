@@ -2389,10 +2389,11 @@ queue_event(struct kosm_queue *q, uint32_t op, struct kosm_sync *s,
    value = sync_slot_value(s, value);
    if (op == KOSM_OP_QUEUE_WAIT) {
       const struct kosm_open_wait w = {s, value};
-      if (s->kind == KOSM_SYNC_SHARED_EVENT && wait_is_open(&w)) {
-         /* Lets go of those that are over: nothing else does on a queue that
-          * only waits, and their events have slots others need. */
+      /* Lets go of those that are over: nothing else does on a queue that only
+       * waits, and their events have slots others need. */
+      if (q->open_waits.size)
          (void)kosm_queue_is_open(q);
+      if (s->kind == KOSM_SYNC_SHARED_EVENT && wait_is_open(&w)) {
          mtl_retain(s);
          util_dynarray_append(&q->open_waits, w);
       }
