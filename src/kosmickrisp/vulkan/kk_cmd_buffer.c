@@ -63,6 +63,21 @@ DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", true)
 #endif
 
+#if KK_REMOTE
+/* What geometry shaders, tessellation and index buffers need as compute work:
+ * 1 before the render pass, 0 between its draws, which cuts the pass in two for
+ * each such draw. N: N seconds the one way and N the other, to compare them. */
+DEBUG_GET_ONCE_NUM_OPTION(kosm_pass_prep, "KK_KOSM_PASS_PREP", 1)
+
+static bool
+pass_prep_now(void)
+{
+   const int64_t mode = debug_get_option_kosm_pass_prep();
+   return mode > 1 ? os_time_get_nano() / (mode * 1000000000ll) % 2 != 0
+                   : mode == 1;
+}
+#endif
+
 bool
 kk_pass_profile_enabled(void)
 {
@@ -528,11 +543,17 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    }
 
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+#if KK_REMOTE
+   cmd->pass_prep = pass_prep_now();
+   cmd->prep = NULL;
+#endif
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    cmd->merge.enabled = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
                         kk_pass_merge_enabled();
-   if (cmd->profile)
+   if (cmd->profile) {
       *cmd->profile = (struct kk_pass_profile){0};
+      cmd->profile->counts.prep_buffers = cmd->pass_prep;
+   }
    cmd->merge.starts = cmd->merge.joins = 0;
    cmd->small_draw_limit = 0;
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
@@ -671,6 +692,7 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
    state->render.write_available = false;
    state->render.ds_write_available = false;
    state->render.storage_write_available = false;
+   state->render.prep_closed = false;
 
    kk_set_view_mask(cmd->metal.render, view_mask);
 
@@ -770,6 +792,8 @@ kk_split_report(FILE *out)
 mtl_compute_encoder *
 cs_get_compute_from(struct kk_cmd_buffer *cmd, const char *who, int kernel)
 {
+   if (cmd->prep)
+      return cmd->prep;
    if (cmd->profile && cmd->metal.render) {
       for (unsigned i = 0; i < ARRAY_SIZE(kk_splits); i++) {
          /* A diagnostic: two callers that claim a free row at the same
@@ -1111,6 +1135,32 @@ kk_dependency_info_to_mtl(const VkDependencyInfo *pDependencyInfo,
          dst_stages, false, cond_rendering_ext_enabled);
 }
 
+/* A barrier in a render pass. Without one no draw may count on what the draws
+ * before it did, so its work before the raster may run before the whole pass
+ * (kk_draw_with_ids). One that lets only later stages wait changes nothing in
+ * that. This looks at the stages alone: a barrier without accesses still keeps
+ * a write from overtaking a read. */
+static void
+kk_close_prep(struct kk_cmd_buffer *cmd, const VkDependencyInfo *dep)
+{
+   const VkPipelineStageFlags2 after_raster =
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+   VkPipelineStageFlags2 dst = 0;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++)
+      dst |= dep->pMemoryBarriers[i].dstStageMask;
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++)
+      dst |= dep->pBufferMemoryBarriers[i].dstStageMask;
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++)
+      dst |= dep->pImageMemoryBarriers[i].dstStageMask;
+   if (dst & ~after_raster)
+      cmd->state.gfx.render.prep_closed = true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -1157,6 +1207,7 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * barrier. To take advantage of this we need to remove the chaining of
     * encoders. */
    if (cmd->metal.render) {
+      kk_close_prep(cmd, pDependencyInfo);
       after_stages &= MTL_STAGES_ALL_RENDER_ENCODER;
       before_stages &= MTL_STAGES_ALL_RENDER_ENCODER;
 
@@ -1698,6 +1749,26 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
     * carries its own barriers, toward what came before and toward the pass,
     * so the callers add none when the render encoder is still open. */
    struct kk_ptr hoisted = {0};
+   if (cmd->prep) {
+      struct kk_ptr args = kk_pool_upload(cmd, data, data_size, 8u);
+      if (unlikely(!args.gpu))
+         return;
+      cmd->precomp_args = args.cpu;
+      struct mtl_size local = {
+         .x = prog->info.workgroup_size[0],
+         .y = prog->info.workgroup_size[1],
+         .z = prog->info.workgroup_size[2],
+      };
+      kosm_prep_root(cmd->prep, args.gpu);
+      mtl_compute_set_pipeline_state(cmd->prep, pipeline);
+      if (grid.mode == KK_GRID_DIRECT)
+         mtl_dispatch_threads(cmd->prep, grid.size, local);
+      else
+         mtl_dispatch_threadgroups_with_indirect_buffer(cmd->prep, grid.addr,
+                                                        local);
+      kosm_prep_root(cmd->prep, 0u);
+      return;
+   }
    if (cmd->metal.render && grid.mode == KK_GRID_DIRECT &&
        idx == LIBKK_PREDICATE_INDIRECT_GT_DRAW_ID) {
       hoisted = kk_pool_upload(cmd, data, data_size, 8u);

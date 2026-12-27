@@ -222,6 +222,9 @@ struct kk_rendering_state {
    bool write_available;
    bool ds_write_available;
    bool storage_write_available;
+   /* A barrier since the encoder began lets work before the raster wait for
+    * draws of this pass: it cannot go before the encoder. */
+   bool prep_closed;
    bool sample_locations_enable;
    uint32_t sample_locations_count;
    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
@@ -394,6 +397,10 @@ struct kk_cmd_buffer {
    /* Deferred writes due to being mid render encoder */
    struct util_dynarray post_render_writes;
 
+   /* While a draw's compute work goes before the open render encoder
+    * (kosm_prep_begin): what cs_get_compute() returns then. */
+   mtl_compute_encoder *prep;
+
    void *drawable;
    mtl_argument_table *argument_table;
 
@@ -456,6 +463,8 @@ struct kk_cmd_buffer {
    /* Set at vkBeginCommandBuffer. */
    bool one_time_submit;
    bool simultaneous_use;
+   /* KK_KOSM_PASS_PREP, for this recording */
+   bool pass_prep;
    mtl_shared_event *mesh_replay_event;
    uint64_t mesh_replay_value;
    /* Native Metal must re-record on resubmission (rerecord_cmd_buffer).

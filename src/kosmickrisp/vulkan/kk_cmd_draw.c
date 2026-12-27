@@ -2328,7 +2328,7 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* Intra-encoder barrier in case there's more pre-draw compute work after
     * this. */
-   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+   mtl_barrier_after_encoder_stages(cs_get_compute(cmd), MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH,
                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
@@ -2369,7 +2369,7 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* Intra-encoder barrier in case there's more pre-draw compute work after
     * this. */
-   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+   mtl_barrier_after_encoder_stages(cs_get_compute(cmd), MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH,
                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
@@ -3488,6 +3488,74 @@ kk_try_kosm_multi_indirect(struct kk_cmd_buffer *cmd,
 }
 #endif
 
+#if KK_REMOTE
+/* What one draw needs at most: 6 dispatches for tessellation and 4 for a GS. And
+ * once for all of a call: the indices, adjacency, the start of the heap. */
+#define KK_PREP_DRAW 10u
+#define KK_PREP_CALL 4u
+
+/* Whether these draws need the heap. A GS alone has its memory from the pool. */
+static bool
+needs_heap(const struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
+           bool unroll)
+{
+   return unroll || data->indirect || !kk_gs_info(cmd) ||
+          cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
+          (data->restart && data->indexed);
+}
+
+/* Whether the compute work of these draws goes before the open render encoder,
+ * which then is not ended for it. It may when nothing in the encoder so far can
+ * matter for it: without a barrier the program cannot count on that
+ * (kk_close_prep). `counted`: a predicate of theirs went there already. */
+static bool
+prep_begin(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
+           bool unroll, bool counted)
+{
+   if (!cmd->pass_prep || !cmd->metal.render)
+      return false;
+
+   const struct kk_physical_device *pdev =
+      kk_device_physical(kk_cmd_buffer_device(cmd));
+   const struct kk_graphics_state *gfx = &cmd->state.gfx;
+   const struct poly_gs_info *gs = kk_gs_info(cmd);
+   bool writes = false, counts = cmd->state.cond_render.enabled || (gs && gs->xfb);
+   for (enum mesa_shader_stage s = MESA_SHADER_VERTEX; s <= MESA_SHADER_GEOMETRY; s++)
+      writes |= cmd->state.shaders[s] && cmd->state.shaders[s]->info.writes_memory;
+   for (uint32_t i = 0; i < ARRAY_SIZE(gfx->xfb.query); i++)
+      counts |= gfx->xfb.query[i] != 0u;
+   for (uint32_t i = 0; i < KK_STAT_COUNT; i++)
+      counts |= gfx->descriptors.root.statistics[i] != 0u;
+
+   uint64_t *kept = NULL;
+   struct kk_pass_counts *c = cmd->profile ? &cmd->profile->counts : NULL;
+   if (gfx->render.prep_closed) {
+      kept = c ? &c->kept_barrier : NULL;
+   } else if (counts) {
+      kept = c ? &c->kept_query : NULL;
+   } else if (writes) {
+      /* The order of such writes is nobody's to count on, either, but programs
+       * do. */
+      kept = c ? &c->kept_writes : NULL;
+   } else if (needs_heap(cmd, data, unroll)) {
+      /* It is emptied for each draw. */
+      kept = c ? &c->kept_heap : NULL;
+   } else {
+      const uint64_t most = (uint64_t)data->draw_count * KK_PREP_DRAW + KK_PREP_CALL;
+      /* KK_WORKAROUND_19 sets memory at the encoder. */
+      if (!cmd->in_meta && !cmd->merge.enabled && !cmd->keeps_heap &&
+          (pdev->settings.disabled_workarounds & BITFIELD64_BIT(19)))
+         cmd->prep =
+            kosm_prep_begin(cmd->metal.render, cmd->argument_table,
+                            MIN2(most, UINT32_MAX), counted);
+      kept = c ? cmd->prep ? &c->prep_draws : &c->kept_other : NULL;
+   }
+   if (kept)
+      *kept += data->draw_count;
+   return cmd->prep != NULL;
+}
+#endif
+
 static void
 kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                  const uint32_t *draw_ids)
@@ -3520,7 +3588,8 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    /* Any predicate that ran here ended the render encoder. One still open
     * means Kosmodrom ran them all before the pass, in a block that makes
     * their output visible to it: no barrier and no cut for them below. */
-   if (draw_was_predicated && cmd->metal.render)
+   const bool counted = draw_was_predicated && cmd->metal.render;
+   if (counted)
       draw_was_predicated = false;
 
    kk_count_draw(cmd, data, 0);
@@ -3531,8 +3600,13 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
 
    enum kk_unroll_reason reason = unroll_reason(cmd, data);
    bool draw_requires_unroll = reason != KK_UNROLL_NONE;
-   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
-       geom) {
+   bool needs_compute = draw_requires_unroll ||
+                        mesa_prim_has_adjacency(data->prim) || tess || geom;
+#if KK_REMOTE
+   if (needs_compute && prep_begin(cmd, data, draw_requires_unroll, counted))
+      needs_compute = false; /* not between the draws of the pass */
+#endif
+   if (needs_compute) {
       /* Do a barrier here because the vertex shader is now executed as a
        * compute shader or relies on work that comes from a compute shader.
        * We want to avoid emitting MTL_STAGE_DISPATCH for regular
@@ -3608,9 +3682,16 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
     * So we can use the chained stages there. */
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_VERTEX);
 
+#if KK_REMOTE
+   const uint32_t layer = cmd->prep ? kosm_prep_layer(cmd->prep) : 0u;
+#endif
    for (uint32_t i = 0; i < data->draw_count; i++) {
       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
 
+#if KK_REMOTE
+      if (cmd->prep)
+         kosm_prep_next_draw(cmd->prep, layer);
+#endif
       if (data->upload_mask)
          kk_upload_per_draw_data(cmd, data->upload_mask,
                                  draw_ids ? draw_ids[i] : i, &draw_data,
@@ -3625,6 +3706,13 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
          if (kk_grid_is_indirect(draw_data.grid))
             kk_count_draw(cmd, data, draw_data.grid.addr);
       }
+#if KK_REMOTE
+      /* The GS reads what the tessellator wrote. */
+      if (cmd->prep && tess && geom)
+         mtl_barrier_after_encoder_stages(cmd->prep, MTL_STAGE_DISPATCH,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+#endif
       if (geom) {
          struct kk_pass_profile *p = cmd->profile;
          uint64_t before = p ? p->counts.split_compute : 0;
@@ -3650,9 +3738,17 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
 }
 
 static void
+kk_draw_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+            const uint32_t *draw_ids)
+{
+   kk_draw_with_ids(cmd, data, draw_ids);
+   cmd->prep = NULL;
+}
+
+static void
 kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 {
-   kk_draw_with_ids(cmd, data, NULL);
+   kk_draw_ids(cmd, data, NULL);
 }
 
 /* Metal skips empty draws, but DrawIndex includes them. Allocate a remap
@@ -3762,7 +3858,7 @@ kk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    }
 
    if (data.draw_count > 0)
-      kk_draw_with_ids(cmd, &data, draw_ids);
+      kk_draw_ids(cmd, &data, draw_ids);
 
    free(draw_ids);
    STACK_ARRAY_FINISH(draws);
@@ -3865,7 +3961,7 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    }
 
    if (data.draw_count > 0)
-      kk_draw_with_ids(cmd, &data, draw_ids);
+      kk_draw_ids(cmd, &data, draw_ids);
 
    free(draw_ids);
    STACK_ARRAY_FINISH(draws);

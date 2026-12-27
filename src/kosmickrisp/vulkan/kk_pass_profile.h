@@ -18,7 +18,9 @@
    X(tess) X(gs_prerast)                                                       \
    X(flat_line) X(flat_indexed) X(fast_draws) X(table_bytes)                   \
    X(robust_null) X(robust_indirect) X(robust_over) X(adjacency) X(predicate)  \
-   X(long_multi) X(split_texels)
+   X(long_multi) X(split_texels)                                               \
+   X(prep_buffers) X(prep_draws) X(kept_barrier) X(kept_query) X(kept_writes)  \
+   X(kept_heap) X(kept_other)
 
 #define KK_PASS_BOUNDARIES(X)                                                  \
    X(possible) X(cut_barrier) X(cut_compute) X(cut_other) X(cut_target)        \

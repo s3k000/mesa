@@ -141,6 +141,7 @@ kk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    kk_break_render_chain(cmd);
+   cmd->state.gfx.render.prep_closed = true;
 
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    enum mtl_stages before_stages = 0u;
