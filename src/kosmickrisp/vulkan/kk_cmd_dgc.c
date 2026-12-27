@@ -401,6 +401,11 @@ kk_CmdExecuteGeneratedCommandsEXT(
    const uint32_t old_restart_index = *restart_index;
    __typeof__(cmd->state.gfx.index) old_index = cmd->state.gfx.index;
    if (own_indices) {
+      /* From the start of the heap, also behind a draw or a call like this one in
+       * the same render pass: kk_heap ends the pass and waits for its vertices
+       * before it frees what they had. Without that the heap would fill up over
+       * the calls, and draws it has no room for are dropped. */
+      cmd->uses_heap = false;
       heap = kk_heap(cmd);
       if (unlikely(!heap))
          goto out;
@@ -408,9 +413,9 @@ kk_CmdExecuteGeneratedCommandsEXT(
       cmd->state.gfx.index.bytes_per_index = sizeof(uint32_t);
       *restart_index = UINT32_MAX;
 
-      /* The indices of a batch stay until its last draw. A draw whose own
-       * kernels take memory from the heap, too, then has a batch to itself, and
-       * the heap is free again for the next. */
+      /* The indices of a batch stay until its last draw, and the heap is free
+       * again for the next batch. A draw whose own kernels take memory from it,
+       * too, has a batch to itself. */
       if (kk_indexed_draws_use_heap(cmd))
          batch = 1;
       cmd->keeps_heap = true;
@@ -425,7 +430,7 @@ kk_CmdExecuteGeneratedCommandsEXT(
       if (unlikely(!roots.gpu || !draws.gpu))
          break;
 
-      if (own_indices && batch == 1 && first) {
+      if (own_indices && first) {
          cmd->uses_heap = false;
          heap = kk_heap(cmd);
       }

@@ -5,7 +5,7 @@
  * VK_EXT_device_generated_commands: indexed draws that bring their own index
  * buffer and push constant (libkk_dgc_indices), against a model. No window.
  *
- * dgc [few|many|restart|capture...]     all without an argument; KK_DRIVER names the driver
+ * dgc [few|many|restart|capture|full...]     all without an argument; KK_DRIVER names the driver
  */
 #include "../vk_small.h"
 
@@ -16,6 +16,8 @@
 #define S       256u
 #define MOST    600u                  /* more than a batch of the driver's */
 #define INDICES 4096u                 /* of each draw's part of the index buffer */
+#define LONG    16384u                /* indices of a draw of full(): 64 KiB in the heap */
+#define LONG_N  2048u                 /* such draws, twice what the heap holds */
 
 struct sequence {
    VkBindIndexBufferIndirectCommandEXT ib;
@@ -78,10 +80,8 @@ static VkPipeline pipeline(VkPrimitiveTopology topology, bool restart, bool capt
    return p;
 }
 
-/* Draws the first `count` of `most` sequences and compares the pictures. */
-static void draw_and_compare(VkPipeline p, uint32_t count, uint32_t most)
+static void start(VkPipeline p)
 {
-   *number.p = count;
    begin();
    image_to(target, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
    CmdBeginRendering_(cmd, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {S, S}},
@@ -89,11 +89,21 @@ static void draw_and_compare(VkPipeline p, uint32_t count, uint32_t most)
          VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE}});
    CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+}
+
+/* `most` sequences from `first` on, as many as the number says */
+static void execute(VkPipeline p, uint32_t first, uint32_t most)
+{
    const VkGeneratedCommandsPipelineInfoEXT pi = {VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT, .pipeline = p};
    CmdExecuteGeneratedCommandsEXT_(cmd, false, &(VkGeneratedCommandsInfoEXT){
       VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT, &pi, .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-      .indirectCommandsLayout = commands, .indirectAddress = stream_at, .indirectAddressSize = most * sizeof(struct sequence),
-      .maxSequenceCount = most, .sequenceCountAddress = number_at, .maxDrawCount = 1});
+      .indirectCommandsLayout = commands, .indirectAddress = stream_at + first * sizeof(struct sequence),
+      .indirectAddressSize = most * sizeof(struct sequence), .maxSequenceCount = most, .sequenceCountAddress = number_at,
+      .maxDrawCount = 1});
+}
+
+static void compare(void)
+{
    CmdEndRendering_(cmd);
    barrier();
    CmdCopyImageToBuffer_(cmd, target, VK_IMAGE_LAYOUT_GENERAL, image.b, 1, &(VkBufferImageCopy){
@@ -105,6 +115,15 @@ static void draw_and_compare(VkPipeline p, uint32_t count, uint32_t most)
       CHECK(image.p[i] == want[i], "pixel %u: %u, not %u", i, image.p[i], want[i]);
    }
    CHECK(drawn > 100, "only %u pixels to draw", drawn);
+}
+
+/* Draws the first `count` of `most` sequences and compares the pictures. */
+static void draw_and_compare(VkPipeline p, uint32_t count, uint32_t most)
+{
+   *number.p = count;
+   start(p);
+   execute(p, 0, most);
+   compare();
 }
 
 static const VkIndexType types[3] = {VK_INDEX_TYPE_UINT8_EXT, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32};
@@ -171,6 +190,37 @@ static void restart(void)
    }
 }
 
+/* More indices than the heap holds: over the batches of one call, over many calls in
+ * one render pass, and behind a draw that has its vertices in the heap. Each draw is
+ * one pixel, its other vertices are outside. */
+static void full(void)
+{
+   struct sequence *s = (void *)stream.p;
+   for (uint32_t i = 0; i < LONG; i++)
+      indices.p[i] = i ? S * S : 0;
+   for (uint32_t way = 0; way < 3; way++) {
+      memset(want, 0, sizeof(want));
+      for (uint32_t k = 0; k < LONG_N; k++) {
+         s[k] = (struct sequence){{indices_at, LONG * 4, VK_INDEX_TYPE_UINT32}, k + 1, {LONG, 1, 0, (int32_t)k, 0}};
+         want[k] = k + 1;
+      }
+      *number.p = LONG_N;
+      if (way == 2) { /* its vertex is in the middle of the picture */
+         const uint32_t value = 77777;
+         start(caught);
+         CmdPushConstants_(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &value);
+         CmdDraw_(cmd, 1, 1, 0, 0);
+         want[S / 2 * S + S / 2] = value;
+         CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, points);
+      } else {
+         start(points);
+      }
+      for (uint32_t k = 0; k < LONG_N; k += way ? 256 : LONG_N)
+         execute(points, k, way ? 256 : LONG_N);
+      compare();
+   }
+}
+
 /* The same draws into a buffer: they are done by kernels, which take their memory
  * from the heap the indices lie in. Small ones, as a gap hides what goes past its end. */
 static void capture(void)
@@ -178,9 +228,9 @@ static void capture(void)
    I(GetDeviceProcAddr);
    PFN_vkCmdBindTransformFeedbackBuffersEXT bind =
       (PFN_vkCmdBindTransformFeedbackBuffersEXT)GetDeviceProcAddr(dev, "vkCmdBindTransformFeedbackBuffersEXT");
-   PFN_vkCmdBeginTransformFeedbackEXT start =
+   PFN_vkCmdBeginTransformFeedbackEXT begin_feedback =
       (PFN_vkCmdBeginTransformFeedbackEXT)GetDeviceProcAddr(dev, "vkCmdBeginTransformFeedbackEXT");
-   PFN_vkCmdEndTransformFeedbackEXT end =
+   PFN_vkCmdEndTransformFeedbackEXT end_feedback =
       (PFN_vkCmdEndTransformFeedbackEXT)GetDeviceProcAddr(dev, "vkCmdEndTransformFeedbackEXT");
    for (uint32_t round = 0; round < 8; round++) {
       struct sequence *s = (void *)stream.p;
@@ -210,13 +260,13 @@ static void capture(void)
       CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, caught);
       const VkDeviceSize zero = 0, all = S * S * 4;
       bind(cmd, 0, 1, &image.b, &zero, &all);
-      start(cmd, 0, 0, NULL, NULL);
+      begin_feedback(cmd, 0, 0, NULL, NULL);
       const VkGeneratedCommandsPipelineInfoEXT pi = {VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT, .pipeline = caught};
       CmdExecuteGeneratedCommandsEXT_(cmd, false, &(VkGeneratedCommandsInfoEXT){
          VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT, &pi, .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
          .indirectCommandsLayout = commands, .indirectAddress = stream_at, .indirectAddressSize = draws * sizeof(*s),
          .maxSequenceCount = draws, .sequenceCountAddress = number_at, .maxDrawCount = 1});
-      end(cmd, 0, 0, NULL, NULL);
+      end_feedback(cmd, 0, 0, NULL, NULL);
       CmdEndRendering_(cmd);
       finish();
       for (uint32_t i = 0; i <= n; i++) {
@@ -263,7 +313,7 @@ int main(int argc, char **argv)
       .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, .indirectStride = sizeof(struct sequence),
       .pipelineLayout = layout, .tokenCount = 3, .pTokens = tokens}, NULL, &commands));
    VkDeviceAddress unused;
-   stream = made(MOST * sizeof(struct sequence), &stream_at);
+   stream = made(LONG_N * sizeof(struct sequence), &stream_at);
    indices = made(MOST * INDICES, &indices_at);
    number = made(16, &number_at);
    image = made(S * S * 4, &unused);
@@ -279,6 +329,7 @@ int main(int argc, char **argv)
    points = pipeline(VK_PRIMITIVE_TOPOLOGY_POINT_LIST, false, false);
    lines = pipeline(VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, true, false);
    caught = pipeline(VK_PRIMITIVE_TOPOLOGY_POINT_LIST, false, true);
-   static const struct test tests[] = {{"few", few}, {"many", many}, {"restart", restart}, {"capture", capture}};
-   return run_tests(argc, argv, tests, 4);
+   static const struct test tests[] = {{"few", few}, {"many", many}, {"restart", restart}, {"capture", capture},
+                                       {"full", full}};
+   return run_tests(argc, argv, tests, 5);
 }
