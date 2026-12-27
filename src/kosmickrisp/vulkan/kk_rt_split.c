@@ -11,10 +11,12 @@
 #include "kk_shader.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE
+#include "kosmickrisp/bridge/remote/kosm_queue.h"
+#endif
 #include "kosmickrisp/compiler/nir_to_msl.h"
 
 #include "compiler/nir/nir.h"
-#include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
 #include "util/hash_table.h"
@@ -40,11 +42,7 @@ DEBUG_GET_ONCE_NUM_OPTION(rt_split, "KK_KOSM_RT_SPLIT", 0)
 int
 kk_rt_split_mode(void)
 {
-#if KK_REMOTE
    return (int)debug_get_option_rt_split();
-#else
-   return 0; /* no place for a pipeline in the commands */
-#endif
 }
 
 enum kernel_state {
@@ -66,10 +64,9 @@ struct kk_rt_kernels {
    cnd_t built;
    struct hash_table *by_key;
    struct set *launched; /* ray generation shaders, by their IDs */
+   struct kk_bo *seen;   /* struct kk_rt_seen_ids */
    struct util_queue queue;
-   mtl_compute_pipeline_state *nothing;
    bool closing; /* the device goes: what waits in the queue is not made */
-   bool distrust; /* a kernel was chosen wrong: only whole ones from now on */
    uint32_t made, reused;
 };
 
@@ -88,7 +85,11 @@ struct kk_rt_split {
    uint32_t stage_count, group_count;
    struct split_stage *stages;
    struct kk_rt_group *groups;
-   bool said_whole;
+   /* Under the lock of kk_rt_kernels: launched shaders of this pipeline, and
+    * their kernels when they are made */
+   uint32_t launched_known, try_count;
+   uint32_t tries[KK_RT_TRIES];
+   mtl_compute_pipeline_state *kernels[KK_RT_TRIES];
 };
 
 static uint32_t
@@ -114,14 +115,20 @@ kk_rt_split_init(struct kk_device *dev)
       return;
    k->by_key = _mesa_hash_table_create(NULL, hash_key, equal_keys);
    k->launched = _mesa_pointer_set_create(NULL);
-   if (!k->by_key || !k->launched ||
+   if (kk_alloc_bo(dev, &dev->vk.base, sizeof(struct kk_rt_seen_ids), 256,
+                   &k->seen) != VK_SUCCESS)
+      k->seen = NULL;
+   if (!k->by_key || !k->launched || !k->seen ||
        !util_queue_init(&k->queue, "kk_rt", 1024, KK_RT_SPLIT_THREADS,
                         UTIL_QUEUE_INIT_RESIZE_IF_FULL, NULL)) {
       _mesa_hash_table_destroy(k->by_key, NULL);
       _mesa_set_destroy(k->launched, NULL);
+      if (k->seen)
+         kk_destroy_bo(dev, k->seen);
       free(k);
       return;
    }
+   memset(k->seen->cpu, 0, sizeof(struct kk_rt_seen_ids));
    mtx_init(&k->lock, mtx_plain);
    cnd_init(&k->built);
    dev->rt.kernels = k;
@@ -139,8 +146,6 @@ kk_rt_split_finish(struct kk_device *dev)
    mtx_unlock(&k->lock);
    util_queue_finish(&k->queue);
    util_queue_destroy(&k->queue);
-   if (k->nothing)
-      mtl_release(k->nothing);
    hash_table_foreach(k->by_key, e) {
       struct kk_rt_kernel *kernel = e->data;
       if (kernel->pso)
@@ -149,39 +154,17 @@ kk_rt_split_finish(struct kk_device *dev)
    }
    _mesa_hash_table_destroy(k->by_key, NULL);
    _mesa_set_destroy(k->launched, NULL);
+   kk_destroy_bo(dev, k->seen);
    cnd_destroy(&k->built);
    mtx_destroy(&k->lock);
    free(k);
    dev->rt.kernels = NULL;
 }
 
-mtl_compute_pipeline_state *
-kk_rt_split_nothing(struct kk_device *dev)
-{
-   struct kk_rt_kernels *k = dev->rt.kernels;
-   if (!k)
-      return NULL;
-   mtx_lock(&k->lock);
-   if (!k->nothing) {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &kk_nir_options, "kk_rt_nothing");
-      b.shader->info.workgroup_size[0] = KK_RT_LOCAL_SIZE;
-      b.shader->info.workgroup_size[1] = 1;
-      b.shader->info.workgroup_size[2] = 1;
-      b.shader->info.io_lowered = true;
-      if (kk_compile_nir_compute_pso(dev, b.shader, false, &k->nothing) !=
-          VK_SUCCESS)
-         k->nothing = NULL;
-   }
-   mtl_compute_pipeline_state *pso = k->nothing;
-   mtx_unlock(&k->lock);
-   return pso;
-}
-
 bool
 kk_rt_split_wanted(struct kk_device *dev, const struct kk_rt_pipeline *pipeline)
 {
-   if (!dev->rt.kernels || !dev->rt.tables)
+   if (!dev->rt.kernels)
       return false;
    uint32_t first = 0, raygens = 0;
    uint64_t bytes = 0;
@@ -198,7 +181,7 @@ kk_rt_split_wanted(struct kk_device *dev, const struct kk_rt_pipeline *pipeline)
    if (kk_rt_split_mode() < 2 &&
        (raygens < 2 || bytes < KK_RT_SPLIT_MIN_BYTES))
       return false;
-   return raygens && !kk_rt_plans_inline(pipeline) && kk_rt_split_nothing(dev);
+   return raygens && !kk_rt_plans_inline(pipeline);
 }
 
 /* What a launch of the ray generation shader can lead to, with everything that
@@ -274,9 +257,22 @@ kernel_key(const struct kk_rt_split *split, uint32_t raygen,
          ids[distinct++] = ids[i];
    }
 
+   /* A shader may be in the pipeline before a group uses it, and
+    * build_uber_shader leaves out what no group uses. */
+   uint32_t uses = 0;
+   for (uint32_t g = 0; g < split->group_count; g++) {
+      const struct kk_rt_group *grp = &split->groups[g];
+      const uint32_t members[] = {grp->general_or_chit, grp->anyhit, grp->isec};
+      for (uint32_t m = 0; m < ARRAY_SIZE(members); m++) {
+         if (members[m] != VK_SHADER_UNUSED_KHR &&
+             is_in(&split->stages[members[m]], raygen, reach))
+            uses |= BITFIELD_BIT(split->stages[members[m]].stage);
+      }
+   }
+
    struct mesa_blake3 ctx;
    _mesa_blake3_init(&ctx);
-   const uint32_t rest[] = {raygen, split->max_recursion_depth, distinct,
+   const uint32_t rest[] = {uses, raygen, split->max_recursion_depth, distinct,
                             split->layout ? split->layout->set_count : 0};
    _mesa_blake3_update(&ctx, rest, sizeof(rest));
    const VkPipelineCreateFlags2KHR flags =
@@ -374,10 +370,15 @@ get_kernel(const struct kk_rt_split *split, uint32_t raygen)
       mtx_unlock(&k->lock);
       return NULL;
    }
-   if (!e) {
-      memcpy(kernel->key, key, sizeof(key));
+   /* The one of all shaders is needed: it is tried again. */
+   const bool again =
+      e && !raygen && kernel->state == KERNEL_DONE && !kernel->pso;
+   if (!e || again) {
+      if (!e) {
+         memcpy(kernel->key, key, sizeof(key));
+         _mesa_hash_table_insert(k->by_key, kernel->key, kernel);
+      }
       kernel->state = KERNEL_BUILDING;
-      _mesa_hash_table_insert(k->by_key, kernel->key, kernel);
       k->made++;
       mtx_unlock(&k->lock);
 
@@ -389,6 +390,11 @@ get_kernel(const struct kk_rt_split *split, uint32_t raygen)
       kernel->pso = pso;
       kernel->state = KERNEL_DONE;
       cnd_broadcast(&k->built);
+#if KK_REMOTE
+      /* So that the helper hears of it now, and not with the next submission */
+      if (pso)
+         kosm_device_publish(split->dev->mtl_handle);
+#endif
    } else {
       k->reused++;
       while (kernel->state != KERNEL_DONE)
@@ -401,8 +407,22 @@ get_kernel(const struct kk_rt_split *split, uint32_t raygen)
 
 struct ahead {
    struct kk_rt_split *split;
-   uint32_t raygen;
+   uint32_t raygen; /* or 0 for the kernel of all */
 };
+
+/* Makes a kernel, and puts it among the tries. */
+static void
+build_try(struct kk_rt_split *split, uint32_t raygen)
+{
+   struct kk_rt_kernels *k = split->dev->rt.kernels;
+   mtl_compute_pipeline_state *pso = get_kernel(split, raygen);
+   mtx_lock(&k->lock);
+   for (uint32_t i = 0; raygen && i < split->try_count; i++) {
+      if (split->tries[i] == raygen)
+         split->kernels[i] = pso;
+   }
+   mtx_unlock(&k->lock);
+}
 
 static void
 build_ahead(void *job, void *gdata, int thread_index)
@@ -413,7 +433,7 @@ build_ahead(void *job, void *gdata, int thread_index)
    const bool closing = k->closing;
    mtx_unlock(&k->lock);
    if (!closing)
-      (void)get_kernel(ahead->split, ahead->raygen);
+      build_try(ahead->split, ahead->raygen);
 }
 
 static void
@@ -422,6 +442,45 @@ end_ahead(void *job, void *gdata, int thread_index)
    struct ahead *ahead = job;
    kk_rt_split_unref(ahead->split);
    free(ahead);
+}
+
+static void
+queue_ahead(struct kk_rt_split *split, uint32_t raygen)
+{
+   struct ahead *ahead = malloc(sizeof(*ahead));
+   if (!ahead)
+      return;
+   *ahead = (struct ahead){split, raygen};
+   p_atomic_inc(&split->refs);
+   util_queue_add_job(&split->dev->rt.kernels->queue, ahead, NULL, build_ahead,
+                      end_ahead, 0);
+}
+
+/* Takes shaders that the program has launched into the tries. Returns how many
+ * are new and writes them to added. Under the lock. */
+static uint32_t
+add_launched(struct kk_rt_split *split, uint32_t added[KK_RT_TRIES])
+{
+   const struct kk_rt_kernels *k = split->dev->rt.kernels;
+   if (split->launched_known == k->launched->entries)
+      return 0;
+   split->launched_known = k->launched->entries;
+   uint32_t count = 0;
+   for (uint32_t i = 0;
+        i < split->stage_count && split->try_count < KK_RT_TRIES; i++) {
+      const uint32_t id = split->stages[i].known->id;
+      if (split->stages[i].stage != MESA_SHADER_RAYGEN ||
+          !_mesa_set_search(k->launched, (void *)(uintptr_t)id))
+         continue;
+      bool there = false;
+      for (uint32_t t = 0; t < split->try_count; t++)
+         there |= split->tries[t] == id;
+      if (there)
+         continue;
+      split->tries[split->try_count++] = id;
+      added[count++] = id;
+   }
+   return count;
 }
 
 VkResult
@@ -458,28 +517,26 @@ kk_rt_split_create(struct kk_device *dev, const struct kk_rt_pipeline *pipeline,
    memcpy(split->groups, pipeline->groups,
           pipeline->group_count * sizeof(*split->groups));
 
-   for (uint32_t i = 0; i < split->stage_count; i++) {
-      const struct split_stage *st = &split->stages[i];
-      if (st->stage != MESA_SHADER_RAYGEN)
-         continue;
-      if (kk_rt_split_mode() >= 2) {
-         (void)get_kernel(split, st->known->id);
-         continue;
-      }
-      mtx_lock(&k->lock);
-      const bool launched =
-         !k->distrust && _mesa_set_search(k->launched,
-                                          (void *)(uintptr_t)st->known->id);
-      mtx_unlock(&k->lock);
-      struct ahead *ahead = launched ? malloc(sizeof(*ahead)) : NULL;
-      if (!ahead)
-         continue;
-      *ahead = (struct ahead){split, st->known->id};
-      p_atomic_inc(&split->refs);
-      util_queue_add_job(&k->queue, ahead, NULL, build_ahead, end_ahead, 0);
+   const bool all_now = kk_rt_split_mode() >= 2;
+   uint32_t added[KK_RT_TRIES];
+   mtx_lock(&k->lock);
+   for (uint32_t i = 0; all_now && i < split->stage_count; i++) {
+      if (split->stages[i].stage == MESA_SHADER_RAYGEN)
+         _mesa_set_add(k->launched,
+                       (void *)(uintptr_t)split->stages[i].known->id);
    }
-   if (kk_rt_split_mode() >= 2)
+   const uint32_t count = add_launched(split, added);
+   mtx_unlock(&k->lock);
+   for (uint32_t i = 0; i < count; i++) {
+      if (all_now)
+         build_try(split, added[i]);
+      else
+         queue_ahead(split, added[i]);
+   }
+   if (all_now)
       (void)get_kernel(split, 0);
+   else
+      queue_ahead(split, 0);
    *split_out = split;
    return VK_SUCCESS;
 }
@@ -496,52 +553,44 @@ kk_rt_split_unref(struct kk_rt_split *split)
    free(split);
 }
 
-void
-kk_rt_split_bind(struct kk_rt_split *split, uint32_t raygen, uint32_t *place)
+bool
+kk_rt_split_kernels(struct kk_rt_split *split, struct kk_rt_kernel_set *set)
 {
    struct kk_rt_kernels *k = split->dev->rt.kernels;
-   bool ours = false;
-   for (uint32_t i = 0; raygen && i < split->stage_count && !ours; i++)
-      ours = split->stages[i].stage == MESA_SHADER_RAYGEN &&
-             split->stages[i].known->id == raygen;
-
+   *set = (struct kk_rt_kernel_set){.seen_addr = k->seen->gpu};
+   uint32_t added[KK_RT_TRIES], n = 0;
    mtx_lock(&k->lock);
-   if (ours)
-      _mesa_set_add(k->launched, (void *)(uintptr_t)raygen);
-   const bool whole = !ours || k->distrust;
-   const bool say = whole && !split->said_whole;
-   split->said_whole |= whole;
+   const uint32_t count = add_launched(split, added);
+   for (uint32_t i = 0; i < split->try_count; i++) {
+      if (!split->kernels[i])
+         continue;
+      set->tries[n] = split->tries[i];
+      set->kernels[n++] = split->kernels[i];
+   }
    mtx_unlock(&k->lock);
-   if (say)
-      mesa_logw("kk: ray tracing pipeline %u needs a kernel of all its shaders: "
-                "%s", split->cookie,
-                ours ? "a launch was chosen wrong before"
-                     : "the record of a launch is not known to the CPU");
+   for (uint32_t i = 0; i < count; i++)
+      queue_ahead(split, added[i]);
 
-   mtl_compute_pipeline_state *pso = get_kernel(split, whole ? 0 : raygen);
-   if (!pso)
-      pso = kk_rt_split_nothing(split->dev);
-#if KK_REMOTE
-   mtl_compute_fill_pipeline_place(place, pso);
-#else
-   (void)pso;
-#endif
+   set->whole = get_kernel(split, 0);
+   return set->whole != NULL;
 }
 
 void
 kk_rt_split_heed(struct kk_device *dev)
 {
    struct kk_rt_kernels *k = dev->rt.kernels;
-   struct kk_bo *bo = p_atomic_read(&dev->rt.report);
-   if (likely(!k || !bo) || k->distrust ||
-       !p_atomic_read((uint32_t *)bo->cpu + KK_RT_REPORT_WRONG))
+   if (likely(!k))
       return;
+   struct kk_rt_seen_ids *seen = k->seen->cpu;
+   if (!p_atomic_read(&seen->is_new))
+      return;
+   /* First the word, then the IDs: one that comes after this sets it again. */
+   p_atomic_xchg(&seen->is_new, 0u);
    mtx_lock(&k->lock);
-   const bool first = !k->distrust;
-   k->distrust = true;
+   for (uint32_t i = 0; i < KK_RT_SEEN_IDS; i++) {
+      const uint32_t id = p_atomic_read(&seen->ids[i]);
+      if (id)
+         _mesa_set_add(k->launched, (void *)(uintptr_t)id);
+   }
    mtx_unlock(&k->lock);
-   if (first)
-      mesa_loge("kk: a ray tracing launch was left out: its record named "
-                "another shader on the GPU than on the CPU. From now on all "
-                "launches use kernels of all shaders");
 }

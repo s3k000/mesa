@@ -248,7 +248,7 @@ kk_rt_get_indirect_prep_pso(struct kk_device *dev)
 {
    simple_mtx_lock(&dev->rt.lock);
    if (!dev->rt.indirect_prep_tried) {
-      nir_shader *nir = kk_rt_build_indirect_prep_nir();
+      nir_shader *nir = kk_rt_build_indirect_prep_nir(dev->rt.kernels != NULL);
       if (nir) {
          if (kk_compile_nir_compute_pso(dev, nir, false,
                                         &dev->rt.indirect_prep) != VK_SUCCESS)
@@ -902,17 +902,14 @@ kk_rt_flush_state(struct kk_cmd_buffer *cmd, struct kk_rt_pipeline *pipeline,
       return false;
 
    kk_cmd_bind_root_to_argument_table(cmd, root_gpu);
-#if KK_REMOTE
-   if (pipeline->split) {
-      uint32_t *place = mtl_compute_leave_pipeline_place(encoder);
-      mtl_compute_fill_pipeline_place(
-         place, kk_rt_split_nothing(kk_cmd_buffer_device(cmd)));
-      kk_rt_tables_set_place(cmd, place);
-   } else
-#endif
+   if (!pipeline->split) /* else the caller sets several */
       mtl_compute_set_pipeline_state(encoder, pipeline->uber_pso);
    return true;
 }
+
+static void kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
+                                 const struct kk_rt_sbt_region tables[4],
+                                 uint64_t tables_addr, uint64_t dims_addr);
 
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdTraceRaysKHR(
@@ -931,6 +928,21 @@ kk_CmdTraceRaysKHR(
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
    if (unlikely(!pipeline || (!pipeline->uber_pso && !pipeline->split)))
       return;
+
+   if (pipeline->split) {
+      const uint32_t dims[3] = {width, height, depth};
+      struct kk_ptr dims_ptr = kk_pool_upload(cmd, dims, sizeof(dims), 16u);
+      if (unlikely(!dims_ptr.gpu))
+         return;
+      const struct kk_rt_sbt_region tables[4] = {
+         kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
+         kk_rt_copy_sbt_region(pMissShaderBindingTable),
+         kk_rt_copy_sbt_region(pHitShaderBindingTable),
+         kk_rt_copy_sbt_region(pCallableShaderBindingTable),
+      };
+      kk_rt_trace_indirect(cmd, tables, 0, dims_ptr.gpu);
+      return;
+   }
 
    cmd->rt_used = true;
 
@@ -1044,6 +1056,13 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       return;
    }
 
+   /* The kernels of a pipeline that is split, tries first */
+   struct kk_rt_kernel_set set = {0};
+   if (pipeline->split && !kk_rt_split_kernels(pipeline->split, &set)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
    cmd->rt_used = true;
 #if KK_REMOTE
    /* The size and the tables are put into the commands' own memory. */
@@ -1066,8 +1085,9 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    }
    const uint32_t max_groups = max_workers / KK_RT_LOCAL_SIZE;
 
-   struct kk_ptr dispatch_out =
-      kk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 16u);
+   /* The first is for the kernel of all shaders. */
+   struct kk_ptr dispatch_out = kk_pool_alloc(
+      cmd, (1u + KK_RT_TRIES) * sizeof(VkDispatchIndirectCommand), 16u);
    if (unlikely(!dispatch_out.gpu))
       return;
 
@@ -1104,14 +1124,15 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .tables_addr = tables_addr,
       .params_out_addr = tables_addr ? params_ptr.gpu : 0u,
       .thread_per_slot = pipeline->inline_calls ? 1u : 0u,
+      .record_addr = tables ? tables[0].addr : 0u,
+      .seen_addr = set.seen_addr,
    };
+   typed_memcpy(prep_args.tries, set.tries, KK_RT_TRIES);
    struct kk_ptr prep_ptr =
       kk_pool_upload(cmd, &prep_args, sizeof(prep_args), 16u);
    if (unlikely(!prep_ptr.gpu))
       return;
 
-   if (pipeline->split)
-      (void)kk_rt_tables_note_launch(cmd, pipeline, 0u);
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
 
    /* 1-thread prep kernel computes clamped indirect threadgroups. */
@@ -1130,6 +1151,18 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       return;
 
    const struct mtl_size local_size = {KK_RT_LOCAL_SIZE, 1u, 1u};
+   /* One of these at most is not empty, so they may share the stack. */
+   for (uint32_t i = 0; i < KK_RT_TRIES; i++) {
+      if (!set.kernels[i])
+         continue;
+      mtl_compute_set_pipeline_state(encoder, set.kernels[i]);
+      mtl_dispatch_threadgroups_with_indirect_buffer(
+         encoder,
+         dispatch_out.gpu + (1u + i) * sizeof(VkDispatchIndirectCommand),
+         local_size);
+   }
+   if (pipeline->split)
+      mtl_compute_set_pipeline_state(encoder, set.whole);
    mtl_dispatch_threadgroups_with_indirect_buffer(encoder, dispatch_out.gpu,
                                                   local_size);
 

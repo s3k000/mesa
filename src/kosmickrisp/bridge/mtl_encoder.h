@@ -62,11 +62,6 @@ void mtl_copy_from_texture_to_texture(
    mtl_texture *dst_tex_handle, size_t dst_slice, size_t dst_level,
    struct mtl_origin dst_origin);
 
-/* With the bridge to a helper only. Leaves a place in the recorded commands for a pipeline that is chosen before
- * they are committed, and puts it there. Without one the helper refuses them. */
-uint32_t *mtl_compute_leave_pipeline_place(mtl_compute_encoder *encoder);
-void mtl_compute_fill_pipeline_place(uint32_t *place,
-                                     mtl_compute_pipeline_state *state_handle);
 void mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
                                     mtl_compute_pipeline_state *state_handle);
 

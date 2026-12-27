@@ -145,6 +145,18 @@ bool kk_rt_stats(void);
 /* KK_RT_MAX_STEPS or less */
 uint32_t kk_rt_max_steps(void);
 
+/* How many kernels for one ray generation shader a launch may choose from */
+#define KK_RT_TRIES 8u
+
+/* Where launches write what they found. An ID has its place by its low bits;
+ * is_new is set when another one stood there. */
+#define KK_RT_SEEN_IDS 256u
+struct kk_rt_seen_ids {
+   uint32_t is_new;
+   uint32_t pad[15];
+   uint32_t ids[KK_RT_SEEN_IDS];
+};
+
 struct kk_rt_indirect_prep_args {
    uint64_t indirect_dims_addr;
    uint64_t dispatch_out_addr;
@@ -160,8 +172,16 @@ struct kk_rt_indirect_prep_args {
    /* Of an inlined pipeline: max_groups is no limit of the stack's then */
    uint32_t thread_per_slot;
    uint32_t pad;
+   /* For pipelines that are split (kk_rt_split.h). dispatch_out_addr gets
+    * 1 + KK_RT_TRIES commands then: when the ray generation shader's record
+    * names tries[i], the one at 1 + i has the launch, else the first. The
+    * others are empty. */
+   uint64_t record_addr; /* or 0, when it is in the command at tables_addr */
+   uint64_t seen_addr;   /* struct kk_rt_seen_ids */
+   uint32_t tries[KK_RT_TRIES];
 };
-static_assert(sizeof(struct kk_rt_indirect_prep_args) == 64,
+static_assert(sizeof(struct kk_rt_indirect_prep_args) ==
+                 80 + 4 * KK_RT_TRIES,
               "kk_rt_indirect_prep_args layout");
 
 /* IDs of a shader and of the parts it is split into where it calls others.
@@ -210,7 +230,8 @@ struct kk_rt_pipeline {
    /* Kernels for one ray generation shader each (kk_rt_split.h), or NULL.
     * There is no uber_pso then. */
    struct kk_rt_split *split;
-   /* For kk_rt_build_uber_shader: the only one that the kernel may run, or 0 */
+   /* For kk_rt_build_uber_shader: the ray generation shader that the kernel is
+    * for, or 0 for all. It runs only when the record names that one. */
    uint32_t only_raygen;
    bool never_inline;
    uint32_t used_tex_sets_mask;
@@ -230,11 +251,9 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
 #if KK_RAY_QUERY && KK_AIR
 void kk_rt_device_init(struct kk_device *dev);
 void kk_rt_device_finish(struct kk_device *dev);
-/* The words at report_addr: a launch reached its bound, that is logged, a kernel
- * found another shader's record than its own */
+/* The words at report_addr: a launch reached its bound, that is logged */
 #define KK_RT_REPORT_BOUND  0u
 #define KK_RT_REPORT_LOGGED 1u
-#define KK_RT_REPORT_WRONG  2u
 /* Makes them, for pipelines with a stack */
 void kk_rt_make_report(struct kk_device *dev);
 
@@ -261,7 +280,8 @@ VkResult kk_rt_build_uber_shader(struct kk_device *dev,
 /* The slots of a launch's grid of tiles, launch_grid in kk_nir_lower_rt.c */
 uint32_t kk_rt_launch_slots(uint32_t width, uint32_t height, uint32_t depth);
 
-struct nir_shader *kk_rt_build_indirect_prep_nir(void);
+/* choose: for devices that split pipelines */
+struct nir_shader *kk_rt_build_indirect_prep_nir(bool choose);
 #else
 static inline void
 kk_rt_device_init(struct kk_device *dev)

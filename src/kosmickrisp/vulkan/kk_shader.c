@@ -3858,14 +3858,14 @@ kk_rt_lower_stage_descriptors(
 /* KK_KOSM_RT_DUMP=FOLDER writes the Metal library of each ray tracing pipeline
  * there, to compile it again without the program. */
 static void
-dump_library(const struct msl_compile_data *data)
+dump_library(const struct msl_compile_data *data, const char *kind)
 {
    static uint32_t count;
    const char *folder = os_get_option("KK_KOSM_RT_DUMP");
    if (!folder || !folder[0])
       return;
    char path[1024];
-   snprintf(path, sizeof(path), "%s/rt-%03u.metallib", folder,
+   snprintf(path, sizeof(path), "%s/%s-%03u.metallib", folder, kind,
             p_atomic_inc_return(&count));
    FILE *f = fopen(path, "wb");
    if (!f || fwrite(data->code, 1, data->code_size, f) != data->code_size)
@@ -3899,8 +3899,7 @@ kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
       return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
    }
 
-   if (ray_query)
-      dump_library(&data);
+   dump_library(&data, ray_query ? "rt" : "step");
 
    VkResult result = kk_compile_compute_pipeline(dev, &data, local_size_threads,
                                                  pipe_out);

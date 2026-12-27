@@ -95,9 +95,10 @@ def make(o, depth, stages, driver, split):
     os.makedirs(o, exist_ok=True)
     for f in os.listdir(o):
         if f.endswith('.metallib'): os.unlink(f'{o}/{f}')
-    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', KK_KOSM_RT_INLINE='0', KK_KOSM_RT_SPLIT=split)
+    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', KK_KOSM_RT_INLINE='0', KK_KOSM_RT_SPLIT=split, MallocScribble='1', MallocPreScribble='1', RECORD='1')
     t = must(run([work + '/shape', str(depth)] + [re.sub(r'(\.r\w+)', r'\1.spv', s) for s in stages], env=env, cwd=work))
-    return [open(f'{o}/{f}', 'rb').read() for f in sorted(os.listdir(o)) if f.endswith('.metallib')], t.stdout + t.stderr
+    if 'device destroyed' not in t.stdout: raise RuntimeError('the device was not destroyed')
+    return [open(f'{o}/{f}', 'rb').read() for f in sorted(os.listdir(o)) if f.startswith('rt-')], t.stdout + t.stderr
 def split(name):
     out = []; bad = 0; depth, rg, rest, scene = SPLITS[name]; rgens = rg.split(); base = f'{work}/split-{name}'.replace(' ', '_')
     try:
@@ -108,13 +109,12 @@ def split(name):
         for i, g in enumerate(rgens):
             want = launch(r, scene, '', (8, 4), RG=str(i), DIRT='1')
             for k, o in enumerate(parts):
-                mine = k == len(kinds) or kinds[k] == g
+                if k != len(kinds) and kinds[k] != g: continue # never launched: see step()
                 for dirt in '12':
                     got = launch(o, scene, '', (8, 4), RG=str(i), DIRT=dirt)
-                    ok = got == want if mine else not got[1] and 'wrong record' in got[0] and not re.search(r'\d+:[0-9a-f]{8}|p\d', got[0])
-                    if not ok: bad += 1; out.append(f'  kernel {k} on {g}: {got[0][:200]!r}')
+                    if got != want: bad += 1; out.append(f'  kernel {k} on {g}: {got[0][:200]!r}')
             got = launch(parts[kinds.index(g)], scene, 'r', (8, 4), RG=str(i))
-            if got[1] or 'wrong' in got[0] or re.search(r'\d+:[0-9a-f]{8}', got[0]): bad += 1; out.append(f'  {g}, empty record: {got[0][:200]!r}')
+            if got[1] or re.search(r'\d+:[0-9a-f]{8}', got[0]): bad += 1; out.append(f'  {g}, empty record: {got[0][:200]!r}')
         what = ', '.join(f'{g} {x}' for g, x in zip(kinds + ['all'], n))
     except Exception as e: bad += 1; what = str(e)[-600:]
     return bad, f'{"FAIL" if bad else "PASS"} split, {name}: shaders in each kernel: {what}' + ''.join('\n' + x for x in out[:6])
@@ -122,15 +122,27 @@ def grow():
     try:
         a = 'plain.rgen shadow.rgen opaque.rgen only.rgen sky.rmiss hit.rchit +skip.rahit'.split(); o = work + '/grow'; one_, _ = make(o, 1, a, drv, '2')
         chit, _ = make(o, 1, a + ['--'] + a + ['hit2.rchit'], drv, '2'); same, _ = make(o, 1, a + ['--'] + a, drv, '2'); any_, _ = make(o, 1, a + ['--'] + a + ['hit2.rchit', '+stop.rahit'], drv, '2')
-        n = (len(one_), len(chit) - len(one_), len(same) - len(one_), len(any_) - len(one_)); ok = n == (5, 3, 0, 4)
-        return not ok, f'{"PASS" if ok else "FAIL"} a grown pipeline: {n[0]} kernels at first; made anew for one more closest-hit shader {n[1]}, for nothing new {n[2]}, for one with an any-hit shader {n[3]} (the whole one is among them)'
+        b = [x.replace('+', '!') for x in a]; lone, _ = make(o, 1, b, drv, '2'); used, _ = make(o, 1, b + ['--'] + a, drv, '2') # the any-hit shader is in the pipeline before a group uses it
+        n = (len(one_), len(chit) - len(one_), len(same) - len(one_), len(any_) - len(one_), len(used) - len(lone)); ok = n == (5, 3, 0, 4, 3)
+        return not ok, f'{"PASS" if ok else "FAIL"} a grown pipeline: {n[0]} kernels at first; made anew for one more closest-hit shader {n[1]}, for nothing new {n[2]}, for one with an any-hit shader {n[3]}, for a shader that a group uses only now {n[4]} (the whole one is among them)'
     except Exception as e: return 1, 'FAIL a grown pipeline: ' + str(e)[-500:]
+def step():
+    try:
+        o = work + '/step'; os.makedirs(o, exist_ok=True)
+        for f in os.listdir(o):
+            if f.startswith('step-'): os.unlink(f'{o}/{f}')
+        make(o, 1, 'plain.rgen two.rgen sky.rmiss sky2.rmiss hit.rchit'.split(), drv, '2'); f = [f for f in os.listdir(o) if f.startswith('step-')]
+        if len(f) != 1: raise RuntimeError(f'{len(f)} steps, not one')
+        d = open(f'{o}/{f[0]}', 'rb').read(); open(o + '/k.bc', 'wb').write(d[d.index(b'\xde\xc0\x17\x0b'):]); must(run([L + 'llvm-dis', o + '/k.bc', '-o', o + '/k.ll'])); must(run([sys.executable, '-I', here + '/tocpu.py', o + '/k.ll', o + '/cpu.ll']))
+        must(run([L + 'clang', '-O1', '-w', '-fsanitize=address,undefined', '-Wno-override-module', o + '/cpu.ll', here + '/step.c', '-o', o + '/run', '-isysroot', sdk])); r = run([o + '/run'], timeout=50); ok = r.returncode == 0 and 'OK' in r.stdout
+        return not ok, f'{"PASS" if ok else "FAIL"} the step that chooses the kernel, 300000 launches: ' + (r.stdout.split(chr(10))[0] if ok else (r.stdout + r.stderr)[-600:])
+    except Exception as e: return 1, 'FAIL the step that chooses the kernel: ' + str(e)[-500:]
 for f in sorted(os.listdir(here)):
     if f.split('.')[-1] in ('rgen', 'rmiss', 'rchit', 'rahit', 'rint', 'rcall'): must(run([glslang, '-V', '--target-env', 'vulkan1.3', f'{here}/{f}', '-o', f'{work}/{f}.spv']))
 must(run(['cc', '-std=c11', '-O1', '-w', '-I' + vkh, '-I' + here + '/..', here + '/shape.c', '-o', work + '/shape'])); sdk = must(run(['xcrun', '--show-sdk-path'])).stdout.strip()
 with ThreadPoolExecutor(4) as pool:
     e = pool.submit(endless); a = pool.submit(order, drv, 'new'); b = pool.submit(order, ref, 'ref') if ref else None; res = list(pool.map(one, SHAPES)); res.append(e.result()); a = a.result()
-    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + [grow()]
+    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + [grow(), step()]
     res.append((a != [1, 1], f'{"PASS" if a == [1, 1] else "FAIL"} the same bytes in six orders of the shaders: {a[0]} different kernels on the stack, {a[1]} by default' + (f' (reference: {b.result()})' if b else '')))
 for _, t in res: print(t)
 n = sum(1 for x, _ in res if x); print(f'{len(res) - n} of {len(res)} pass'); sys.exit(n != 0)

@@ -8,8 +8,6 @@
  * and when it is submitted, follows the copies that make it, also those of
  * earlier work, and compares with what the GPU found. Each shader that is launched for the
  * first time gets a line in the log.
- *
- * With KK_KOSM_RT_SPLIT the same knowledge chooses the kernel (kk_rt_split.h).
  */
 
 #ifndef KK_RT_TABLE_H
@@ -34,14 +32,10 @@ void kk_rt_tables_forget_buffer(struct kk_device *dev, struct kk_buffer *buffer)
 void kk_rt_tables_note_raygen(struct kk_device *dev, uint32_t id);
 void kk_rt_tables_note_copy(struct kk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
                             uint64_t size);
-/* record is 0 for a launch whose record only the GPU knows. Returns where the
- * kernel writes the ID it found, or 0. */
+/* Returns where the kernel writes the ID it found, or 0. */
 uint64_t kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
                                   const struct kk_rt_pipeline *pipeline,
                                   uint64_t record);
-/* Where the commands of the launch noted last want their kernel, for a pipeline
- * that is split */
-void kk_rt_tables_set_place(struct kk_cmd_buffer *cmd, uint32_t *place);
 void kk_rt_tables_submit(struct kk_cmd_buffer *cmd);
 void kk_rt_tables_forget_cmd(struct kk_cmd_buffer *cmd, bool finish);
 /* When ray tracing work is submitted, and when the device goes */

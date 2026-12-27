@@ -3,7 +3,7 @@
 //
 // makes one ray tracing pipeline and submits nothing: shape DEPTH STAGE...   the driver writes its library (KK_KOSM_RT_DUMP)
 // --: another pipeline of the same program from here on
-// STAGE: FILE.spv[:SEED] with rgen, rmiss, rchit, rahit, rint, rcall before .spv. Groups: general ones by themselves; +FILE joins the hit group before it.
+// STAGE: FILE.spv[:SEED] with rgen, rmiss, rchit, rahit, rint, rcall before .spv. Groups: general ones by themselves; +FILE joins the hit group before it, !FILE is in no group.
 #include "vk_small.h"
 #include <unistd.h>
 static VkShaderModule mod(const char*n){FILE*f=fopen(n,"rb");if(!f){puts(n);exit(1);}static uint32_t b[1<<20];size_t s=fread(b,1,sizeof b,f);fclose(f);VkShaderModule m;OK(CreateShaderModule_(dev,&(VkShaderModuleCreateInfo){VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=s,.pCode=b},NULL,&m));return m;}
@@ -20,10 +20,11 @@ int main(int c,char**v){
  VkPipelineLayout pl; OK(CreatePipelineLayout_(dev,&(VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&sl},NULL,&pl));
  static VkPipelineShaderStageCreateInfo st[64];static VkRayTracingShaderGroupCreateInfoKHR gr[64];static uint32_t seed[64];static VkSpecializationInfo sp[64];const VkSpecializationMapEntry me={0,0,4};int ns=0,ng=0,at=2,more=0;
  again: ns=ng=0;memset(st,0,sizeof st);memset(gr,0,sizeof gr);
- for(int i=at;i<c;i++){char*n=v[i]; if(!strcmp(n,"--")){more=i+1;break;}int join=*n=='+';n+=join;char*colon=strchr(n,':');if(colon){*colon=0;seed[ns]=atoi(colon+1);}
+ for(int i=at;i<c;i++){char*n=v[i]; if(!strcmp(n,"--")){more=i+1;break;}int join=*n=='+',lone=*n=='!';n+=join||lone;char*colon=strchr(n,':');if(colon){*colon=0;seed[ns]=atoi(colon+1);}
   VkShaderStageFlagBits s=strstr(n,"rgen")?VK_SHADER_STAGE_RAYGEN_BIT_KHR:strstr(n,"rmiss")?VK_SHADER_STAGE_MISS_BIT_KHR:strstr(n,"rchit")?VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR:strstr(n,"rahit")?VK_SHADER_STAGE_ANY_HIT_BIT_KHR:strstr(n,"rint")?VK_SHADER_STAGE_INTERSECTION_BIT_KHR:VK_SHADER_STAGE_CALLABLE_BIT_KHR;
   sp[ns]=(VkSpecializationInfo){1,&me,4,&seed[ns]};
   st[ns]=(VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=s,.module=mod(n),.pName="main",.pSpecializationInfo=colon?&sp[ns]:NULL};
+  if(lone){ns++;continue;}
   if(!join){gr[ng]=(VkRayTracingShaderGroupCreateInfoKHR){VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,NULL,VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,~0u,~0u,~0u,~0u};ng++;}
   VkRayTracingShaderGroupCreateInfoKHR*q=&gr[ng-1]; int hit=1;
   if(s==VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR)q->closestHitShader=ns;else if(s==VK_SHADER_STAGE_ANY_HIT_BIT_KHR)q->anyHitShader=ns;else if(s==VK_SHADER_STAGE_INTERSECTION_BIT_KHR)q->intersectionShader=ns;else{q->generalShader=ns;hit=0;}
@@ -33,6 +34,12 @@ int main(int c,char**v){
  VkPipeline p; OK(mk(dev,0,0,1,&(VkRayTracingPipelineCreateInfoKHR){VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,.stageCount=ns,.pStages=st,.groupCount=ng,.pGroups=gr,.maxPipelineRayRecursionDepth=atoi(v[1]),.layout=pl},NULL,&p));
  uint32_t h[64*8]; OK(gh(dev,p,0,ng,sizeof h,h));
  for(int i=0;i<ng;i++){VkShaderStageFlagBits s=gr[i].generalShader==~0u?0:st[gr[i].generalShader].stage;printf("group %c",!s?'h':s==VK_SHADER_STAGE_RAYGEN_BIT_KHR?'r':s==VK_SHADER_STAGE_MISS_BIT_KHR?'m':'c');for(int k=0;k<8;k++)printf(" %08x",h[i*8+k]);puts("");}
+ if(getenv("RECORD")){ /* a launch and an indirect one, recorded and not submitted */
+  VkCommandPool cp;VkCommandBuffer cb;OK(((PFN_vkCreateCommandPool)g(dev,"vkCreateCommandPool"))(dev,&(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&cp));
+  OK(((PFN_vkAllocateCommandBuffers)g(dev,"vkAllocateCommandBuffers"))(dev,&(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,NULL,cp,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1},&cb));
+  OK(((PFN_vkBeginCommandBuffer)g(dev,"vkBeginCommandBuffer"))(cb,&(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));((PFN_vkCmdBindPipeline)g(dev,"vkCmdBindPipeline"))(cb,VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,p);
+  VkStridedDeviceAddressRegionKHR r={0x100000,64,64},z={0};((PFN_vkCmdTraceRaysKHR)g(dev,"vkCmdTraceRaysKHR"))(cb,&r,&z,&z,&z,8,4,1);((PFN_vkCmdTraceRaysIndirectKHR)g(dev,"vkCmdTraceRaysIndirectKHR"))(cb,&r,&z,&z,&z,0x200000);
+  VkResult e=((PFN_vkEndCommandBuffer)g(dev,"vkEndCommandBuffer"))(cb);printf("recorded %d\n",e);((PFN_vkDestroyCommandPool)g(dev,"vkDestroyCommandPool"))(dev,cp,NULL);}
  if(more){((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);puts("another pipeline");fflush(stdout);at=more;more=0;goto again;}
  ((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);((PFN_vkDestroyPipelineLayout)g(dev,"vkDestroyPipelineLayout"))(dev,pl,NULL);((PFN_vkDestroyDescriptorSetLayout)g(dev,"vkDestroyDescriptorSetLayout"))(dev,sl,NULL);
  ((PFN_vkDestroyDevice)g(dev,"vkDestroyDevice"))(dev,NULL);

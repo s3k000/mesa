@@ -92,5 +92,4 @@ int main(int c, char **v) {
       else main_entrypoint((v3){t, 0, 0}, (v3){1, 1, 1}, root); }
    for (int i = 0; i < 4096; i++) if (out[i]) printf("%d:%08x%c", i, out[i], i % 8 == 7 ? '\n' : ' ');
    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) if (img[y][x][3]) printf("p%d,%d:%08x,%08x,%08x ", x, y, img[y][x][0], img[y][x][1], img[y][x][2]);
-   if (report[2]) printf("\nwrong record");
    printf("\nreport %u\n%s\n", report[0], bad ? "ENDLESS" : "OK"); fprintf(stderr, "%ld ticks\n", total); return bad != 0; }

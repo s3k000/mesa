@@ -7,6 +7,5 @@ It checks that launches end by themselves, long ones too, that they print the sa
 reaches `KK_RT_MAX_STEPS` and says so, and that a pipeline has the same bytes in whatever order its shaders come. It says nothing about what
 Metal's compiler or a GPU make of a kernel.
 
-With a driver that has `KK_KOSM_RT_SPLIT` it also checks the kernels for one ray generation shader each: against the kernel of all, on a record that
-names another shader, where nothing may run, and that a grown pipeline makes only the kernels that changed. The choice of a kernel at submission is in
-`tests/rt_table_cpu`.
+With a driver that has `KK_KOSM_RT_SPLIT` it also checks the kernels for one ray generation shader each against the kernel of all, that a grown pipeline
+makes only the kernels that changed, and the step before a launch that chooses among them (`step.c`), on the code that the driver made for it.

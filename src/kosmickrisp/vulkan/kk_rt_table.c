@@ -10,7 +10,6 @@
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
 #include "kk_rt_pipeline.h"
-#include "kk_rt_split.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
@@ -51,8 +50,6 @@ struct kk_rt_launch {
    uint64_t record;
    uint32_t slot, serial;
    uint32_t pipeline, stages;
-   struct kk_rt_split *split; /* and where its kernel goes, or NULL */
-   uint32_t *place;
    uint32_t copies; /* of the command buffer, before the launch */
    struct kk_rt_seen recorded, submitted, copied;
 };
@@ -80,8 +77,7 @@ void
 kk_rt_tables_init(struct kk_device *dev)
 {
    dev->rt.tables = NULL;
-   if ((!kk_rt_stats() && kk_rt_split_mode() <= 0) ||
-       !dev->vk.enabled_features.rayTracingPipeline)
+   if (!kk_rt_stats() || !dev->vk.enabled_features.rayTracingPipeline)
       return;
    struct kk_rt_tables *t = calloc(1, sizeof(*t));
    if (!t)
@@ -243,14 +239,6 @@ kk_rt_tables_note_copy(struct kk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
    util_dynarray_append(&cmd->rt_copies, copy);
 }
 
-void
-kk_rt_tables_set_place(struct kk_cmd_buffer *cmd, uint32_t *place)
-{
-   if (cmd->rt_launches.size)
-      util_dynarray_top_ptr(&cmd->rt_launches, struct kk_rt_launch)->place =
-         place;
-}
-
 uint64_t
 kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
                          const struct kk_rt_pipeline *pipeline, uint64_t record)
@@ -262,7 +250,6 @@ kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
       .record = record,
       .pipeline = pipeline->pipeline_cookie,
       .stages = pipeline->stage_count,
-      .split = pipeline->split,
       .copies = util_dynarray_num_elements(&cmd->rt_copies, struct kk_rt_copy),
    };
    simple_mtx_lock(&t->lock);
@@ -271,7 +258,7 @@ kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
    simple_mtx_unlock(&t->lock);
    launch.slot = launch.serial % KK_RT_LAUNCH_SLOTS;
    util_dynarray_append(&cmd->rt_launches, launch);
-   return kk_rt_stats() ? t->found->gpu + launch.slot * sizeof(uint32_t) : 0;
+   return t->found->gpu + launch.slot * sizeof(uint32_t);
 }
 
 /* What a copy brings to where it writes: the records of ray generation shaders
@@ -344,14 +331,9 @@ kk_rt_tables_submit(struct kk_cmd_buffer *cmd)
    util_dynarray_foreach(&cmd->rt_launches, struct kk_rt_launch, launch) {
       while (done < launch->copies)
          follow_copy(t, &copies[done++]);
-      /* Again: the choice stays, and the kernel looks at the record itself.
-       * The helper may still be reading these commands. */
-      if (cmd->submitted) {
-         launch->split = NULL;
+      if (cmd->submitted)
          continue;
-      }
-      launch->submitted = launch->record ? look_at(t, launch->record)
-                                         : (struct kk_rt_seen){LOOK_NO_BUFFER, 0};
+      launch->submitted = look_at(t, launch->record);
       void *id = _mesa_hash_table_u64_search(t->records, launch->record);
       launch->copied = (struct kk_rt_seen){id ? LOOK_HANDLE : LOOK_NO_HANDLE,
                                            (uint32_t)(uintptr_t)id};
@@ -361,18 +343,6 @@ kk_rt_tables_submit(struct kk_cmd_buffer *cmd)
    while (done < count)
       follow_copy(t, &copies[done++]);
    simple_mtx_unlock(&t->lock);
-
-   /* Making a kernel takes its time: not under the lock. What a copy has
-    * brought is newer than what stands there now. */
-   util_dynarray_foreach(&cmd->rt_launches, struct kk_rt_launch, launch) {
-      if (launch->split && launch->place)
-         kk_rt_split_bind(launch->split,
-                          launch->copied.look == LOOK_HANDLE ? launch->copied.id
-                          : launch->submitted.look == LOOK_HANDLE
-                             ? launch->submitted.id
-                             : 0u,
-                          launch->place);
-   }
 }
 
 void

@@ -10,6 +10,8 @@
 #include "../mtl_types.h"
 #include <stdbool.h>
 
+/* Lets the helper see the records written so far. */
+void kosm_device_publish(mtl_device *device);
 void kosm_queue_submit_begin(mtl_command_queue *queue);
 void kosm_queue_submit_end(mtl_command_queue *queue);
 bool kosm_queue_wait_covered(mtl_command_queue *queue, mtl_shared_event *event,

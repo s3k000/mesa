@@ -2327,11 +2327,14 @@ kk_rt_measure_stacks(struct kk_rt_pipeline *pipeline)
           st->stage == MESA_SHADER_INTERSECTION)
          st->stack_size = align(
             MAX2(st->nir->scratch_size, KK_RT_FRAME_HEADER_SIZE), 16u);
-      else if (!st->known->stack_size)
-         st->known->stack_size = st->stack_size =
-            kk_rt_measure_recursive_stage_stack(st->nir);
-      else
-         st->stack_size = st->known->stack_size;
+      else {
+         /* Another thread that measures it finds the same. */
+         st->stack_size = p_atomic_read(&st->known->stack_size);
+         if (!st->stack_size) {
+            st->stack_size = kk_rt_measure_recursive_stage_stack(st->nir);
+            p_atomic_set(&st->known->stack_size, st->stack_size);
+         }
+      }
       most[st->stage] = MAX2(most[st->stage], st->stack_size);
    }
    for (uint32_t g = 0; g < pipeline->group_count; g++) {
@@ -2851,23 +2854,6 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          &ub, offsetof(struct kk_rt_dispatch_params, raygen), NULL, false);
 
       nir_def *can_run = nir_ine_imm(&ub, rg_sbt.general_or_chit_id, 0);
-      if (pipeline->only_raygen) {
-         /* The CPU chose this kernel by what it knew of the record. Should the
-          * GPU find another shader's there, nothing runs, and the driver hears
-          * of it (kk_rt_split_heed). */
-         nir_def *own = nir_ieq_imm(&ub, rg_sbt.general_or_chit_id,
-                                    pipeline->only_raygen);
-         nir_def *report = load_rt_param(
-            &ub, 1, 64, offsetof(struct kk_rt_dispatch_params, report_addr), 8);
-         nir_push_if(&ub, nir_iand(&ub, nir_iand(&ub, can_run, nir_inot(&ub, own)),
-                                   nir_iand(&ub, nir_ieq_imm(&ub, worker_id, 0),
-                                            nir_ine_imm(&ub, report, 0))));
-         nir_store_global(&ub, nir_imm_int(&ub, 1),
-                          nir_iadd_imm(&ub, report, KK_RT_REPORT_WRONG * 4),
-                          .align_mul = 4, .write_mask = 0x1);
-         nir_pop_if(&ub, NULL);
-         can_run = nir_iand(&ub, can_run, own);
-      }
       if (debug_get_option_rt_stats()) {
          /* For kk_rt_tables_report */
          nir_def *found = load_rt_param(
@@ -3124,8 +3110,75 @@ copy_indirect_tables(nir_builder *b, nir_def *tables_addr, nir_def *params_addr)
 /* 1-thread compute kernel that converts VkTraceRaysIndirectCommandKHR
  * {width, height, depth} (plus optional conditional rendering predicate) into
  * a bounded Metal indirect threadgroup count {groups_x, 1, 1} or {0, 0, 0}. */
+/* Looks at the ray generation shader's record and gives the launch to the one
+ * kernel that was made for it, if that is among the tries. Returns the command
+ * for the kernel of all shaders. */
+static nir_def *
+choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
+              nir_def *out_addr, nir_def *command)
+{
+   static_assert(offsetof(VkTraceRaysIndirectCommand2KHR,
+                          raygenShaderRecordAddress) == 0, "read below");
+   static_assert(offsetof(struct kk_rt_group_handle, magic) == 0 &&
+                    offsetof(struct kk_rt_group_handle, general_or_chit_id) == 4,
+                 "read below");
+#define ARG(member, bits)                                                      \
+   nir_load_global_constant(                                                   \
+      b, 1, bits,                                                              \
+      nir_iadd_imm(b, root,                                                    \
+                   offsetof(struct kk_rt_indirect_prep_args, member)),         \
+      .align_mul = bits / 8)
+   nir_def *given = ARG(record_addr, 64);
+   nir_push_if(b, nir_ine_imm(b, tables_addr, 0));
+   nir_def *from_table =
+      nir_load_global(b, 1, 64, tables_addr, .align_mul = 8);
+   nir_pop_if(b, NULL);
+   nir_def *record = nir_if_phi(b, from_table, given);
+
+   nir_def *nobody = nir_imm_int(b, 0);
+   nir_push_if(b, nir_ine_imm(b, record, 0));
+   nir_def *head = nir_load_global(b, 2, 32, record, .align_mul = 16);
+   nir_def *found = nir_bcsel(
+      b, nir_ieq_imm(b, nir_channel(b, head, 0), KK_RT_HANDLE_MAGIC),
+      nir_channel(b, head, 1), nobody);
+   nir_pop_if(b, NULL);
+   nir_def *id = nir_if_phi(b, found, nobody);
+
+   nir_def *none = nir_imm_zero(b, 3, 32);
+   nir_def *left = nir_ine_imm(b, id, 0);
+   for (uint32_t i = 0; i < KK_RT_TRIES; i++) {
+      nir_def *hit = nir_iand(b, left, nir_ieq(b, id, ARG(tries[i], 32)));
+      nir_store_global(
+         b, nir_bcsel(b, hit, command, none),
+         nir_iadd_imm(b, out_addr,
+                      (1u + i) * sizeof(VkDispatchIndirectCommand)),
+         .align_mul = 4, .write_mask = 0x7);
+      command = nir_bcsel(b, hit, none, command);
+      left = nir_iand(b, left, nir_inot(b, hit));
+   }
+
+   /* For kk_rt_split_heed */
+   nir_def *seen = ARG(seen_addr, 64);
+   nir_push_if(b, nir_iand(b, nir_ine_imm(b, seen, 0), nir_ine_imm(b, id, 0)));
+   {
+      nir_def *place = nir_iadd(
+         b, nir_iadd_imm(b, seen, offsetof(struct kk_rt_seen_ids, ids)),
+         nir_u2u64(b, nir_imul_imm(b, nir_iand_imm(b, id, KK_RT_SEEN_IDS - 1u),
+                                   4)));
+      nir_push_if(b, nir_ine(b, nir_load_global(b, 1, 32, place, .align_mul = 4),
+                             id));
+      nir_store_global(b, id, place, .align_mul = 4, .write_mask = 0x1);
+      nir_store_global(b, nir_imm_int(b, 1), seen, .align_mul = 4,
+                       .write_mask = 0x1);
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+#undef ARG
+   return command;
+}
+
 nir_shader *
-kk_rt_build_indirect_prep_nir(void)
+kk_rt_build_indirect_prep_nir(bool choose)
 {
    nir_builder b_ = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &kk_nir_options, "kk_rt_indirect_prep");
@@ -3216,8 +3269,7 @@ kk_rt_build_indirect_prep_nir(void)
    nir_def *yz = nir_bcsel(b, nir_ine_imm(b, groups_x, 0),
                            nir_imm_int(b, 1), nir_imm_int(b, 0));
 
-   nir_store_global(b, nir_vec3(b, groups_x, yz, yz), out_addr,
-                    .align_mul = 4, .write_mask = 0x7);
+   nir_def *command = nir_vec3(b, groups_x, yz, yz);
 
    nir_def *tables_addr = nir_load_global_constant(
       b, 1, 64,
@@ -3233,6 +3285,10 @@ kk_rt_build_indirect_prep_nir(void)
       copy_indirect_tables(b, tables_addr, params_addr);
    }
    nir_pop_if(b, NULL);
+
+   if (choose)
+      command = choose_kernel(b, root, tables_addr, out_addr, command);
+   nir_store_global(b, command, out_addr, .align_mul = 4, .write_mask = 0x7);
 
    NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
    nir_shader_gather_info(b->shader, nir_shader_get_entrypoint(b->shader));
