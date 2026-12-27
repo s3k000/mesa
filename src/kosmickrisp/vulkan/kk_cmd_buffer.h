@@ -56,6 +56,10 @@ struct kk_root_descriptor_table {
          float viewport_z_range[KK_MAX_VIEWPORTS * 2];
          bool emulate_depth_clamp;
          bool emulate_viewport_z;
+
+         /* Only kept for pipelines with conservative rasterization */
+         float viewport_size[KK_MAX_VIEWPORTS][2];
+         uint32_t conservative_flags;
       } draw;
       struct {
          uint32_t base_group[3];
@@ -235,6 +239,7 @@ struct kk_graphics_state {
    mtl_depth_stencil_state *depth_stencil_state;
    mtl_render_pass_descriptor *render_pass_descriptor;
    bool is_depth_stencil_dynamic;
+   bool conservative; /* what the depth clip mode was set for */
    bool is_cull_front_and_back;
    bool need_to_start_render_pass;
 

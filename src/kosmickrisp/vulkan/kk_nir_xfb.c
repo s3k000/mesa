@@ -301,15 +301,16 @@ kk_nir_trim_outputs_to_inputs(nir_shader *rast,
  * came, and the capture is the GS's. Points, lines and triangles are all it
  * is made for: a draw of primitives with adjacency is rewritten to those
  * before it (kk_unroll_adjacency), since one pipeline may draw both.
- * Returns NULL where there is nothing to capture.
+ * Returns NULL without memory. Conservative rasterization has it made with
+ * nothing to capture (kk_nir_conservative.c), and with the primitive's number
+ * where the fragment shader asks for that.
  */
 nir_shader *
-kk_nir_passthrough_gs(nir_shader *last, enum mesa_prim prim,
+kk_nir_passthrough_gs(nir_shader *last, enum mesa_prim prim, bool primitive_id,
                       const nir_shader_compiler_options *options)
 {
-   const nir_xfb_info *xfb = last->xfb_info;
-   if (xfb == NULL || xfb->output_count == 0)
-      return NULL;
+   static const nir_xfb_info none = {0};
+   const nir_xfb_info *xfb = last->xfb_info ? last->xfb_info : &none;
 
    nir_shader_gather_info(last, nir_shader_get_entrypoint(last));
 
@@ -338,7 +339,13 @@ kk_nir_passthrough_gs(nir_shader *last, enum mesa_prim prim,
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, options,
                                                   "passthrough GS");
+   if (primitive_id)
+      nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                       .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_ID, .num_slots = 1},
+                       .src_type = nir_type_uint32);
    poly_nir_passthrough_gs(&b, key);
+   if (primitive_id)
+      b.shader->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
    free(key);
 
    nir_shader *gs = b.shader;

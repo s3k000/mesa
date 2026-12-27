@@ -84,7 +84,7 @@ void kk_nir_gs_rast_to_capture(struct nir_shader *nir,
                                const struct poly_gs_info *info);
 void kk_nir_optimize_pre_gs(struct nir_shader *nir);
 struct nir_shader *
-kk_nir_passthrough_gs(struct nir_shader *last, enum mesa_prim prim,
+kk_nir_passthrough_gs(struct nir_shader *last, enum mesa_prim prim, bool primitive_id,
                       const struct nir_shader_compiler_options *options);
 struct nir_shader *
 kk_nir_xfb_kernel(enum kk_xfb_kernel kernel,

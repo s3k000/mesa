@@ -1,0 +1,288 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * VK_EXT_conservative_rasterization, overestimation: every triangle a geometry
+ * shader gives out is replaced with the outline of the pixels it touches
+ * (libkk/kk_conservative.cl). A pipeline without a geometry shader gets one that
+ * passes its triangles on. Only pipelines that ask for it are any different.
+ *
+ * Within what the extension's limits say: triangles without area are culled,
+ * points and lines are drawn as ever, a clip distance cuts at the pixels'
+ * centres. Refused: several samples a pixel, mesh shaders, transform feedback.
+ */
+#include "kk_shader.h"
+
+#include "kk_cmd_buffer.h"
+
+#include "libkk.h"
+#include "kosmickrisp/libkk/kk_conservative.h"
+#include "nir_builder.h"
+
+#include "util/bitscan.h"
+#include "util/u_dynarray.h"
+
+/* How the fragment shader reads each component. */
+struct varyings {
+   uint8_t read[NUM_TOTAL_VARYING_SLOTS], flat[NUM_TOTAL_VARYING_SLOTS];
+   uint8_t straight[NUM_TOTAL_VARYING_SLOTS]; /* without perspective */
+};
+
+static bool
+gather(UNUSED nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct varyings *v = data;
+   if (intr->intrinsic != nir_intrinsic_load_input &&
+       intr->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const nir_src *offset = nir_get_io_offset_src(intr);
+   const uint8_t mask = BITFIELD_MASK(intr->def.num_components) << nir_intrinsic_component(intr);
+   for (unsigned s = 0; s < MAX2(sem.num_slots, 1); s++) {
+      if ((nir_src_is_const(*offset) && nir_src_as_uint(*offset) != s) ||
+          sem.location + s >= NUM_TOTAL_VARYING_SLOTS)
+         continue;
+      v->read[sem.location + s] |= mask;
+      if (intr->intrinsic == nir_intrinsic_load_input)
+         v->flat[sem.location + s] |= mask;
+      else if (nir_intrinsic_interp_mode(nir_src_as_intrinsic(intr->src[0])) == INTERP_MODE_NOPERSPECTIVE)
+         v->straight[sem.location + s] |= mask;
+   }
+   return false;
+}
+
+struct out {
+   nir_variable *now, *kept[3]; /* the vertex being written, the last three */
+   nir_alu_type type;
+   nir_io_semantics sem;
+   uint32_t offset;
+};
+
+struct state {
+   struct varyings in;
+   struct out out[NUM_TOTAL_VARYING_SLOTS][4];
+   nir_variable *count;
+   uint32_t flags;
+   bool dynamic_clip, last_provokes, failed;
+};
+
+/* What the outputs of vertices hold is kept in variables. */
+static bool
+keep_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct state *state = data;
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (!nir_src_is_const(intr->src[1])) {
+      state->failed = true;
+      return false;
+   }
+   const uint32_t offset = nir_src_as_uint(intr->src[1]);
+   const unsigned slot = sem.location + offset;
+   b->cursor = nir_before_instr(&intr->instr);
+   for (unsigned i = 0; i < intr->src[0].ssa->num_components && !sem.gs_streams; i++) {
+      const unsigned c = nir_intrinsic_component(intr) + i;
+      if (slot >= NUM_TOTAL_VARYING_SLOTS || c >= 4 || !(nir_intrinsic_write_mask(intr) >> i & 1) ||
+          slot == VARYING_SLOT_PSIZ)
+         continue;
+      struct out *o = &state->out[slot][c];
+      if (!o->now) {
+         const struct glsl_type *type = glsl_uintN_t_type(intr->src[0].ssa->bit_size);
+         o->now = nir_local_variable_create(b->impl, type, "now");
+         for (unsigned k = 0; k < 3; k++)
+            o->kept[k] = nir_local_variable_create(b->impl, type, "kept");
+         o->type = nir_intrinsic_src_type(intr);
+         o->sem = sem;
+         o->offset = offset;
+      }
+      nir_store_var(b, o->now, nir_channel(b, intr->src[0].ssa, i), 1);
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* first + a (second - first) + b (third - first) */
+static nir_def *
+along(nir_builder *b, nir_def *v[3], nir_def *at)
+{
+   const unsigned bits = v[0]->bit_size;
+   nir_def *first = nir_f2f32(b, v[0]);
+   nir_def *x = nir_ffma(b, nir_channel(b, at, 0), nir_fsub(b, nir_f2f32(b, v[1]), first), first);
+   return nir_f2fN(b, nir_ffma(b, nir_channel(b, at, 1), nir_fsub(b, nir_f2f32(b, v[2]), first), x), bits);
+}
+
+/* The triangle of three kept vertices, in the order given. */
+static void
+outline(nir_builder *b, struct state *state, nir_def *odd)
+{
+   nir_def *v[NUM_TOTAL_VARYING_SLOTS][4][3] = {0};
+   for (unsigned s = 0; s < NUM_TOTAL_VARYING_SLOTS; s++) {
+      for (unsigned c = 0; c < 4; c++) {
+         const struct out *o = &state->out[s][c];
+         if (!o->now)
+            continue;
+         nir_def *second = nir_load_var(b, o->kept[1]), *third = nir_load_var(b, o->kept[2]);
+         v[s][c][0] = nir_load_var(b, o->kept[0]);
+         v[s][c][1] = nir_bcsel(b, odd, third, second);
+         v[s][c][2] = nir_bcsel(b, odd, second, third);
+      }
+   }
+   nir_def *p[3], *size;
+   for (unsigned i = 0; i < 3; i++) {
+      nir_def *c[4];
+      for (unsigned k = 0; k < 4; k++)
+         c[k] = v[VARYING_SLOT_POS][k][i] ? v[VARYING_SLOT_POS][k][i] : nir_imm_float(b, k == 3);
+      p[i] = nir_vec(b, c, 4);
+   }
+   nir_def *root = nir_load_buffer_ptr_kk(b, 1, 64, .binding = 0);
+   nir_def *port = v[VARYING_SLOT_VIEWPORT][0][0];
+   port = port ? nir_umin_imm(b, nir_u2u32(b, port), KK_MAX_VIEWPORTS - 1) : nir_imm_int(b, 0);
+   size = nir_load_global_constant(
+      b, 2, 32,
+      nir_iadd(b, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, draw.viewport_size)),
+               nir_u2u64(b, nir_imul_imm(b, port, 8))), .align_mul = 4);
+   nir_def *flags = nir_imm_int(b, state->flags);
+   if (state->dynamic_clip)
+      flags = nir_load_global_constant(
+         b, 1, 32, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, draw.conservative_flags)),
+         .align_mul = 4);
+   nir_def *planes = libkk_conservative_planes(b, p[0], p[1], p[2], size);
+   nir_def *whole = libkk_conservative_corners(b, p[0], p[1], p[2], size, flags, planes);
+
+   nir_variable *part = nir_local_variable_create(b->impl, glsl_uint_type(), "part");
+   nir_store_var(b, part, nir_imm_int(b, 0), 1);
+   nir_push_loop(b);
+   nir_def *which = nir_load_var(b, part);
+   nir_break_if(b, nir_uge_imm(b, which, 2));
+   nir_store_var(b, part, nir_iadd_imm(b, which, 1), 1);
+   nir_def *corners = libkk_conservative_part(b, whole, planes, which);
+   nir_def *count = nir_u2u32(b, nir_channel(b, corners, KK_CONSERVATIVE_COUNT));
+
+   nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "corner");
+   nir_store_var(b, i, nir_imm_int(b, 0), 1);
+   nir_push_loop(b);
+   {
+      nir_def *n = nir_load_var(b, i);
+      nir_break_if(b, nir_uge(b, n, count));
+      nir_def *at = nir_unpack_64_2x32(b, nir_vector_extract(b, corners, n));
+      nir_def *position = libkk_conservative_position(b, p[0], p[1], p[2], size, planes, at);
+      nir_def *weight = libkk_conservative_weights(b, p[1], p[2], planes, at);
+      for (unsigned s = 0; s < NUM_TOTAL_VARYING_SLOTS; s++) {
+         for (unsigned c = 0; c < 4; c++) {
+            const struct out *o = &state->out[s][c];
+            if (!o->now)
+               continue;
+            nir_def *value;
+            const bool clip = s >= VARYING_SLOT_CLIP_DIST0 && s <= VARYING_SLOT_CULL_DIST1;
+            const bool real = nir_alu_type_get_base_type(o->type) == nir_type_float;
+            if (s == VARYING_SLOT_POS)
+               value = nir_channel(b, position, c);
+            else if (clip || (real && state->in.read[s] >> c & 1 && !(state->in.flat[s] >> c & 1)))
+               value = along(b, v[s][c], nir_channels(b, weight, state->in.straight[s] >> c & 1 ? 0xc : 0x3));
+            else if (state->last_provokes)
+               value = nir_bcsel(b, odd, v[s][c][1], v[s][c][2]);
+            else
+               value = v[s][c][0];
+            nir_store_output(b, value, nir_imm_int(b, o->offset), .io_semantics = o->sem, .src_type = o->type,
+                             .component = c);
+         }
+      }
+      nir_emit_vertex(b, 0);
+      nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
+   }
+   nir_pop_loop(b, NULL);
+   nir_end_primitive(b, 0);
+   nir_pop_loop(b, NULL);
+}
+
+static void
+replace_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct state *state)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   if (nir_intrinsic_stream_id(intr) == 0) {
+      if (intr->intrinsic == nir_intrinsic_end_primitive) {
+         nir_store_var(b, state->count, nir_imm_int(b, 0), 1);
+      } else {
+         for (unsigned s = 0; s < NUM_TOTAL_VARYING_SLOTS; s++) {
+            for (unsigned c = 0; c < 4; c++) {
+               struct out *o = &state->out[s][c];
+               if (!o->now)
+                  continue;
+               nir_store_var(b, o->kept[0], nir_load_var(b, o->kept[1]), 1);
+               nir_store_var(b, o->kept[1], nir_load_var(b, o->kept[2]), 1);
+               nir_store_var(b, o->kept[2], nir_load_var(b, o->now), 1);
+            }
+         }
+         nir_def *count = nir_iadd_imm(b, nir_load_var(b, state->count), 1);
+         nir_store_var(b, state->count, count, 1);
+         nir_push_if(b, nir_uge_imm(b, count, 3));
+         outline(b, state, nir_i2b(b, nir_iand_imm(b, nir_inot(b, count), 1)));
+         nir_pop_if(b, NULL);
+      }
+   }
+   nir_instr_remove(&intr->instr);
+}
+
+/* Vectors of 16 are the library's alone. */
+static uint8_t
+narrow(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return instr->type == nir_instr_type_phi && nir_instr_as_phi((nir_instr *)instr)->def.num_components <= 4 ? 0 : 1;
+   const nir_alu_instr *alu = nir_instr_as_alu((nir_instr *)instr);
+   bool wide = alu->def.num_components > 4;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      wide |= alu->src[i].src.ssa->num_components > 4;
+   return wide ? 1 : 0;
+}
+
+/* gs and fs with their inputs and outputs lowered and linked. False when it
+ * cannot be done. */
+bool
+kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic_clip, bool last_provokes)
+{
+   if (gs->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP)
+      return true;
+   struct state *state = rzalloc(NULL, struct state);
+   state->flags = flags;
+   state->dynamic_clip = dynamic_clip;
+   state->last_provokes = last_provokes;
+   nir_shader_intrinsics_pass(fs, gather, nir_metadata_all, &state->in);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(gs);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   state->count = nir_local_variable_create(impl, glsl_uint_type(), "vertices");
+   nir_store_var(&b, state->count, nir_imm_int(&b, 0), 1);
+
+   NIR_PASS(_, gs, nir_shader_intrinsics_pass, keep_output, nir_metadata_control_flow, state);
+   /* those of the shader, not the ones that come in here */
+   struct util_dynarray found = UTIL_DYNARRAY_INIT;
+   nir_foreach_block(block, impl)
+      nir_foreach_instr(instr, block)
+         if (instr->type == nir_instr_type_intrinsic &&
+             (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_emit_vertex ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_end_primitive))
+            util_dynarray_append(&found, nir_instr_as_intrinsic(instr));
+   util_dynarray_foreach(&found, nir_intrinsic_instr *, intr)
+      replace_vertex(&b, *intr, state);
+   util_dynarray_fini(&found);
+   nir_progress(true, impl, nir_metadata_none);
+   gs->info.gs.vertices_out = MAX2(gs->info.gs.vertices_out, 3) - 2;
+   gs->info.gs.vertices_out *= KK_CONSERVATIVE_VERTICES;
+   const bool ok = !state->failed;
+   ralloc_free(state);
+
+   NIR_PASS(_, gs, nir_inline_functions);
+   nir_remove_non_entrypoints(gs);
+   NIR_PASS(_, gs, nir_lower_vars_to_ssa);
+   NIR_PASS(_, gs, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, gs, nir_lower_phis_to_scalar, narrow, NULL);
+   NIR_PASS(_, gs, nir_lower_alu_width, narrow, NULL);
+   NIR_PASS(_, gs, nir_opt_copy_prop);
+   NIR_PASS(_, gs, nir_opt_constant_folding);
+   NIR_PASS(_, gs, nir_opt_cse);
+   NIR_PASS(_, gs, nir_opt_dce);
+   nir_shader_gather_info(gs, impl);
+   return ok;
+}

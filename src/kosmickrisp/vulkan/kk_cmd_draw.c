@@ -20,6 +20,7 @@
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
+#include "kosmickrisp/libkk/kk_conservative.h"
 #include "kosmickrisp/libkk/kk_tessellator.h"
 
 #include "poly/geometry.h"
@@ -1870,8 +1871,11 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
                                     : MTL_TRIANGLE_FILL_MODE_FILL);
    }
 
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   const bool conservative = vs && vs->info.vs.conservative;
    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
-       IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS)) {
+       IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
+       conservative != gfx->conservative) {
       /* Mapping of Vulkan clamp/clip combinations to Metal:
        * - Clamp Off, Clip Off:
        *     Use Metal's clamp mode with the viewport depth range set to [0, 1],
@@ -1886,6 +1890,21 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
        */
       bool clamp = dyn->rs.depth_clamp_enable;
       bool clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+
+      /* Clipped already with conservative rasterization, and what goes on past
+       * the triangle's edge must not be. */
+      gfx->conservative = conservative;
+      if (conservative) {
+         for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
+            desc->root.draw.viewport_size[i][0] = fabsf(dyn->vp.viewports[i].width);
+            desc->root.draw.viewport_size[i][1] = fabsf(dyn->vp.viewports[i].height);
+         }
+         desc->root.draw.conservative_flags =
+            (clip ? KK_CONSERVATIVE_CLIP : 0) |
+            (dyn->vp.depth_clip_negative_one_to_one ? KK_CONSERVATIVE_NEGATIVE_ONE : 0);
+         clamp |= clip;
+         clip = false;
+      }
 
       enum mtl_depth_clip_mode mode =
          clip ? MTL_DEPTH_CLIP_MODE_CLIP : MTL_DEPTH_CLIP_MODE_CLAMP;

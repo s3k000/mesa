@@ -6,6 +6,7 @@
  */
 
 #include "kk_shader.h"
+#include "kosmickrisp/libkk/kk_conservative.h"
 
 #if KK_RAY_QUERY
 #include "kk_acceleration.h"
@@ -266,6 +267,17 @@ kk_provoking_vertex(const struct vk_graphics_pipeline_state *state)
              : KK_PROVOKING_FIRST;
 }
 
+/* Whether the pipeline's triangles are drawn wherever they touch a pixel. A
+ * wireframe is not. */
+static bool
+kk_is_conservative(const struct vk_graphics_pipeline_state *state)
+{
+   return state && state->rs &&
+          state->rs->conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
+          (state->rs->polygon_mode == VK_POLYGON_MODE_FILL ||
+           BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE));
+}
+
 static bool
 has_static_depth_stencil_state(const struct vk_graphics_pipeline_state *state)
 {
@@ -458,6 +470,12 @@ kk_hash_graphics_state(struct vk_physical_device *device,
       if (state->rs) {
          KK_HASH(c, state->rs->depth_clamp_enable);
          KK_HASH(c, (uint32_t)state->rs->depth_clip_enable);
+         KK_HASH(c, (uint32_t)state->rs->conservative_mode);
+         if (state->rs->conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT) {
+            KK_HASH(c, (uint32_t)state->rs->polygon_mode);
+            KK_HASH(c, (uint32_t)kk_provoking_vertex(state));
+            KK_HASH(c, state->vp != NULL && state->vp->depth_clip_negative_one_to_one);
+         }
       }
       KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
                                    MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE));
@@ -1959,7 +1977,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
     * only passes its output on for transform feedback has them, and they go
     * through that GS as they are. */
    bool feeds_passthrough_gs =
-      next_stage == MESA_SHADER_GEOMETRY && nir->xfb_info != NULL;
+      next_stage == MESA_SHADER_GEOMETRY && (nir->xfb_info != NULL || kk_is_conservative(state));
    /* Mesh pipelines link the distance arrays before compiling either stage. */
    if (stage != MESA_SHADER_GEOMETRY && !feeds_passthrough_gs &&
        stage != MESA_SHADER_MESH &&
@@ -2803,6 +2821,65 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
    gs->info.outputs_written |= BITFIELD64_BIT(slot);
 }
 
+/* A geometry shader at the end of the stages that draws the outlines
+ * (kk_nir_conservative.c): the pipeline's own, changed, or one more. */
+static VkResult
+kk_add_conservative(struct kk_device *dev, const struct vk_graphics_pipeline_state *state,
+                    nir_shader **shaders, uint32_t *count, bool xfb, bool *added)
+{
+   nir_shader *fs = shaders[*count - 1], *last = shaders[*count - 2];
+   const char *not = NULL;
+   if (state->ms && state->ms->rasterization_samples > 1)
+      not = "several samples a pixel";
+   else if (last->info.stage == MESA_SHADER_MESH)
+      not = "a mesh shader";
+   else if (xfb || last->xfb_info)
+      not = "transform feedback";
+   if (not) {
+      mesa_loge("kk: refused: conservative rasterization with %s", not);
+      return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   }
+
+   nir_shader *gs = last;
+   if (last->info.stage != MESA_SHADER_GEOMETRY) {
+      enum mesa_prim prim = vk_topology_to_mesa(state->ia->primitive_topology);
+      for (uint32_t i = 0; i < *count; i++) {
+         const struct shader_info *info = &shaders[i]->info;
+         if (info->stage != MESA_SHADER_TESS_CTRL && info->stage != MESA_SHADER_TESS_EVAL)
+            continue;
+         /* the two stages say it together */
+         if (prim == MESA_PRIM_PATCHES)
+            prim = MESA_PRIM_TRIANGLES;
+         if (info->tess.point_mode)
+            prim = MESA_PRIM_POINTS;
+         else if (info->tess._primitive_mode == TESS_PRIMITIVE_ISOLINES && prim != MESA_PRIM_POINTS)
+            prim = MESA_PRIM_LINES;
+      }
+      if (u_reduced_prim(prim) != MESA_PRIM_TRIANGLES)
+         return VK_SUCCESS;
+      const bool numbered = BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+      gs = kk_nir_passthrough_gs(last, prim, numbered, &kk_nir_options);
+      if (!gs)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      gs->info.internal = true;
+      if (numbered)
+         kk_forward_gs_primitive_id(gs, fs);
+      shaders[(*count)++] = gs; /* behind the application's stages */
+      *added = true;
+   }
+   const bool negative = state->vp && state->vp->depth_clip_negative_one_to_one;
+   const bool dynamic = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) ||
+                        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) ||
+                        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
+   const uint32_t flags = (vk_rasterization_state_depth_clip_enable(state->rs) ? KK_CONSERVATIVE_CLIP : 0) |
+                          (negative ? KK_CONSERVATIVE_NEGATIVE_ONE : 0);
+   if (!kk_nir_conservative(gs, fs, flags, dynamic, kk_provoking_vertex(state) == KK_PROVOKING_LAST)) {
+      mesa_loge("kk: refused: conservative rasterization with outputs of a geometry shader named at run time");
+      return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult
 kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -2954,6 +3031,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       apply_wa19 = !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
    }
 
+   bool conservative_gs = false;
    uint32_t mesh_spill_bytes = 0;
    uint32_t mesh_groups_per_task = 1;
    bool has_task = false, has_mesh = false, has_vertex = false;
@@ -3059,6 +3137,18 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                             UINT32_MAX, nir_opts, NULL, NULL);
    }
 
+   if (kk_is_conservative(state)) {
+      result = kk_add_conservative(dev, state, nir_shaders, &total_shaders, xfb_stage != UINT32_MAX,
+                                   &conservative_gs);
+      if (result != VK_SUCCESS) {
+         ralloc_free(task_prepass);
+         for (uint32_t i = 0u; i < total_shaders; ++i)
+            ralloc_free(nir_shaders[i]);
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return result;
+      }
+   }
+
    /* The stages in the order they are compiled in: the application's, with
     * the fragment shader last. A GS made for transform feedback lies after
     * them in the arrays and is compiled before the fragment shader. */
@@ -3068,6 +3158,8 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       if (nir_shaders[i]->info.stage != MESA_SHADER_FRAGMENT)
          order[ordered++] = i;
    }
+   if (conservative_gs)
+      apply_wa19 = !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
    if (xfb_stage != UINT32_MAX) {
       nir_shader *last = nir_shaders[xfb_stage];
       enum mesa_prim prim =
@@ -3088,7 +3180,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                                                   : MESA_PRIM_TRIANGLES;
       }
 
-      nir_shader *gs = kk_nir_passthrough_gs(last, prim, &kk_nir_options);
+      nir_shader *gs = kk_nir_passthrough_gs(last, prim, false, &kk_nir_options);
       if (gs == NULL) {
          ralloc_free(task_prepass);
          for (uint32_t i = 0u; i < total_shaders; ++i)
@@ -3182,7 +3274,8 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
          }
          if (result == VK_SUCCESS) {
             gather_graphics_pipeline_create_info(state, shaders, total_shaders, owner);
-            owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX;
+            owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX || conservative_gs;
+            owner->info.vs.conservative = kk_is_conservative(state);
             result = kk_compile_graphics_pipeline(dev, owner);
          }
       }

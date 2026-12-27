@@ -9,12 +9,17 @@
  */
 #include "../vk_small.h"
 
+#include <math.h>
+
 #include "list_pixel_frag.h"
 #include "list_sample_frag.h"
 #include "mask_frag.h"
 #include "once_early_frag.h"
 #include "once_frag.h"
+#include "pass_geom.h"
 #include "plain_frag.h"
+#include "touch_frag.h"
+#include "touch_vert.h"
 #include "tri_vert.h"
 
 #define S 64u /* the target's side */
@@ -25,6 +30,7 @@ static struct buf tris, mask, list;
 static VkImage shown; /* what the shaders write */
 static VkImageView shown_view;
 static VkDescriptorSet s0;
+static bool can_touch;
 
 static VkImage target(VkFormat f, uint32_t samples, VkImageUsageFlags use, VkImageView *v)
 {
@@ -42,18 +48,29 @@ static VkImage target(VkFormat f, uint32_t samples, VkImageUsageFlags use, VkIma
    return i;
 }
 
+/* 0, or 1 and more: 2 without depth clipping, 4 with a geometry shader */
+static unsigned conservative;
+
 static VkResult pipeline(const uint32_t *frag, size_t bytes, uint32_t samples, bool write_depth, VkPipeline *p)
 {
    const VkFormat color = VK_FORMAT_R8G8B8A8_UNORM;
    const VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
       .colorAttachmentCount = 1, .pColorAttachmentFormats = &color, .depthAttachmentFormat = VK_FORMAT_D32_SFLOAT};
-   const VkPipelineShaderStageCreateInfo st[2] = {
+   const bool touches = frag == touch_frag;
+   const VkPipelineShaderStageCreateInfo st[3] = {
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
-       .module = module(tri_vert, sizeof(tri_vert)), .pName = "main"},
+       .module = touches ? module(touch_vert, sizeof(touch_vert)) : module(tri_vert, sizeof(tri_vert)), .pName = "main"},
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-       .module = module(frag, bytes), .pName = "main"}};
+       .module = module(frag, bytes), .pName = "main"},
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_GEOMETRY_BIT,
+       .module = conservative & 4 ? module(pass_geom, sizeof(pass_geom)) : VK_NULL_HANDLE, .pName = "main"}};
+   const VkPipelineRasterizationDepthClipStateCreateInfoEXT clip = {
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT, .depthClipEnable = !(conservative & 2)};
+   const VkPipelineRasterizationConservativeStateCreateInfoEXT over = {
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT, &clip,
+      .conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT};
    return CreateGraphicsPipelines_(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
-      VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, .stageCount = 2, .pStages = st, .layout = layout,
+      VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, .stageCount = conservative & 4 ? 3 : 2, .pStages = st, .layout = layout,
       .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
       .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
@@ -61,7 +78,8 @@ static VkResult pipeline(const uint32_t *frag, size_t bytes, uint32_t samples, b
          .viewportCount = 1, .pViewports = &(VkViewport){0, 0, S, S, 0, 1},
          .scissorCount = 1, .pScissors = &(VkRect2D){{0, 0}, {S, S}}},
       .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
-         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1},
+         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, conservative & 1 ? &over : NULL, .lineWidth = 1,
+         .depthClampEnable = conservative != 0},
       .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = samples},
       .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){
@@ -242,6 +260,209 @@ static void test_once(void)
             once(samples, k & 1, k & 2);
 }
 
+/* ---- conservative rasterization ---------------------------------------- */
+
+struct plane { double x, y, c; }; /* what is linear on the screen */
+
+/* The triangle cut to what is drawn of it, in pixels. The reference: the same
+ * geometry in double precision, and no outline but a test of each pixel. */
+static int cut(const float (*v)[4], bool clip, double (*poly)[4])
+{
+   int n = 3;
+   for (int i = 0; i < 3; i++)
+      for (int k = 0; k < 4; k++)
+         poly[i][k] = v[i][k];
+   for (int k = 0; k < (clip ? 3 : 1); k++) {
+      double next[16][4];
+      int m = 0;
+      for (int i = 0; i < n; i++) {
+         const double *a = poly[i], *b = poly[(i + 1) % n];
+         const double da = k == 0 ? a[3] - 1e-6 : k == 1 ? a[2] : a[3] - a[2];
+         const double db = k == 0 ? b[3] - 1e-6 : k == 1 ? b[2] : b[3] - b[2];
+         if (da >= 0)
+            memcpy(next[m++], a, 32);
+         if ((da >= 0) != (db >= 0)) {
+            for (int j = 0; j < 4; j++)
+               next[m][j] = a[j] + (b[j] - a[j]) * da / (da - db);
+            m++;
+         }
+      }
+      n = m;
+      memcpy(poly, next, sizeof(double) * 4 * n);
+   }
+   for (int i = 0; i < n; i++) {
+      poly[i][0] = (poly[i][0] / poly[i][3] + 1) * S / 2;
+      poly[i][1] = (poly[i][1] / poly[i][3] + 1) * S / 2;
+   }
+   return n;
+}
+
+/* How far apart a polygon and the square round (x, y) with this half side are
+ * along the axis that parts them most: < 0 where they overlap. */
+static double apart(double (*p)[4], int n, double x, double y, double half)
+{
+   double most = -1e30;
+   for (int e = 0; e < n + 2; e++) {
+      double ax = e == n, ay = e == n + 1;
+      if (e < n) {
+         const double *a = p[e], *b = p[(e + 1) % n];
+         ax = b[1] - a[1], ay = a[0] - b[0];
+         const double l = hypot(ax, ay);
+         if (l < 1e-9)
+            continue;
+         ax /= l, ay /= l;
+      }
+      double lo = 1e30, hi = -1e30;
+      for (int i = 0; i < n; i++) {
+         const double d = p[i][0] * ax + p[i][1] * ay;
+         lo = fmin(lo, d), hi = fmax(hi, d);
+      }
+      const double c = x * ax + y * ay, r = half * (fabs(ax) + fabs(ay));
+      most = fmax(most, fmax(lo - (c + r), c - r - hi));
+   }
+   return most;
+}
+
+/* Triangles of many kinds: small, thin, along the axes, through the eye's plane,
+ * the depth range's ends and far beyond the target. */
+static void odd_triangle(float (*v)[4], unsigned kind)
+{
+   for (int i = 0; i < 3; i++) {
+      const float size = kind == 0 ? 0.08f : kind == 5 ? 60 : 1, w = kind == 3 || kind == 4 ? 0.2f + (rnd() % 1000) / 200.f : 1;
+      v[i][0] = ((rnd() % 20001) / 10000.f - 1) * size, v[i][1] = ((rnd() % 20001) / 10000.f - 1) * size;
+      v[i][2] = kind == 4 || kind == 6 ? (rnd() % 3000) / 1000.f - 1 : 0.1f + (rnd() % 800) / 1000.f, v[i][3] = 1;
+      if (kind == 0 && i)
+         v[i][0] += v[0][0] * 10, v[i][1] += v[0][1] * 10;
+      for (int k = 0; k < 4; k++)
+         v[i][k] *= w;
+   }
+   if (kind == 0)
+      v[0][0] *= 10, v[0][1] *= 10;
+   if (kind == 1) /* thin */
+      for (int k = 0; k < 2; k++)
+         v[2][k] = (v[0][k] + v[1][k]) / 2 + (rnd() % 100) / 4000.f;
+   if (kind == 2) { /* corners on pixels' corners and centres */
+      for (int i = 0; i < 3; i++)
+         for (int k = 0; k < 2; k++)
+            v[i][k] = roundf(v[i][k] * S) / S;
+      v[1][1] = v[0][1];
+   }
+   if (kind == 7) { /* a corner behind the eye */
+      const int i = rnd() % 3;
+      v[i][3] = -0.2f - (rnd() % 100) / 100.f, v[i][2] = -0.1f;
+   }
+}
+
+static uint32_t rounds = 60;
+
+static void touch(unsigned how)
+{
+   const bool clip = !(how & 2);
+   VkPipeline p;
+   const struct targets t = targets_of(1);
+   conservative = how;
+   const VkResult r = pipeline(touch_frag, sizeof(touch_frag), 1, true, &p);
+   conservative = 0;
+   OK(r);
+   unsigned touched = 0, missed = 0, more = 0, too_far = 0, twice = 0, wrong = 0, face = 0, by_kind[8] = {0};
+   for (uint32_t round = 0; round < rounds; round++) {
+      float (*v)[4] = (void *)tris.p;
+      for (uint32_t i = 0; i < 8; i++)
+         odd_triangle(v + 3 * i, i);
+      begin();
+      clear();
+      draw(&t, p, 0, 8, false);
+      finish();
+      for (uint32_t i = 0; i < 8; i++) {
+         double poly[16][4];
+         const int n = cut(v + 3 * i, clip, poly);
+         double area = 0;
+         for (int k = 0; k < n; k++)
+            area += poly[k][0] * poly[(k + 1) % n][1] - poly[k][1] * poly[(k + 1) % n][0];
+         if (n >= 3 && fabs(area) < 0.02)
+            continue; /* no area on the rasterizer's grid: may be left out */
+         /* the triangle's planes: (x y w)^-1 */
+         double m[3][3], c[3][3], det = 0;
+         for (int k = 0; k < 3; k++)
+            m[k][0] = v[3 * i + k][0], m[k][1] = v[3 * i + k][1], m[k][2] = v[3 * i + k][3];
+         for (int k = 0; k < 3; k++) {
+            const double *a = m[(k + 1) % 3], *b = m[(k + 2) % 3];
+            c[k][0] = a[1] * b[2] - a[2] * b[1], c[k][1] = a[2] * b[0] - a[0] * b[2], c[k][2] = a[0] * b[1] - a[1] * b[0];
+         }
+         for (int k = 0; k < 3; k++)
+            det += c[0][k] * m[0][k];
+         /* The rasterizer's grid is of 1/256 pixel: what the steepest plane does
+          * over two steps of it is no error. */
+         double steep = 0;
+         for (int k = 0; k < 3; k++)
+            steep += (fabs(c[k][0]) + fabs(c[k][1])) / fabs(det) * 2 / S * (2 / 256.0);
+         for (uint32_t px = 0; px < S * S; px++) {
+            const double x = px % S + 0.5, y = px / S + 0.5;
+            const double gap = n < 3 ? 1e9 : apart(poly, n, x, y, 0.5);
+            const uint32_t *o = list.p + (px * 8 + i) * 6, runs = (o[0] & 0xffff) + (o[0] >> 16);
+            twice += runs > 1;
+            if (gap < -1e-3) {
+               touched++;
+               missed += !runs;
+               by_kind[i] += !runs;
+            } else if (runs) {
+               more++;
+               too_far += gap > 0.5;
+            }
+            if (!runs || gap > 0)
+               continue;
+            face += (o[0] & 0xffff ? 1 : 0) != (det < 0); /* y goes down */
+            const double X = x / S * 2 - 1, Y = y / S * 2 - 1;
+            double q[3], over = 0, z = 0, a = 0, b = 0, most = 0;
+            for (int k = 0; k < 3; k++) {
+               q[k] = (c[k][0] * X + c[k][1] * Y + c[k][2]) / det;
+               over += q[k];
+               z += q[k] * v[3 * i + k][2];
+               most = fmax(most, fabs(q[k]));
+            }
+            if (over < 0.02 || most > 50)
+               continue; /* at the horizon */
+            a = (X * 0.5 + 1) / over, b = (Y - 2) / over;
+            const float *f = (const float *)o;
+            /* The depth is not clamped yet when the shader has it. */
+            const double e = 1e-3 * (1 + most) + steep, ea = (2e-3 * (1 + most / over) + steep / over * (3 + most / over)) / over;
+            wrong += fabs(f[1] - a) > ea || fabs(f[2] - b) > 2 * ea || fabs(f[4] - z) > e || fabs(f[5] - over) > e ||
+                     (i < 7 && fabs(f[3] - X) > 1e-3 * (1 + most / over) + steep / over * (1 + most / over));
+         }
+      }
+   }
+   printf("  %s%s: %u pixels touched, %u missed (by kind: %u %u %u %u %u %u %u %u), %u more drawn, %u of them half a pixel "
+          "off and more, %u twice, %u with wrong values, %u with the wrong side\n", clip ? "clipped" : "clamped",
+          how & 4 ? ", geometry shader" : "", touched, missed, by_kind[0], by_kind[1], by_kind[2], by_kind[3],
+          by_kind[4], by_kind[5], by_kind[6], by_kind[7], more, too_far, twice, wrong, face);
+   CHECK(touched > 50000, "too little drawn");
+   CHECK(!missed, "pixels missed");
+   CHECK(!too_far, "pixels drawn that are not near");
+   CHECK(!twice, "pixels drawn twice");
+   CHECK(!wrong, "values");
+   CHECK(!face, "side");
+}
+
+static void test_touch(void)
+{
+   if (getenv("TOUCH")) { /* one way of them: 1, 3, 5, and 4 without */
+      rounds = getenv("ROUNDS") ? (uint32_t)atoi(getenv("ROUNDS")) : 6;
+      touch(atoi(getenv("TOUCH")));
+      return;
+   }
+   if (!can_touch) {
+      puts("  no conservative rasterization");
+      return;
+   }
+   touch(1);
+   touch(3);
+   touch(5);
+   VkPipeline p;
+   conservative = 1;
+   CHECK(pipeline(touch_frag, sizeof(touch_frag), 4, true, &p) != VK_SUCCESS, "4 samples taken");
+   conservative = 0;
+}
+
 static void start(void)
 {
    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT il = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
@@ -253,7 +474,14 @@ static void start(void)
       puts("SKIP");
       exit(77);
    }
-   open_device(1, &(const char *){"VK_EXT_fragment_shader_interlock"});
+   VkExtensionProperties e[400];
+   uint32_t n = 400;
+   I(EnumerateDeviceExtensionProperties);
+   OK(EnumerateDeviceExtensionProperties(phys, NULL, &n, e));
+   for (uint32_t i = 0; i < n; i++)
+      can_touch |= !strcmp(e[i].extensionName, "VK_EXT_conservative_rasterization");
+   open_device(2 + can_touch, (const char *[]){"VK_EXT_fragment_shader_interlock", "VK_EXT_depth_clip_enable",
+                                              "VK_EXT_conservative_rasterization"});
    out = host_buffer(1u << 20);
    tris = host_buffer(N * 48);
    mask = host_buffer(S * S * 32 * 4);
@@ -280,7 +508,7 @@ static void start(void)
 
 int main(int argc, char **argv)
 {
-   static const struct test tests[] = {{"order", test_order}, {"once", test_once}};
+   static const struct test tests[] = {{"order", test_order}, {"once", test_once}, {"touch", test_touch}};
    setvbuf(stdout, NULL, _IONBF, 0);
    start();
    return run_tests(argc, argv, tests, sizeof(tests) / sizeof(tests[0]));

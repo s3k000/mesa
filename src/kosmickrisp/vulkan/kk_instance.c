@@ -164,6 +164,14 @@ kk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    static const char build_tag[] =
       "kk-pvg-win-" PACKAGE_VERSION "-" __DATE__ "-" __TIME__;
    _mesa_blake3_update(&ctx, build_tag, sizeof(build_tag));
+   /* This file's time alone stays when only others are built again, and then
+    * the shaders of the build before came from the disk. The DLL's header has
+    * the time it was linked at, 8 bytes behind the PE signature. */
+   extern const uint8_t __ImageBase[];
+   uint32_t pe, linked;
+   memcpy(&pe, __ImageBase + 0x3c, sizeof(pe));
+   memcpy(&linked, __ImageBase + pe + 8, sizeof(linked));
+   _mesa_blake3_update(&ctx, &linked, sizeof(linked));
    unsigned char sha[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&ctx, sha);
    memcpy(instance->driver_build_sha, sha, VK_UUID_SIZE);

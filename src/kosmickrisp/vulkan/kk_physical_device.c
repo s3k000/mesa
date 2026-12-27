@@ -297,6 +297,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
          KK_REMOTE || KK_METAL || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
+      .EXT_conservative_rasterization = KK_REMOTE && KK_AIR,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_fault = KK_REMOTE,
@@ -1139,6 +1140,17 @@ kk_get_device_properties(
       /* VK_KHR_robustness2 */
       .robustStorageBufferAccessSizeAlignment = KK_SSBO_BOUNDS_CHECK_ALIGNMENT,
       .robustUniformBufferAccessSizeAlignment = KK_MIN_UBO_ALIGNMENT,
+
+      /* VK_EXT_conservative_rasterization */
+      .primitiveOverestimationSize = 1.0f / 64.0f, /* kk_conservative.cl */
+      .maxExtraPrimitiveOverestimationSize = 0.0f,
+      .extraPrimitiveOverestimationSizeGranularity = 0.0f,
+      .primitiveUnderestimation = false,
+      .conservativePointAndLineRasterization = false,
+      .degenerateTrianglesRasterized = false,
+      .degenerateLinesRasterized = false,
+      .fullyCoveredFragmentShaderInputVariable = false,
+      .conservativeRasterizationPostDepthCoverage = false,
 
       /* VK_EXT_sample_locations */
       /* Metal does not support sample positions for single sample */
