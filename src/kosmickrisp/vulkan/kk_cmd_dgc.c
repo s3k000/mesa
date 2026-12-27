@@ -20,6 +20,7 @@
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
+#include "kk_dgc_layout.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
 #include "kk_shader.h"
@@ -46,8 +47,8 @@ static_assert(sizeof(struct kk_root_descriptor_table) % sizeof(uint32_t) == 0,
 static_assert(KK_DGC_BATCH * sizeof(struct kk_root_descriptor_table) <=
                  (2u << 20),
               "a batch is one piece of memory");
-static_assert(KK_MAX_PUSH_SIZE / sizeof(uint32_t) <= LIBKK_DGC_MAX_PUSH,
-              "every push constant may have a token of its own");
+static_assert(KK_MAX_PUSH_SIZE / sizeof(uint32_t) == LIBKK_DGC_MAX_PUSH,
+              "every push constant may come from a place of its own");
 static_assert(KK_MAX_ATTRIBS <= LIBKK_DGC_MAX_ATTRIBS &&
                  KK_MAX_VBUFS <= LIBKK_DGC_MAX_VBUFS,
               "vertex input fits");
@@ -175,15 +176,13 @@ kk_dgc_add_vertex_buffers(struct kk_cmd_buffer *cmd,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
    const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-   uint32_t src_el[KK_MAX_VBUFS];
+   uint32_t src_el[LIBKK_DGC_MAX_VBUFS];
+   const uint32_t bindings = kk_dgc_vertex_buffers(layout, src_el);
 
-   for (uint32_t i = 0; i < layout->n_vb_layouts; i++) {
-      const struct vk_indirect_command_vertex_layout *vb =
-         &layout->vb_layouts[i];
-      src_el[vb->binding] = vb->src_offset_B / 4;
+   u_foreach_bit(b, bindings) {
       info->strides[info->stride_count++] = (struct libkk_dgc_stride){
-         .src_el = src_el[vb->binding],
-         .dst_el = KK_DGC_ROOT_EL(draw.buffer_strides) + vb->binding,
+         .src_el = src_el[b],
+         .dst_el = KK_DGC_ROOT_EL(draw.buffer_strides) + b,
       };
    }
 
@@ -192,7 +191,7 @@ kk_dgc_add_vertex_buffers(struct kk_cmd_buffer *cmd,
    u_foreach_bit(a, vs->info.vs.attribs_read) {
       const struct vk_vertex_attribute_state *attr = &dyn->vi->attributes[a];
       if ((dyn->vi->attributes_valid & BITFIELD_BIT(a)) &&
-          (layout->vertex_bindings & BITFIELD_BIT(attr->binding))) {
+          (bindings & BITFIELD_BIT(attr->binding))) {
          info->attribs[info->attrib_count++] = (struct libkk_dgc_attrib){
             .src_el = src_el[attr->binding],
             .offset_B = attr->offset,
@@ -247,7 +246,8 @@ kk_dgc_prepare(struct kk_cmd_buffer *cmd, struct libkk_dgc_info *info,
       libkk_dgc_indices(cmd, kk_grid_1d(1024u * count), true,
                         info->stream + layout->index_src_offset_B, info->draws,
                         heap, info->stream_stride_el, info->first_sequence,
-                        layout->index_mode_is_dx);
+                        layout->index_mode_is_dx,
+                        cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable);
    }
 
    mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
@@ -384,16 +384,7 @@ kk_CmdExecuteGeneratedCommandsEXT(
       cmd->state.cond_render.enabled = false;
    }
 
-   for (uint32_t i = 0; i < layout->n_pc_layouts; i++) {
-      const struct vk_indirect_command_push_constant_layout *pc =
-         &layout->pc_layouts[i];
-      assert(info.push_count < LIBKK_DGC_MAX_PUSH);
-      info.push[info.push_count++] = (struct libkk_dgc_push){
-         .src_el = pc->src_offset_B / 4,
-         .dst_el = KK_DGC_ROOT_EL(push) + pc->dst_offset_B / 4,
-         .count_el = pc->size_B / 4,
-      };
-   }
+   info.push_count = kk_dgc_push_runs(layout, KK_DGC_ROOT_EL(push), info.push);
    if (layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_SI))
       info.sequence_index_dst_el =
          KK_DGC_ROOT_EL(push) + layout->si_layout.dst_offset_B / 4;

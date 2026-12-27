@@ -83,12 +83,14 @@ libkk_dgc_sequences(constant struct libkk_dgc_info *info)
 /*
  * Metal wants the address of an index buffer from the CPU. For a sequence
  * that brings its own the indices are copied to the heap, 32 bits wide, and
- * the draw is pointed at them. Its topology stays, so do its restarts.
+ * the draw is pointed at them. Its topology stays, and so do its restarts if
+ * it has them. Without, the largest index of 8 or 16 bits is a vertex.
  */
 KERNEL(1024)
 libkk_dgc_indices(global const uint32_t *stream, global uint32_t *draws,
                   global struct poly_heap *heap, uint32_t stream_stride_el,
-                  uint32_t first_sequence, uint32_t dxgi_formats)
+                  uint32_t first_sequence, uint32_t dxgi_formats,
+                  uint32_t restarts)
 {
    uint i = cl_group_id.x;
    uint tid = cl_local_id.x;
@@ -114,17 +116,9 @@ libkk_dgc_indices(global const uint32_t *stream, global uint32_t *draws,
 
    local uint out_offs;
    if (tid == 0) {
-      /* A draw the heap has no room for is dropped and gives its place back */
-      out_offs = LIBKK_DGC_NONE;
-      if (count < heap->size / 4) {
-         uint alloc_B = count * 4 + 16;
-         uint offs = atomic_fetch_add((volatile atomic_uint *)&heap->bottom,
-                                      alloc_B);
-         if (offs < heap->size && alloc_B < heap->size - offs)
-            out_offs = align(offs, 16);
-         else
-            atomic_fetch_sub((volatile atomic_uint *)&heap->bottom, alloc_B);
-      }
+      /* A draw the heap has no room for is dropped */
+      out_offs = count <= heap->size / 4 ? libkk_dgc_heap_take(heap, count * 4)
+                                         : LIBKK_DGC_NONE;
    }
    barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -147,7 +141,7 @@ libkk_dgc_indices(global const uint32_t *stream, global uint32_t *draws,
             index = ((global const uint16_t *)indices)[el];
          else
             index = ((global const uint8_t *)indices)[el];
-         if (index == restart)
+         if (restarts && index == restart)
             index = 0xffffffffu;
       }
       out[k] = index;
