@@ -465,6 +465,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    util_dynarray_clear(&cb->stamps);
    util_dynarray_clear(&cb->hoists);
    cb->hoist_jump = NULL;
+   cb->hoist_stamp_heap = 0;
    cb->extra_jumps = 0;
    cb->multi_slots = 0;
    cb->multi_waiting = 0;
@@ -910,6 +911,8 @@ static void
 hoist_flush(struct kosm_cmdbuf *cb)
 {
    struct kosm_s_jump *first = (void *)cb->hoist_jump;
+   const uint32_t stamp_heap = cb->hoist_stamp_heap;
+   cb->hoist_stamp_heap = 0;
    cb->hoist_jump = NULL;
    cb->multi_slots = 0;
    cb->multi_waiting = 0;
@@ -986,6 +989,13 @@ hoist_flush(struct kosm_cmdbuf *cb)
     * block was meant for the render encoder that follows it. */
    hoist_barrier(cb, KOSM_BARRIER_STAGES, MTL_STAGE_ALL, MTL_STAGE_ALL);
    s_word(cb, KOSM_OP_S_END_ENCODER, 0);
+   if (stamp_heap) {
+      struct kosm_s_timestamp *r = (void *)s_reserve(cb, sizeof(*r));
+      r->hdr =
+         KOSM_HDR(KOSM_OP_S_CB_TIMESTAMP, KOSM_WORDS(struct kosm_s_timestamp), 0);
+      r->heap = stamp_heap;
+      r->index = cb->hoist_stamp;
+   }
 
    struct kosm_s_jump *back = (void *)s_reserve(cb, sizeof(*back));
    util_dynarray_clear(&cb->hoists);
@@ -2335,6 +2345,37 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
    r->index_address = kosm_u64_make(index_addr);
    r->index_length = kosm_u64_make(index_buffer_length);
    r->indirect = kosm_u64_make(addr);
+}
+
+bool
+kosm_hoist_write_timestamp(mtl_render_encoder *encoder, mtl_counter_heap *heap,
+                           uint32_t index)
+{
+   struct kosm_cmdbuf *cb = ((struct kosm_encoder *)encoder)->cb;
+   struct kosm_counter_heap *ch = heap;
+   if (cb->encoder != encoder || !cb->hoist_jump || cb->failed ||
+       !util_dynarray_num_elements(&cb->hoists, struct kosm_hoist) || !ch ||
+       !ch->h.id || index >= ch->count)
+      return false;
+   cb->hoist_stamp_heap = ch->h.id;
+   cb->hoist_stamp = index;
+   rec_retain_obj(cb, ch);
+   return true;
+}
+
+void
+kosm_command_write_timestamp(mtl_command_buffer *command_buffer,
+                             mtl_counter_heap *heap, uint32_t index)
+{
+   struct kosm_cmdbuf *cb = command_buffer;
+   struct kosm_counter_heap *ch = heap;
+   if (!ch || !ch->h.id || index >= ch->count || cb->encoder)
+      return;
+   struct kosm_s_timestamp *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_CB_TIMESTAMP, KOSM_WORDS(struct kosm_s_timestamp), 0);
+   r->heap = ch->h.id;
+   r->index = index;
+   rec_retain_obj(cb, ch);
 }
 
 void

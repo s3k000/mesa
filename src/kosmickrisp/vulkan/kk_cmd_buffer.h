@@ -12,6 +12,7 @@
 
 #include "kk_descriptor_set.h"
 #include "kk_image.h"
+#include "kk_gpu_time.h"
 #include "kk_pass_profile.h"
 #include "kk_nir_lower_vbo.h"
 #include "kk_shader.h"
@@ -488,6 +489,7 @@ struct kk_cmd_buffer {
       unsigned starts, joins;
    } merge;
    struct kk_pass_profile *profile;
+   struct kk_gpu_time_cmd gpu_time;
    bool multi_draws;
    bool auto_draws;
    uint16_t small_draw_limit;

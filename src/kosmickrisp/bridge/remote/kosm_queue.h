@@ -46,6 +46,17 @@ uint32_t *kosm_compute_leave_pipeline(mtl_compute_encoder *encoder);
 void kosm_compute_put_pipeline(uint32_t *place,
                                mtl_compute_pipeline_state *state_handle);
 
+/* The time when all work before it in the command buffer is done, between two
+ * encoders. Only with kosm_device_has_timestamps. */
+void kosm_command_write_timestamp(mtl_command_buffer *command_buffer,
+                                  mtl_counter_heap *heap, uint32_t index);
+/* The time when the dispatches that run before the open render encoder are done.
+ * Just before it ends. False when there are none. */
+bool kosm_hoist_write_timestamp(mtl_render_encoder *encoder,
+                                mtl_counter_heap *heap, uint32_t index);
+/* Whether time stamps are the GPU's, and not the end of their commit */
+bool kosm_device_has_timestamps(mtl_device *device);
+
 /* Lets the helper see the records written so far. */
 void kosm_device_publish(mtl_device *device);
 void kosm_queue_submit_begin(mtl_command_queue *queue);

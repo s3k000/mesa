@@ -101,6 +101,7 @@ struct kk_rt_cut {
    uint32_t launch;    /* its number in kk_rt_table.h */
    uint32_t guess;     /* the shader's ID, or 0 to ask the GPU */
    uint32_t placed;    /* whose kernel is there, for kk_rt_cuts_committed */
+   uint32_t *shader;   /* kk_gpu_time_shader's, or NULL */
 };
 /* Cuts the command buffer. NULL without memory. */
 struct kk_rt_cut *kk_rt_cut_add(struct kk_cmd_buffer *cmd,

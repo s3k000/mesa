@@ -918,7 +918,8 @@ kk_rt_flush_state(struct kk_cmd_buffer *cmd, struct kk_rt_pipeline *pipeline,
 
 static void kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
                                  const struct kk_rt_sbt_region tables[4],
-                                 uint64_t tables_addr, uint64_t dims_addr);
+                                 uint64_t tables_addr, uint64_t dims_addr,
+                                 const uint32_t *size);
 
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdTraceRaysKHR(
@@ -949,7 +950,7 @@ kk_CmdTraceRaysKHR(
          kk_rt_copy_sbt_region(pHitShaderBindingTable),
          kk_rt_copy_sbt_region(pCallableShaderBindingTable),
       };
-      kk_rt_trace_indirect(cmd, tables, 0, dims_ptr.gpu);
+      kk_rt_trace_indirect(cmd, tables, 0, dims_ptr.gpu, dims);
       return;
    }
 
@@ -1044,15 +1045,19 @@ kk_CmdTraceRaysKHR(
       mtl_dispatch_threads(encoder, grid_size, local_size);
    }
 
+   const uint32_t size[3] = {width, height, depth};
+   kk_gpu_time_rays(cmd, NULL, size, pipeline->stage_count, false);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }
 
-/* The launch size is at dims_addr. The shader binding tables come from
- * tables, or from a VkTraceRaysIndirectCommand2KHR at tables_addr. */
+/* The launch size is at dims_addr, and in size if the driver knows it, else that
+ * is NULL. The shader binding tables come from tables, or from a
+ * VkTraceRaysIndirectCommand2KHR at tables_addr. */
 static void
 kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
                      const struct kk_rt_sbt_region tables[4],
-                     uint64_t tables_addr, uint64_t dims_addr)
+                     uint64_t tables_addr, uint64_t dims_addr,
+                     const uint32_t *size)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
@@ -1152,6 +1157,11 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    /* The kernel of all shaders is not there yet: the commands are cut behind
     * the step, which says whose kernel the launch needs. */
    const bool open = pipeline->split && !set.whole;
+   /* An open one's is taken over in commit_cuts. */
+   uint64_t shader_addr = 0;
+   uint32_t *shader =
+      pipeline->split ? kk_gpu_time_shader(cmd, &shader_addr) : NULL;
+   prep_args.found_addr = shader_addr;
    struct kk_ptr found = {0};
    if (open) {
       found = kk_pool_alloc(cmd, sizeof(uint32_t), 16u);
@@ -1183,6 +1193,7 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
+      cut->shader = shader;
       encoder = cs_get_compute(cmd);
    } else {
       mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
@@ -1213,6 +1224,7 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    mtl_dispatch_threadgroups_with_indirect_buffer(encoder, dispatch_out.gpu,
                                                   local_size);
 
+   kk_gpu_time_rays(cmd, shader, size, pipeline->stage_count, false);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }
 
@@ -1236,7 +1248,7 @@ kk_CmdTraceRaysIndirectKHR(
       kk_rt_copy_sbt_region(pHitShaderBindingTable),
       kk_rt_copy_sbt_region(pCallableShaderBindingTable),
    };
-   kk_rt_trace_indirect(cmd, tables, 0u, indirectDeviceAddress);
+   kk_rt_trace_indirect(cmd, tables, 0u, indirectDeviceAddress, NULL);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1250,5 +1262,6 @@ kk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
 
    kk_rt_trace_indirect(
       cmd, NULL, indirectDeviceAddress,
-      indirectDeviceAddress + offsetof(VkTraceRaysIndirectCommand2KHR, width));
+      indirectDeviceAddress + offsetof(VkTraceRaysIndirectCommand2KHR, width),
+      NULL);
 }

@@ -43,6 +43,18 @@ struct kk_queue {
       struct kk_pass_counts counts;
       struct kk_buffer_trace *trace;
    } profile;
+   /* kk_gpu_time.h */
+   struct kk_gpu_time_queue {
+      uint32_t id;
+      struct kk_gpu_time_block *oldest, *newest, *uncommitted;
+      bool gap; /* what is submitted next does not follow the last block */
+      uint32_t copying; /* so many of the oldest are copied to memory, by */
+      uint64_t copy;    /* this commit */
+      uint64_t latest, latest_fragment; /* ticks: what is read is done */
+      uint64_t all, idle, answer, frames, stamps, missing, again;
+      uint64_t printed_ms;
+      struct hash_table *sums;
+   } gpu_time;
 #endif
 };
 

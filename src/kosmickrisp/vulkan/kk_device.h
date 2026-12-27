@@ -93,6 +93,13 @@ struct kk_device {
    struct kk_mtl_archive *mtl_archive;
 #endif
 
+   /* kk_gpu_time.h */
+   struct {
+      simple_mtx_t lock;
+      struct kk_gpu_time_block *free;
+      unsigned blocks;
+   } gpu_time;
+
    /* Dispatch table exposed to the user. Required since we need to record all
     * commands due to Metal limitations */
    struct vk_device_dispatch_table exposed_dispatch_table;

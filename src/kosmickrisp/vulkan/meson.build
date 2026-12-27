@@ -135,6 +135,7 @@ kk_files = files(
   'kk_physical_device.h',
   'kk_physical_device.c',
   'kk_query_pool.h',
+  'kk_gpu_time.c',
   'kk_query_pool.c',
   'kk_query_table.h',
   'kk_query_table.c',

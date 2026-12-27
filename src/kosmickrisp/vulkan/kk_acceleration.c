@@ -3442,6 +3442,10 @@ out:
       free(plans);
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
+   kk_gpu_time_work(cmd, "builds of %s level structures",
+                    infos[0].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+                       ? "top"
+                       : "bottom");
 }
 
 /* ------------------------------------------------------------------------

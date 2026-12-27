@@ -479,6 +479,8 @@ struct kosm_cmdbuf {
    uint32_t hoist_table;        /* the stream's table at the jump, and */
    uint64_t hoist_addr[3];      /* what its bindings 0 to 2 were told there */
    uint32_t hoist_addr_sent;    /* a bit for each that was */
+   uint32_t hoist_stamp_heap;   /* a time stamp behind the block, or 0 */
+   uint32_t hoist_stamp;
    /* The encoder of kosm_prep_begin, and where it writes: the layer of the
     * block, the first layer open to new draws, the pipeline, and what binding 0
     * is instead of the table's, or 0. */

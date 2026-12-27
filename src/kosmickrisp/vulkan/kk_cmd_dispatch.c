@@ -126,6 +126,11 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
       mtl_dispatch_threads(encoder, grid_size, local_size);
    }
 
+   kk_gpu_time_work(cmd, "dispatch %08x, %ux%ux%u",
+                    *(const uint32_t *)cs->vk.pipeline.cache_key,
+                    (unsigned)(groupCountX * local_size.x),
+                    (unsigned)(groupCountY * local_size.y),
+                    (unsigned)(groupCountZ * local_size.z));
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }
 
@@ -167,5 +172,7 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
          encoder, pInfo->addressRange.address, local_size);
    }
 
+   kk_gpu_time_work(cmd, "dispatch %08x, indirect",
+                    *(const uint32_t *)cs->vk.pipeline.cache_key);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }

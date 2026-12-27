@@ -6,6 +6,7 @@
  * regions and the caps the helper wrote into the device page.
  */
 #include "kosm_guest.h"
+#include "kosm_queue.h"
 
 #include "c11/threads.h"
 
@@ -1726,6 +1727,12 @@ mtl_device_get_gpu_timestamp(mtl_device *device)
       return kosm_mul_div_u64(ts, 1000000000ull, ts_freq,
                               ts_freq < 1000000000ull);
    return ts;
+}
+
+bool
+kosm_device_has_timestamps(mtl_device *device)
+{
+   return ((const struct kosm_device *)device)->hw_timestamps;
 }
 
 static void

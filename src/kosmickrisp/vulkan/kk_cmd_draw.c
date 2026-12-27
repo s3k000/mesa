@@ -2498,6 +2498,7 @@ static void
 kk_dispatch_draw(struct kk_cmd_buffer *cmd, struct kk_draw_data data)
 {
    mtl_render_encoder *enc = cs_get_render(cmd);
+   cmd->gpu_time.draws++;
 
    if (kk_grid_is_indirect(data.grid)) {
       if (data.index.el_size_B) {
