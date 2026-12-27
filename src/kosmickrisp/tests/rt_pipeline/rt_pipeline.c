@@ -4096,23 +4096,31 @@ run_many_boxes(const struct ctx *c, const struct accel *tlas)
 {
    struct small_pipe p =
       small_pipe_create(c, tlas, "many.rgen.spv", NULL, NULL, 1);
-   VkShaderModule m[4] = {load_shader(c, "proc_aabb.rgen.spv"),
-                          load_shader(c, "proc_aabb.rint.spv"),
-                          load_shader(c, "proc_aabb.rahit.spv"),
-                          load_shader(c, "proc_aabb.rchit.spv")};
-   VkPipelineShaderStageCreateInfo stages[1 + 8 + 20 + 20];
+   VkShaderModule m[3] = {load_shader(c, "many.rgen.spv"),
+                          load_shader(c, "many_box.rint.spv"),
+                          load_shader(c, "many_box.rahit.spv")};
+   VkPipelineShaderStageCreateInfo stages[1 + 8 + 20];
    VkRayTracingShaderGroupCreateInfoKHR groups[1 + 20];
+   static const VkSpecializationMapEntry entry = {0, 0, 4};
+   uint32_t ids[20];
+   VkSpecializationInfo specs[20];
+   for (uint32_t i = 0; i < 20; i++) {
+      ids[i] = i;
+      specs[i] = (VkSpecializationInfo){1, &entry, 4, &ids[i]};
+   }
    uint32_t n = 0;
    stages[n++] = stage_ci(VK_SHADER_STAGE_RAYGEN_BIT_KHR, m[0]);
-   for (uint32_t i = 0; i < 8; i++)
-      stages[n++] = stage_ci(VK_SHADER_STAGE_INTERSECTION_BIT_KHR, m[1]);
-   for (uint32_t i = 0; i < 20; i++)
-      stages[n++] = stage_ci(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, m[2]);
-   for (uint32_t i = 0; i < 20; i++)
-      stages[n++] = stage_ci(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, m[3]);
+   for (uint32_t i = 0; i < 8; i++) {
+      stages[n] = stage_ci(VK_SHADER_STAGE_INTERSECTION_BIT_KHR, m[1]);
+      stages[n++].pSpecializationInfo = &specs[i];
+   }
+   for (uint32_t i = 0; i < 20; i++) {
+      stages[n] = stage_ci(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, m[2]);
+      stages[n++].pSpecializationInfo = &specs[i];
+   }
    groups[0] = group_general(0);
    for (uint32_t i = 0; i < 20; i++)
-      groups[i + 1] = group_proc_hit(29 + i, 9 + i, 1 + i % 8);
+      groups[i + 1] = group_proc_hit(VK_SHADER_UNUSED_KHR, 9 + i, 1 + i % 8);
    VkPipeline pipe;
    const double start = seconds();
    VK_CHECK(c->create_rt_pipelines(
@@ -4128,12 +4136,30 @@ run_many_boxes(const struct ctx *c, const struct accel *tlas)
       },
       NULL, &pipe));
    const double took = seconds() - start;
-   printf("8 intersection, 20 any-hit, 20 closest-hit shaders: %.2f s\n", took);
+   printf("8 intersection, 20 any-hit shaders: %.2f s\n", took);
    CHECK(took < 20.0, "boxes: %.1f s for one pipeline", took);
    vkDestroyPipeline(c->dev, pipe, NULL);
-   for (uint32_t i = 0; i < 4; i++)
+   for (uint32_t i = 0; i < 3; i++)
       vkDestroyShaderModule(c->dev, m[i], NULL);
    small_pipe_destroy(c, &p);
+}
+
+/* Makes and drops the same pipeline over and over, for a look at the memory of
+ * whoever compiles it; not one of the cases that run.sh runs. */
+static void
+case_churn(const struct ctx *c, uint32_t rounds)
+{
+   struct accel empty = build_tlas(c, 0, NULL);
+   const double start = seconds();
+   for (uint32_t i = 0; i < rounds; i++) {
+      struct small_pipe p =
+         small_pipe_create(c, &empty, "many.rgen.spv", "many.rmiss.spv",
+                           "ignore_all.rahit.spv", 1);
+      small_pipe_run(c, &p, 1, 1, 1);
+      small_pipe_destroy(c, &p);
+   }
+   printf("%u pipelines in %.1f s\n", rounds, seconds() - start);
+   as_destroy(c, &empty);
 }
 
 static void
@@ -4471,6 +4497,8 @@ main(int argc, char **argv)
       case_watertightness(&c);
    else if (strcmp(argv[1], "limits") == 0)
       case_limits(&c, argc > 2 ? argv[2] : NULL);
+   else if (strcmp(argv[1], "churn") == 0)
+      case_churn(&c, argc > 2 ? (uint32_t)atoi(argv[2]) : 1000);
    else if (strcmp(argv[1], "many") == 0)
       case_many(&c);
    else if (strcmp(argv[1], "incoming-flags") == 0)

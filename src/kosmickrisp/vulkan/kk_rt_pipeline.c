@@ -17,6 +17,9 @@
 #include "kosmickrisp/compiler/nir_to_msl.h"
 
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_serialize.h"
+#include "util/hash_table.h"
+#include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 
@@ -33,6 +36,7 @@ kk_rt_device_init(struct kk_device *dev)
    dev->rt.indirect_prep = NULL;
    dev->rt.indirect_prep_tried = false;
    dev->rt.next_shader_id = KK_RT_SHADER_ID_FIRST - 1u;
+   dev->rt.shaders = NULL;
    dev->rt.next_pipeline_cookie = 0u;
 }
 
@@ -44,7 +48,75 @@ kk_rt_device_finish(struct kk_device *dev)
       dev->rt.indirect_prep = NULL;
    }
    dev->rt.indirect_prep_tried = false;
+   _mesa_hash_table_destroy(dev->rt.shaders, NULL); /* and its contents */
    simple_mtx_destroy(&dev->rt.lock);
+}
+
+static uint32_t
+known_shader_hash(const void *key)
+{
+   return *(const uint32_t *)key;
+}
+
+static bool
+known_shader_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(((struct kk_rt_known_shader *)0)->key)) == 0;
+}
+
+/* Finds the shader by what it does, or gives it the next ID. */
+static struct kk_rt_known_shader *
+kk_rt_know_shader(struct kk_device *dev, const nir_shader *nir,
+                  const struct vk_pipeline_robustness_state *rs)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true);
+   /* Its descriptors are lowered by these later. */
+   const uint32_t robustness[] = {
+      rs->storage_buffers, rs->uniform_buffers, rs->vertex_inputs, rs->images,
+      rs->null_storage_buffer_descriptor, rs->null_uniform_buffer_descriptor};
+   blob_write_bytes(&blob, robustness, sizeof(robustness));
+   uint8_t key[32];
+   const bool whole = !blob.out_of_memory;
+   if (whole)
+      _mesa_blake3_compute(blob.data, blob.size, key);
+   blob_finish(&blob);
+   if (!whole)
+      return NULL;
+
+   struct kk_rt_known_shader *known = NULL;
+   simple_mtx_lock(&dev->rt.lock);
+   if (!dev->rt.shaders)
+      dev->rt.shaders = _mesa_hash_table_create(NULL, known_shader_hash,
+                                                known_shader_equal);
+   if (dev->rt.shaders) {
+      struct hash_entry *e = _mesa_hash_table_search(dev->rt.shaders, key);
+      if (e) {
+         known = e->data;
+      } else if ((known = rzalloc(dev->rt.shaders, struct kk_rt_known_shader))) {
+         memcpy(known->key, key, sizeof(key));
+         known->id = p_atomic_inc_return(&dev->rt.next_shader_id);
+         _mesa_hash_table_insert(dev->rt.shaders, known->key, known);
+      }
+   }
+   simple_mtx_unlock(&dev->rt.lock);
+   return known;
+}
+
+uint32_t
+kk_rt_resume_ids(struct kk_device *dev, struct kk_rt_known_shader *known,
+                 uint32_t count)
+{
+   simple_mtx_lock(&dev->rt.lock);
+   if (known->resume_count != count) {
+      known->first_resume_id =
+         p_atomic_add_return(&dev->rt.next_shader_id, count) - count + 1u;
+      known->resume_count = count;
+   }
+   const uint32_t first = known->first_resume_id;
+   simple_mtx_unlock(&dev->rt.lock);
+   return first;
 }
 
 static mtl_compute_pipeline_state *
@@ -196,7 +268,10 @@ kk_rt_init_stages(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
 
       dst->nir = nir;
       dst->stage = nir->info.stage;
-      dst->shader_id = p_atomic_inc_return(&dev->rt.next_shader_id);
+      dst->known = kk_rt_know_shader(dev, nir, &dst->robustness);
+      if (!dst->known)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      dst->shader_id = dst->known->id;
 
       if (pipeline->is_library &&
           dst->stage != MESA_SHADER_ANY_HIT &&
@@ -215,6 +290,7 @@ kk_rt_init_stages(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
 
             dst->stage = src->stage;
             dst->shader_id = src->shader_id;
+            dst->known = src->known;
             dst->stack_size = src->stack_size;
             dst->robustness = src->robustness;
             if (src->nir) {

@@ -44,7 +44,7 @@ shaders_for_case() {
         watertightness)
             echo "watertight.rgen watertight.rmiss watertight.rchit watertight.rahit" ;;
         many)
-            echo "many.rgen many.rmiss proc_aabb.rgen proc_aabb.rint proc_aabb.rahit proc_aabb.rchit" ;;
+            echo "many.rgen many.rmiss many_box.rint many_box.rahit" ;;
         limits)
             echo "limit_deep.rgen limit_deep.rmiss limit_narrow.rgen watertight.rgen watertight.rmiss ignore_all.rahit" ;;
         incoming-flags)
