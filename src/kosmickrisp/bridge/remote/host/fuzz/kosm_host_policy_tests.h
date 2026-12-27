@@ -55,7 +55,7 @@ po_bits(bool rt, bool mesh)
    for (uint32_t i = 0; i < sizeof(struct kosm_rt_caps); i++)
       if (line[i])
          fail("policy: kosm_rt_caps without ray tracing");
-   if (caps->features2 || H->rt.bytes || H->as2_empty)
+   if ((caps->features2 & RT_FEATURES2) || H->rt.bytes || H->as2_empty)
       fail("policy: something of ray tracing is left");
 }
 

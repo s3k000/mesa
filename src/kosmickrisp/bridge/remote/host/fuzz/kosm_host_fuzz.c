@@ -1643,7 +1643,10 @@ test_as_storage(struct kh_ctx *c, uint32_t id, uint32_t shape, uint32_t serial)
    return v[31].value;
 }
 
-/* features2 and what goes with it, against the device's own word. */
+/* The bits of features2 that speak of ray tracing. */
+#define RT_FEATURES2 (KOSM_FEATURE2_RT_V2 | KOSM_FEATURE2_RT_RENDER)
+
+/* They and what goes with them, against the device's own word. */
 static void
 test_rt_caps(void)
 {
@@ -1651,7 +1654,7 @@ test_rt_caps(void)
    const bool render = ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsRaytracingFromRender"));
    const uint64_t work = H->dp->caps.recommended_working_set;
    const struct kosm_rt_caps *rt = (const void *)((const uint8_t *)H->dp + KOSM_RT_CAPS_OFFSET);
-   if (H->dp->caps.features2 != (KOSM_FEATURE2_RT_V2 | (render ? KOSM_FEATURE2_RT_RENDER : 0)))
+   if ((H->dp->caps.features2 & RT_FEATURES2) != (KOSM_FEATURE2_RT_V2 | (render ? KOSM_FEATURE2_RT_RENDER : 0)))
       fail("features2 is not RT_V2 and, where Metal has it, RT_RENDER");
    if (rt->bytes != sizeof(*rt) || rt->flags || rt->max_geometries != KOSM_AS2_GEOMETRIES_MOST ||
        rt->max_instances != KOSM_AS2_INSTANCES_MOST || rt->max_primitives != KOSM_AS2_PRIMITIVES_MOST ||

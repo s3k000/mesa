@@ -172,6 +172,7 @@ test_ready(void)
    start_helper(false);
    if (!(H->dp->caps.features2 & KOSM_FEATURE2_PIPELINE_READY))
       fail("ready: no bit");
+   test_rt_caps(); /* the other bits beside it */
    const uint32_t open = ++ry_serial;
    struct kh_ctx *c = ctx_open_at(RY_CTX, RY_GPA, open, 256u << 10);
 

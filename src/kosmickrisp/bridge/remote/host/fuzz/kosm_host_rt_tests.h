@@ -2108,7 +2108,7 @@ rt_v2_off(void)
       fail("rt-v2 off: version 1 is offered");
    const uint8_t *line = (const uint8_t *)H->dp + KOSM_RT_CAPS_OFFSET;
    for (uint32_t i = 0; i < sizeof(struct kosm_rt_caps); i++)
-      if (line[i] || H->dp->caps.features2)
+      if (line[i] || (H->dp->caps.features2 & RT_FEATURES2))
          fail("rt-v2 off: something is offered");
    const uint8_t words[][2] = {{KOSM_OP_QUERY_AS_SIZES2, KOSM_WORDS(struct kosm_query_as_sizes2)},
                                {KOSM_OP_CREATE_AS2, KOSM_WORDS(struct kosm_create_as2)},
