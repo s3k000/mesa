@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 enum { TRIES = 8, SEEN = 256, MAGIC = 0x4b4b5254 };
-struct args { uint64_t dims, out, cond; uint32_t max_groups, local, cond_on, cond_inv; uint64_t tables, params; uint32_t per_slot, pad; uint64_t record, seen; uint32_t tries[TRIES]; };
+struct args { uint64_t dims, out, cond; uint32_t max_groups, local, cond_on, cond_inv; uint64_t tables, params; uint32_t per_slot, pad; uint64_t record, seen; uint32_t tries[TRIES]; uint64_t found; };
 struct seen { uint32_t is_new, pad[15], ids[SEEN]; };
 extern void main_entrypoint(void *);
 void tick(void) {}
@@ -27,6 +27,7 @@ int main(void) {
       for (int i = 0, k = rnd(TRIES + 1); i < k; i++) a.tries[i] = rnd(7) ? ids[1 + rnd(9)] : 0; // twice the same one, and gaps, too
       const int by_table = !rnd(3), none = !rnd(12), learn = rnd(5) != 0; const uint64_t at = none ? 0 : (uintptr_t)record;
       if (by_table) { memset(tables, 0, sizeof tables); tables[0] = at; tables[1] = 32; a.tables = (uintptr_t)tables; a.params = (uintptr_t)params; a.record = rnd(2) ? 0 : 0xdead0000; } else a.record = at;
+      static uint32_t answer[3]; const int ask = rnd(2); answer[0] = answer[1] = answer[2] = 0; a.found = ask ? (uintptr_t)&answer[1] : 0;
       a.seen = learn ? (uintptr_t)&seen : 0; seen.is_new = 0; const uint32_t id = !none && record[0] == MAGIC ? record[1] : 0, old = seen.ids[id % SEEN]; memset(out, 0xee, sizeof out);
       main_entrypoint(&a);
       const uint64_t limit = (uint64_t)a.max_groups * 32; unsigned __int128 all = (unsigned __int128)dims[0] * dims[1] * dims[2]; const uint32_t threads = all < limit ? all : limit, go = !a.cond_on || (cond != 0) != a.cond_inv, groups = go ? (threads + 31) / 32 : 0;
@@ -34,6 +35,7 @@ int main(void) {
       int ok = 1; for (int i = 0; i <= TRIES; i++) { const uint32_t *c = out + 3 + 3 * i, g = i == want ? groups : 0; ok &= c[0] == g && c[1] == (g != 0) && c[2] == (g != 0); }
       ok &= out[2] == 0xeeeeeeee && out[3 * (TRIES + 2)] == 0xeeeeeeee; // nothing beside them
       ok &= seen.is_new == (learn && id && old != id) && (!learn || !id || seen.ids[id % SEEN] == id);
+      ok &= !answer[0] && !answer[2] && answer[1] == (!ask ? 0 : id ? id : 0xffffffff);
       if (!ok && bad++ < 4) printf("case %d: id %x want %d groups %u, got %u %u %u, new %u\n", n, id, want, groups, out[3], out[6], out[9], seen.is_new);
       if (!groups) empty++; else if (want) small++; else whole++; }
    printf("%u to a small kernel, %u to the one of all, %u empty\n%s\n", small, whole, empty, bad ? "BAD" : "OK"); return bad != 0; }

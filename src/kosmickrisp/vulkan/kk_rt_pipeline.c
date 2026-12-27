@@ -16,6 +16,9 @@
 #include "kk_shader.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE
+#include "kosmickrisp/bridge/remote/kosm_queue.h"
+#endif
 #include "kosmickrisp/compiler/nir_to_msl.h"
 
 #include "compiler/nir/nir.h"
@@ -1058,7 +1061,8 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
 
    /* The kernels of a pipeline that is split, tries first */
    struct kk_rt_kernel_set set = {0};
-   if (pipeline->split && !kk_rt_split_kernels(pipeline->split, &set)) {
+   if (pipeline->split &&
+       !kk_rt_split_kernels(pipeline->split, !cmd->simultaneous_use, &set)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
@@ -1128,6 +1132,16 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .seen_addr = set.seen_addr,
    };
    typed_memcpy(prep_args.tries, set.tries, KK_RT_TRIES);
+   /* The kernel of all shaders is not there yet: the commands are cut behind
+    * the step, which says whose kernel the launch needs. */
+   const bool open = pipeline->split && !set.whole;
+   struct kk_ptr found = {0};
+   if (open) {
+      found = kk_pool_alloc(cmd, sizeof(uint32_t), 16u);
+      if (unlikely(!found.gpu))
+         return;
+      prep_args.found_addr = found.gpu;
+   }
    struct kk_ptr prep_ptr =
       kk_pool_upload(cmd, &prep_args, sizeof(prep_args), 16u);
    if (unlikely(!prep_ptr.gpu))
@@ -1143,9 +1157,19 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    kk_cmd_bind_root_to_argument_table(cmd, prep_ptr.gpu);
    mtl_compute_set_pipeline_state(encoder, prep_pso);
    mtl_dispatch_threads(encoder, one, one);
-   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH,
-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   struct kk_rt_cut *cut = NULL;
+   if (open) {
+      cut = kk_rt_cut_add(cmd, pipeline->split, found.cpu);
+      if (!cut) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      encoder = cs_get_compute(cmd);
+   } else {
+      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
 
    if (!kk_rt_flush_state(cmd, pipeline, params_ptr.gpu, encoder))
       return;
@@ -1161,7 +1185,11 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
          dispatch_out.gpu + (1u + i) * sizeof(VkDispatchIndirectCommand),
          local_size);
    }
-   if (pipeline->split)
+#if KK_REMOTE
+   if (cut)
+      cut->place = kosm_compute_leave_pipeline(encoder);
+#endif
+   if (set.whole)
       mtl_compute_set_pipeline_state(encoder, set.whole);
    mtl_dispatch_threadgroups_with_indirect_buffer(encoder, dispatch_out.gpu,
                                                   local_size);

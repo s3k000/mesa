@@ -1468,6 +1468,38 @@ mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
    cb->pipeline = p->h.id;
 }
 
+uint32_t *
+kosm_compute_leave_pipeline(mtl_compute_encoder *encoder)
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   uint32_t *place = s_reserve(cb, 8); /* the longer of the two forms */
+   cb->pipeline = 0;
+   if (cb->failed || !cb->at)
+      return NULL;
+   /* The helper refuses this one, should nothing come here. */
+   place[0] = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 2, 0);
+   place[1] = 0;
+   return place;
+}
+
+void
+kosm_compute_put_pipeline(uint32_t *place,
+                          mtl_compute_pipeline_state *state_handle)
+{
+   const struct kosm_named *p = state_handle;
+   if (!place)
+      return;
+   /* As s_object writes them. The commands are not committed yet, or were run
+    * whole before, so nobody reads this now. */
+   if (p->h.id < 0x10000) {
+      place[0] = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 1, p->h.id);
+      place[1] = KOSM_HDR(KOSM_OP_PAD, 1, 0);
+   } else {
+      place[0] = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 2, 0);
+      place[1] = p->h.id;
+   }
+}
+
 void
 mtl_compute_set_argument_table(mtl_compute_encoder *encoder,
                                mtl_argument_table *table)

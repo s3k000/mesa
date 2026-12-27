@@ -18,6 +18,7 @@
 #include "kk_format.h"
 #include "kk_image_view.h"
 #include "kk_physical_device.h"
+#include "kk_rt_split.h"
 #include "kk_rt_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -289,6 +290,27 @@ end_recording(struct kk_cmd_buffer *cmd)
    cmd->metal.allocator = NULL;
 }
 
+mtl_command_buffer *
+kk_cmd_buffer_cut(struct kk_cmd_buffer *cmd)
+{
+   mtl_command_buffer *next = kk_cmd_pool_get_cmd_buf(kk_cmd_buffer_pool(cmd));
+   if (!next)
+      return NULL;
+   mtl_command_buffer *before = cmd->metal.cmd_buf;
+   cs_end(cmd);
+   mtl_end_command_buffer(before);
+   cmd->metal.cmd_buf = next;
+   if (cmd->vk.base.object_name)
+      mtl_command_buffer_set_label(next, cmd->vk.base.object_name);
+   mtl_begin_command_buffer(next, cmd->metal.allocator);
+
+   /* The next encoder waits for all work on the queue. */
+   const enum mtl_stages all = kk_enabled_stages(kk_cmd_buffer_device(cmd));
+   cmd->barrier.pending.after = all;
+   cmd->barrier.pending.before = all;
+   return before;
+}
+
 static void
 kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 {
@@ -314,6 +336,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->large_bos);
 #if KK_RAY_QUERY
 #if KK_AIR
+   kk_rt_cuts_forget(cmd, true);
    kk_rt_tables_forget_cmd(cmd, true);
 #endif
    kk_as_cmd_forget(cmd);
@@ -380,6 +403,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->as_ops = UTIL_DYNARRAY_INIT;
    cmd->rt_copies = UTIL_DYNARRAY_INIT;
    cmd->rt_launches = UTIL_DYNARRAY_INIT;
+   cmd->rt_cuts = UTIL_DYNARRAY_INIT;
    cmd->as_roots = UTIL_DYNARRAY_INIT;
 #endif
 
@@ -409,6 +433,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
 #if KK_RAY_QUERY
    kk_as_cmd_forget(cmd);
 #if KK_AIR
+   kk_rt_cuts_forget(cmd, false);
    kk_rt_tables_forget_cmd(cmd, false);
 #endif
 #endif

@@ -417,6 +417,8 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * a texture for residency codes that must not be asked, as they can use any wrong
  * address or never end. GUESTHOUSE_KOSM_TILES=0 at the helper turns tiles off. */
 #define KOSM_FEATURE2_TILES            (1u << 2)
+/* CREATE_COMPUTE_PIPELINE with KOSM_CP_TELL */
+#define KOSM_FEATURE2_PIPELINE_READY   (1u << 3)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */

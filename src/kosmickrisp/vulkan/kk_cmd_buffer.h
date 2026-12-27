@@ -430,6 +430,8 @@ struct kk_cmd_buffer {
    uint64_t as_dir;
    /* struct kk_rt_copy and struct kk_rt_launch, see kk_rt_table.h */
    struct util_dynarray rt_copies, rt_launches;
+   /* struct kk_rt_cut, see kk_rt_split.h */
+   struct util_dynarray rt_cuts;
 #endif
 
    /* Retained push descriptor buffers across soft resets (0=gfx, 1=cs, 2=rt). */
@@ -633,6 +635,10 @@ kk_compile_depth_stencil_state(struct kk_device *device,
 
 void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
+
+/* Goes on in another Metal command buffer, after all work so far. Returns the
+ * one before, which has to be committed first, or NULL without memory. */
+mtl_command_buffer *kk_cmd_buffer_cut(struct kk_cmd_buffer *cmd);
 
 struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size,
                             uint32_t alignment);

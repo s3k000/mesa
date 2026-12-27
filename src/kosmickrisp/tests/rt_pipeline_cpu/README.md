@@ -9,3 +9,5 @@ Metal's compiler or a GPU make of a kernel.
 
 With a driver that has `KK_KOSM_RT_SPLIT` it also checks the kernels for one ray generation shader each against the kernel of all, that a grown pipeline
 makes only the kernels that changed, and the step before a launch that chooses among them (`step.c`), on the code that the driver made for it.
+
+`shape` can also submit what it records (`RECORD=1 SUBMIT=1`), for a helper that gives a GPU nothing.

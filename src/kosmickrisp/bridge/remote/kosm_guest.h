@@ -265,6 +265,7 @@ struct kosm_named {
    struct kosm_device *dev;
    struct kosm_hobj h;
    bool multi_draw;
+   uint32_t serial; /* of a compute pipeline that the helper tells of, or 0 */
 };
 
 struct kosm_counter_heap {

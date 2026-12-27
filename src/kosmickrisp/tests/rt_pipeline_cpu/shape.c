@@ -4,7 +4,9 @@
 // makes one ray tracing pipeline and submits nothing: shape DEPTH STAGE...   the driver writes its library (KK_KOSM_RT_DUMP)
 // --: another pipeline of the same program from here on
 // STAGE: FILE.spv[:SEED] with rgen, rmiss, rchit, rahit, rint, rcall before .spv. Groups: general ones by themselves; +FILE joins the hit group before it, !FILE is in no group.
+#define _DARWIN_C_SOURCE
 #include "vk_small.h"
+#include <time.h>
 #include <unistd.h>
 static VkShaderModule mod(const char*n){FILE*f=fopen(n,"rb");if(!f){puts(n);exit(1);}static uint32_t b[1<<20];size_t s=fread(b,1,sizeof b,f);fclose(f);VkShaderModule m;OK(CreateShaderModule_(dev,&(VkShaderModuleCreateInfo){VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=s,.pCode=b},NULL,&m));return m;}
 int main(int c,char**v){
@@ -34,12 +36,23 @@ int main(int c,char**v){
  VkPipeline p; OK(mk(dev,0,0,1,&(VkRayTracingPipelineCreateInfoKHR){VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,.stageCount=ns,.pStages=st,.groupCount=ng,.pGroups=gr,.maxPipelineRayRecursionDepth=atoi(v[1]),.layout=pl},NULL,&p));
  uint32_t h[64*8]; OK(gh(dev,p,0,ng,sizeof h,h));
  for(int i=0;i<ng;i++){VkShaderStageFlagBits s=gr[i].generalShader==~0u?0:st[gr[i].generalShader].stage;printf("group %c",!s?'h':s==VK_SHADER_STAGE_RAYGEN_BIT_KHR?'r':s==VK_SHADER_STAGE_MISS_BIT_KHR?'m':'c');for(int k=0;k<8;k++)printf(" %08x",h[i*8+k]);puts("");}
- if(getenv("RECORD")){ /* a launch and an indirect one, recorded and not submitted */
-  VkCommandPool cp;VkCommandBuffer cb;OK(((PFN_vkCreateCommandPool)g(dev,"vkCreateCommandPool"))(dev,&(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&cp));
-  OK(((PFN_vkAllocateCommandBuffers)g(dev,"vkAllocateCommandBuffers"))(dev,&(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,NULL,cp,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1},&cb));
-  OK(((PFN_vkBeginCommandBuffer)g(dev,"vkBeginCommandBuffer"))(cb,&(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));((PFN_vkCmdBindPipeline)g(dev,"vkCmdBindPipeline"))(cb,VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,p);
-  VkStridedDeviceAddressRegionKHR r={0x100000,64,64},z={0};((PFN_vkCmdTraceRaysKHR)g(dev,"vkCmdTraceRaysKHR"))(cb,&r,&z,&z,&z,8,4,1);((PFN_vkCmdTraceRaysIndirectKHR)g(dev,"vkCmdTraceRaysIndirectKHR"))(cb,&r,&z,&z,&z,0x200000);
-  VkResult e=((PFN_vkEndCommandBuffer)g(dev,"vkEndCommandBuffer"))(cb);printf("recorded %d\n",e);((PFN_vkDestroyCommandPool)g(dev,"vkDestroyCommandPool"))(dev,cp,NULL);}
+ if(getenv("RECORD")){ /* a launch and an indirect one, recorded, and submitted only with SUBMIT: for a helper that gives a GPU nothing */
+#define F(n) ((PFN_vk##n)g(dev,"vk"#n))
+  const int submit=getenv("SUBMIT")!=NULL,times=submit?atoi(getenv("SUBMIT")):0; if(getenv("WAIT"))usleep(1000*atoi(getenv("WAIT")));
+  if(getenv("BURN")){ /* views, so that later objects get high numbers in the bridge */
+   VkImage im;VkMemoryRequirements mr;VkDeviceMemory mm;OK(F(CreateImage)(dev,&(VkImageCreateInfo){VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,.format=VK_FORMAT_R8G8B8A8_UNORM,.extent={4,4,1},.mipLevels=1,.arrayLayers=1,.samples=1,.usage=VK_IMAGE_USAGE_SAMPLED_BIT},NULL,&im));
+   F(GetImageMemoryRequirements)(dev,im,&mr);uint32_t mt=0;while(!(mr.memoryTypeBits>>mt&1))mt++;OK(F(AllocateMemory)(dev,&(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,NULL,mr.size,mt},NULL,&mm));OK(F(BindImageMemory)(dev,im,mm,0));
+   for(int i=atoi(getenv("BURN"));i--;){VkImageView w;OK(F(CreateImageView)(dev,&(VkImageViewCreateInfo){VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=im,.viewType=VK_IMAGE_VIEW_TYPE_2D,.format=VK_FORMAT_R8G8B8A8_UNORM,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}},NULL,&w));}}
+  VkCommandPool cp;VkCommandBuffer cb;OK(F(CreateCommandPool)(dev,&(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&cp));
+  OK(F(AllocateCommandBuffers)(dev,&(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,NULL,cp,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1},&cb));
+  OK(F(BeginCommandBuffer)(cb,&(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=getenv("SIMULTANEOUS")?VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT:0}));F(CmdBindPipeline)(cb,VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,p);
+  VkStridedDeviceAddressRegionKHR r={0x100000,64,64},z={0};F(CmdTraceRaysKHR)(cb,&r,&z,&z,&z,8,4,1);F(CmdTraceRaysIndirectKHR)(cb,&r,&z,&z,&z,0x200000);
+  VkResult e=F(EndCommandBuffer)(cb);printf("recorded %d\n",e);fflush(stdout);
+  if(submit){VkQueue q;F(GetDeviceQueue)(dev,0,0,&q);const char*rg=getenv("RG"); /* the shader that the step finds */
+   if(rg){char t[16];sprintf(t,"%x",h[atoi(rg)*8+1]);setenv("KOSM_TEST_ANSWER",t,1);}
+   struct timespec a,b;for(int i=0;i<times;i++){clock_gettime(CLOCK_MONOTONIC,&a);e=F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb},0);clock_gettime(CLOCK_MONOTONIC,&b);
+    printf("submitted %d in %ld ms, idle %d\n",e,(b.tv_sec-a.tv_sec)*1000+(b.tv_nsec-a.tv_nsec)/1000000,F(QueueWaitIdle)(q));fflush(stdout);}}
+  F(DestroyCommandPool)(dev,cp,NULL);}
  if(more){((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);puts("another pipeline");fflush(stdout);at=more;more=0;goto again;}
  ((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);((PFN_vkDestroyPipelineLayout)g(dev,"vkDestroyPipelineLayout"))(dev,pl,NULL);((PFN_vkDestroyDescriptorSetLayout)g(dev,"vkDestroyDescriptorSetLayout"))(dev,sl,NULL);
  ((PFN_vkDestroyDevice)g(dev,"vkDestroyDevice"))(dev,NULL);

@@ -7,6 +7,7 @@
  * (PROTOCOL.md 2, 8).
  */
 #include "kosm_guest.h"
+#include "kosm_queue.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -155,6 +156,25 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
    struct kosm_named *p = named_new(c->dev, KOSM_T_PIPELINE, sizeof(*p));
    if (!p)
       return NULL;
+   if (c->dev->caps->features2 & KOSM_FEATURE2_PIPELINE_READY) {
+      do
+         p->serial = kosm_next_serial(c->dev);
+      while (!p->serial);
+      const struct kosm_create_compute_pipeline_tell t = {
+         .base = {
+            .hdr = KOSM_HDR(KOSM_OP_CREATE_COMPUTE_PIPELINE,
+                            KOSM_WORDS(struct kosm_create_compute_pipeline_tell),
+                            KOSM_CP_TELL),
+            .id = p->h.id,
+            .function = fn->h.id,
+            .max_threads = (uint32_t)MIN2(max_total_threads_per_threadgroup,
+                                          UINT32_MAX),
+         },
+         .serial = p->serial,
+      };
+      kosm_ring_write(c->dev, &t, sizeof(t), false);
+      return p;
+   }
    struct kosm_create_compute_pipeline r = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_COMPUTE_PIPELINE,
                      KOSM_WORDS(struct kosm_create_compute_pipeline), 0),
@@ -165,6 +185,21 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
    };
    kosm_ring_write(c->dev, &r, sizeof(r), false);
    return p;
+}
+
+bool
+kosm_device_tells_ready(mtl_device *device)
+{
+   const struct kosm_device *dev = device;
+   return (dev->caps->features2 & KOSM_FEATURE2_PIPELINE_READY) != 0;
+}
+
+bool
+kosm_compute_pipeline_is_ready(mtl_compute_pipeline_state *state_handle)
+{
+   const struct kosm_named *p = state_handle;
+   return p->serial &&
+          LOAD_ACQ(&p->dev->k.values[p->h.id].serial) == p->serial;
 }
 
 /* --- render pipelines ---------------------------------------------------- */

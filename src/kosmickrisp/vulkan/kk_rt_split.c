@@ -6,6 +6,8 @@
 #include "kk_rt_split.h"
 
 #include "kk_bo.h"
+#include "kk_cmd_buffer.h"
+#include "kk_cmd_pool.h"
 #include "kk_device.h"
 #include "kk_rt_pipeline.h"
 #include "kk_shader.h"
@@ -22,6 +24,7 @@
 #include "util/hash_table.h"
 #include "util/log.h"
 #include "util/mesa-blake3.h"
+#include "util/os_time.h"
 #include "util/set.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
@@ -38,6 +41,11 @@ DEBUG_GET_ONCE_NUM_OPTION(rt_split, "KK_KOSM_RT_SPLIT", 0)
 /* Below so many bytes of serialized NIR one kernel is made in a moment. */
 #define KK_RT_SPLIT_MIN_BYTES (256u << 10)
 #define KK_RT_SPLIT_THREADS   4u
+/* No launch waits longer for its turn on the GPU than for this. Work before it
+ * may itself wait for a compiler that needs minutes. */
+#ifndef KK_RT_ANSWER_NS
+#define KK_RT_ANSWER_NS (600ll * 1000000000ll)
+#endif
 
 int
 kk_rt_split_mode(void)
@@ -90,6 +98,7 @@ struct kk_rt_split {
    uint32_t launched_known, try_count;
    uint32_t tries[KK_RT_TRIES];
    mtl_compute_pipeline_state *kernels[KK_RT_TRIES];
+   mtl_compute_pipeline_state *whole;
 };
 
 static uint32_t
@@ -110,6 +119,15 @@ kk_rt_split_init(struct kk_device *dev)
    dev->rt.kernels = NULL;
    if (kk_rt_split_mode() <= 0 || !dev->vk.enabled_features.rayTracingPipeline)
       return;
+#if KK_REMOTE
+   if (kk_rt_split_mode() == 1 && !kosm_device_tells_ready(dev->mtl_handle)) {
+      mesa_logi("kk: ray tracing pipelines are not split: the helper does not "
+                "say when a kernel is ready");
+      return;
+   }
+#else
+   return;
+#endif
    struct kk_rt_kernels *k = calloc(1, sizeof(*k));
    if (!k)
       return;
@@ -405,6 +423,19 @@ get_kernel(const struct kk_rt_split *split, uint32_t raygen)
    return pso;
 }
 
+/* Whether work that names the kernel runs without a wait for Metal's compiler.
+ * Without word from the helper the tests wait for it. */
+static bool
+is_ready(const struct kk_rt_split *split, mtl_compute_pipeline_state *pso)
+{
+#if KK_REMOTE
+   return pso && (!kosm_device_tells_ready(split->dev->mtl_handle) ||
+                  kosm_compute_pipeline_is_ready(pso));
+#else
+   return pso != NULL;
+#endif
+}
+
 struct ahead {
    struct kk_rt_split *split;
    uint32_t raygen; /* or 0 for the kernel of all */
@@ -421,6 +452,8 @@ build_try(struct kk_rt_split *split, uint32_t raygen)
       if (split->tries[i] == raygen)
          split->kernels[i] = pso;
    }
+   if (!raygen)
+      split->whole = pso;
    mtx_unlock(&k->lock);
 }
 
@@ -517,7 +550,7 @@ kk_rt_split_create(struct kk_device *dev, const struct kk_rt_pipeline *pipeline,
    memcpy(split->groups, pipeline->groups,
           pipeline->group_count * sizeof(*split->groups));
 
-   const bool all_now = kk_rt_split_mode() >= 2;
+   const bool all_now = kk_rt_split_mode() == 2;
    uint32_t added[KK_RT_TRIES];
    mtx_lock(&k->lock);
    for (uint32_t i = 0; all_now && i < split->stage_count; i++) {
@@ -534,8 +567,8 @@ kk_rt_split_create(struct kk_device *dev, const struct kk_rt_pipeline *pipeline,
          queue_ahead(split, added[i]);
    }
    if (all_now)
-      (void)get_kernel(split, 0);
-   else
+      build_try(split, 0);
+   else if (kk_rt_split_mode() == 1)
       queue_ahead(split, 0);
    *split_out = split;
    return VK_SUCCESS;
@@ -553,8 +586,20 @@ kk_rt_split_unref(struct kk_rt_split *split)
    free(split);
 }
 
+/* The kernel of all shaders if it is ready */
+static mtl_compute_pipeline_state *
+ready_whole(struct kk_rt_split *split)
+{
+   struct kk_rt_kernels *k = split->dev->rt.kernels;
+   mtx_lock(&k->lock);
+   mtl_compute_pipeline_state *whole = split->whole;
+   mtx_unlock(&k->lock);
+   return is_ready(split, whole) ? whole : NULL;
+}
+
 bool
-kk_rt_split_kernels(struct kk_rt_split *split, struct kk_rt_kernel_set *set)
+kk_rt_split_kernels(struct kk_rt_split *split, bool may_cut,
+                    struct kk_rt_kernel_set *set)
 {
    struct kk_rt_kernels *k = split->dev->rt.kernels;
    *set = (struct kk_rt_kernel_set){.seen_addr = k->seen->gpu};
@@ -562,7 +607,7 @@ kk_rt_split_kernels(struct kk_rt_split *split, struct kk_rt_kernel_set *set)
    mtx_lock(&k->lock);
    const uint32_t count = add_launched(split, added);
    for (uint32_t i = 0; i < split->try_count; i++) {
-      if (!split->kernels[i])
+      if (!is_ready(split, split->kernels[i]))
          continue;
       set->tries[n] = split->tries[i];
       set->kernels[n++] = split->kernels[i];
@@ -571,8 +616,77 @@ kk_rt_split_kernels(struct kk_rt_split *split, struct kk_rt_kernel_set *set)
    for (uint32_t i = 0; i < count; i++)
       queue_ahead(split, added[i]);
 
-   set->whole = get_kernel(split, 0);
-   return set->whole != NULL;
+   set->whole = ready_whole(split);
+   if (!set->whole && !may_cut)
+      set->whole = get_kernel(split, 0);
+   return set->whole || may_cut;
+}
+
+struct kk_rt_cut *
+kk_rt_cut_add(struct kk_cmd_buffer *cmd, struct kk_rt_split *split,
+              uint32_t *found)
+{
+   struct kk_rt_cut *cut = util_dynarray_grow(&cmd->rt_cuts, struct kk_rt_cut, 1);
+   if (!cut)
+      return NULL;
+   *cut = (struct kk_rt_cut){
+      .before = kk_cmd_buffer_cut(cmd), .split = split, .found = found};
+   if (!cut->before) {
+      (void)util_dynarray_pop(&cmd->rt_cuts, struct kk_rt_cut);
+      return NULL;
+   }
+   p_atomic_inc(&split->refs);
+   return cut;
+}
+
+bool
+kk_rt_cut_close(struct kk_device *dev, const struct kk_rt_cut *cut)
+{
+   struct kk_rt_split *split = cut->split;
+   const int64_t start = os_time_get_nano();
+   mtl_compute_pipeline_state *pso;
+   uint32_t id = 0;
+   while (!(pso = ready_whole(split)) && !(id = p_atomic_read(cut->found))) {
+      if (vk_device_is_lost_no_report(&dev->vk) ||
+          mtl_device_is_lost(dev->mtl_handle))
+         return false;
+      if (os_time_get_nano() - start > KK_RT_ANSWER_NS) {
+         mesa_loge("kk: a ray tracing launch did not come to its turn");
+         return false;
+      }
+      os_time_sleep(100);
+   }
+   if (!pso) {
+      bool ours = false;
+      for (uint32_t i = 0; i < split->stage_count && !ours; i++)
+         ours = split->stages[i].stage == MESA_SHADER_RAYGEN &&
+                split->stages[i].known->id == id;
+      if (ours)
+         pso = get_kernel(split, id);
+   }
+   if (!pso)
+      pso = get_kernel(split, 0);
+   if (!pso)
+      return false;
+#if KK_REMOTE
+   kosm_compute_put_pipeline(cut->place, pso);
+#endif
+   return true;
+}
+
+void
+kk_rt_cuts_forget(struct kk_cmd_buffer *cmd, bool finish)
+{
+   util_dynarray_foreach(&cmd->rt_cuts, struct kk_rt_cut, cut) {
+#if KK_REMOTE
+      kosm_cmdbuf_release_stream(cut->before);
+#endif
+      kk_cmd_pool_return_cmd_buf(kk_cmd_buffer_pool(cmd), cut->before);
+      kk_rt_split_unref(cut->split);
+   }
+   util_dynarray_clear(&cmd->rt_cuts);
+   if (finish)
+      util_dynarray_fini(&cmd->rt_cuts);
 }
 
 void

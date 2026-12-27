@@ -3173,6 +3173,15 @@ choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
       nir_pop_if(b, NULL);
    }
    nir_pop_if(b, NULL);
+
+   /* For kk_rt_cut_close */
+   nir_def *answer = ARG(found_addr, 64);
+   nir_push_if(b, nir_ine_imm(b, answer, 0));
+   nir_store_global(b,
+                    nir_bcsel(b, nir_ieq_imm(b, id, 0),
+                              nir_imm_int(b, -1), id),
+                    answer, .align_mul = 4, .write_mask = 0x1);
+   nir_pop_if(b, NULL);
 #undef ARG
    return command;
 }

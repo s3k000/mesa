@@ -179,9 +179,10 @@ struct kk_rt_indirect_prep_args {
    uint64_t record_addr; /* or 0, when it is in the command at tables_addr */
    uint64_t seen_addr;   /* struct kk_rt_seen_ids */
    uint32_t tries[KK_RT_TRIES];
+   uint64_t found_addr; /* or 0: gets the ID, or ~0 when the record has none */
 };
 static_assert(sizeof(struct kk_rt_indirect_prep_args) ==
-                 80 + 4 * KK_RT_TRIES,
+                 88 + 4 * KK_RT_TRIES,
               "kk_rt_indirect_prep_args layout");
 
 /* IDs of a shader and of the parts it is split into where it calls others.

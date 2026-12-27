@@ -444,6 +444,28 @@ bind_sparse_tiles(struct kk_queue *queue, const VkSparseImageMemoryBindInfo *inf
 }
 #endif
 
+/* Commits what a command buffer has before its last cut (kk_rt_split.h), each
+ * part once the one before has said which kernel it needs. */
+static VkResult
+commit_cuts(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
+{
+#if KK_REMOTE && KK_RAY_QUERY && KK_AIR
+   struct kk_device *dev = kk_queue_device(queue);
+   util_dynarray_foreach(&cmd->rt_cuts, struct kk_rt_cut, cut) {
+      p_atomic_set(cut->found, 0u);
+      kk_queue_commit_batch(queue, &cut->before, 1u, commit_callback, dev);
+      /* The helper has to hear of it before anyone waits. */
+      kosm_queue_submit_end(queue->mtl_handle);
+      const bool ok = kk_rt_cut_close(dev, cut);
+      kosm_queue_submit_begin(queue->mtl_handle);
+      if (!ok)
+         return vk_queue_set_lost(&queue->vk,
+                                  "no kernel for a ray tracing launch");
+   }
+#endif
+   return VK_SUCCESS;
+}
+
 static VkResult
 kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -600,7 +622,9 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          pass_profile_add(queue, cmd_buffer->profile);
 #endif
 
-      if (cmd_buffer->drawable || rerecord || cmd_buffer->mesh_replay_event) {
+      const bool has_cuts = cmd_buffer->rt_cuts.size > 0u;
+      if (cmd_buffer->drawable || rerecord || cmd_buffer->mesh_replay_event ||
+          has_cuts) {
          if (batch_count > 0u) {
             kk_queue_commit_batch(queue, batch, batch_count, commit_callback,
                                   dev);
@@ -616,6 +640,13 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          if (cmd_buffer->mesh_replay_event && cmd_buffer->mesh_replay_value)
             mtl_wait_for_event(queue->mtl_handle, cmd_buffer->mesh_replay_event,
                                cmd_buffer->mesh_replay_value);
+
+         if (has_cuts) {
+            result = commit_cuts(queue, cmd_buffer);
+            if (result != VK_SUCCESS)
+               goto out;
+            emitted_commit = true;
+         }
 
          if (rerecord) {
 #if KK_PVG
