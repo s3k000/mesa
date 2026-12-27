@@ -812,21 +812,24 @@ hoist_mark(struct kosm_cmdbuf *cb)
    /* What the helper holds of the stream's table here: the dispatches leave
     * it so, as the records after the jump were written for it. */
    cb->hoist_table = cb->table;
-   cb->hoist_addr_sent = false;
+   cb->hoist_addr_sent = 0;
+   cb->prep_first = 0;
    util_dynarray_foreach(&cb->tables, struct kosm_table *, t) {
       if ((*t)->n.h.id == cb->table && (*t)->cb == cb &&
-          (*t)->rec == cb->rec_no && ((*t)->sent_mask & 1)) {
-         cb->hoist_addr_sent = true;
-         cb->hoist_addr = (*t)->sent[0];
+          (*t)->rec == cb->rec_no) {
+         cb->hoist_addr_sent =
+            (*t)->sent_mask & BITFIELD_MASK(ARRAY_SIZE(cb->hoist_addr));
+         memcpy(cb->hoist_addr, (*t)->sent, sizeof(cb->hoist_addr));
       }
    }
 }
 
 static void
-hoist_addr(struct kosm_cmdbuf *cb, uint32_t table, uint64_t address)
+hoist_addr(struct kosm_cmdbuf *cb, uint32_t table, uint32_t binding,
+           uint64_t address)
 {
    struct kosm_s_addr *r = (void *)s_reserve(cb, sizeof(*r));
-   r->hdr = KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(struct kosm_s_addr), 0);
+   r->hdr = KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(struct kosm_s_addr), binding);
    r->table = table;
    r->address = kosm_u64_make(address);
 }
@@ -839,6 +842,65 @@ hoist_barrier(struct kosm_cmdbuf *cb, uint32_t kind, uint32_t after,
    r->hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(struct kosm_s_barrier), kind);
    r->after = after;
    r->before = before;
+}
+
+/* The dispatches of a block with work of kosm_prep_begin, layer by layer. Those
+ * of one layer do not wait for each other. */
+static void
+hoist_layers(struct kosm_cmdbuf *cb)
+{
+   uint32_t layers = 0, pipeline = 0;
+   uint64_t root = 0, draw = 0;
+   util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h)
+      layers = MAX2(layers, h->layer + 1);
+   for (uint32_t layer = 0; layer < layers; layer++) {
+      bool waited = false;
+      util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h) {
+         if (h->layer != layer)
+            continue;
+         if (!waited || h->is_multi)
+            hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
+                          MTL_STAGE_DISPATCH);
+         waited = true;
+         if (h->is_multi) {
+            struct kosm_s_multi_prepare *m =
+               (void *)s_reserve(cb, sizeof(*m));
+            *m = h->multi;
+            pipeline = 0; /* as below */
+            continue;
+         }
+         if (h->root != root)
+            hoist_addr(cb, h->table, 0, h->root);
+         root = h->root;
+         if (h->is_prep && h->draw != draw) {
+            hoist_addr(cb, h->table, 2, h->draw);
+            draw = h->draw;
+         }
+         if (h->pipeline != pipeline)
+            s_object(cb, KOSM_OP_S_COMPUTE_PIPELINE, h->pipeline);
+         pipeline = h->pipeline;
+         if (h->op == KOSM_OP_S_DISPATCH_THREADS_INDIRECT) {
+            struct kosm_s_indirect *d = (void *)s_reserve(cb, sizeof(*d));
+            d->hdr = KOSM_HDR(h->op, KOSM_WORDS(struct kosm_s_indirect), 0);
+            d->indirect = kosm_u64_make(h->indirect);
+         } else if (h->op == KOSM_OP_S_DISPATCH_INDIRECT) {
+            struct kosm_s_dispatch_indirect *d =
+               (void *)s_reserve(cb, sizeof(*d));
+            d->hdr =
+               KOSM_HDR(h->op, KOSM_WORDS(struct kosm_s_dispatch_indirect), 0);
+            d->indirect = kosm_u64_make(h->indirect);
+            memcpy(d->local, h->local, sizeof(d->local));
+            d->pad = 0;
+         } else {
+            struct kosm_s_dispatch *d = (void *)s_reserve(cb, sizeof(*d));
+            d->hdr = KOSM_HDR(KOSM_OP_S_DISPATCH,
+                             KOSM_WORDS(struct kosm_s_dispatch), 0);
+            memcpy(d->grid, h->grid, sizeof(d->grid));
+            memcpy(d->local, h->local, sizeof(d->local));
+            d->pad = 0;
+         }
+      }
+   }
 }
 
 /* After a render encoder's S_END_ENCODER. Records here are written whole:
@@ -870,11 +932,11 @@ hoist_flush(struct kosm_cmdbuf *cb)
    *begin = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0);
 
    uint32_t table_id = 0;
+   bool layered = false;
    util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h) {
-      if (!h->is_multi) {
-         table_id = h->table;
-         break;
-      }
+      if (!h->is_multi)
+         table_id = h->table; /* the same for all */
+      layered |= h->is_prep;
    }
    if (table_id) {
       struct kosm_s_table *t = (void *)s_reserve(cb, sizeof(*t));
@@ -887,8 +949,12 @@ hoist_flush(struct kosm_cmdbuf *cb)
     * that came before. */
    hoist_barrier(cb, KOSM_BARRIER_QUEUE_STAGES, MTL_STAGE_ALL,
                  MTL_STAGE_DISPATCH);
+   if (layered)
+      hoist_layers(cb);
    uint32_t pipeline = 0;
    util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h) {
+      if (layered)
+         break;
       hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
                     MTL_STAGE_DISPATCH);
       if (h->is_multi) {
@@ -898,7 +964,7 @@ hoist_flush(struct kosm_cmdbuf *cb)
          pipeline = 0;
          continue;
       }
-      hoist_addr(cb, h->table, h->root);
+      hoist_addr(cb, h->table, 0, h->root);
       if (h->pipeline != pipeline) {
          s_object(cb, KOSM_OP_S_COMPUTE_PIPELINE, h->pipeline);
          pipeline = h->pipeline;
@@ -911,8 +977,10 @@ hoist_flush(struct kosm_cmdbuf *cb)
    }
    hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
                  MTL_STAGE_DISPATCH);
-   if (table_id && cb->hoist_addr_sent)
-      hoist_addr(cb, table_id, cb->hoist_addr);
+   if (table_id && (cb->hoist_addr_sent & 1))
+      hoist_addr(cb, table_id, 0, cb->hoist_addr[0]);
+   if (layered && (cb->hoist_addr_sent & 4))
+      hoist_addr(cb, table_id, 2, cb->hoist_addr[2]);
    /* All stages, not the dispatch alone: the helper may hold an encoder's
     * last barrier for the next encoder only, and the one held before this
     * block was meant for the render encoder that follows it. */
@@ -966,6 +1034,91 @@ kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
    rec_retain_obj(cb, t);
    rec_retain_obj(cb, p);
    return true;
+}
+
+static bool
+is_prep(const void *encoder)
+{
+   return ((const struct kosm_encoder *)encoder)->prep;
+}
+
+mtl_compute_encoder *
+kosm_prep_begin(mtl_render_encoder *encoder, mtl_argument_table *table,
+                uint32_t most, bool after_count)
+{
+   struct kosm_encoder *e = encoder;
+   struct kosm_cmdbuf *cb = e->cb;
+   struct kosm_table *t = table;
+   if (!e->render || cb->encoder != e || !cb->hoist_jump || cb->failed || !t ||
+       !cb->dev->v13 ||
+       most > 4096u - MIN2(util_dynarray_num_elements(&cb->hoists,
+                                                      struct kosm_hoist), 4096u))
+      return NULL;
+   /* One table for the block, and the one the stream had at the jump. */
+   if (cb->hoist_table && cb->hoist_table != t->n.h.id)
+      return NULL;
+   util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h) {
+      if (!h->is_multi) {
+         if (h->table != t->n.h.id)
+            return NULL;
+         break;
+      }
+   }
+   rec_retain_obj(cb, t);
+   cb->prep = (struct kosm_encoder){.cb = cb, .prep = true};
+   cb->prep_table = t;
+   cb->prep_pipeline = NULL;
+   cb->prep_root = 0;
+   cb->prep_layer = MAX2(cb->prep_first, after_count ? 1u : 0u);
+   return &cb->prep;
+}
+
+void
+kosm_prep_root(mtl_compute_encoder *prep, uint64_t root)
+{
+   CB_OF(prep)->prep_root = root;
+}
+
+uint32_t
+kosm_prep_layer(mtl_compute_encoder *prep)
+{
+   return CB_OF(prep)->prep_layer;
+}
+
+void
+kosm_prep_next_draw(mtl_compute_encoder *prep, uint32_t layer)
+{
+   struct kosm_cmdbuf *cb = CB_OF(prep);
+   cb->prep_layer = MAX2(layer, cb->prep_first);
+}
+
+void
+kosm_prep_fence(mtl_compute_encoder *prep)
+{
+   struct kosm_cmdbuf *cb = CB_OF(prep);
+   cb->prep_first = ++cb->prep_layer;
+}
+
+static void
+prep_dispatch(struct kosm_cmdbuf *cb, uint16_t op, struct mtl_size grid,
+              struct mtl_size local, uint64_t indirect)
+{
+   const struct kosm_table *t = cb->prep_table;
+   if (!cb->prep_pipeline)
+      return; /* as the helper does without one */
+   struct kosm_hoist h = {
+      .is_prep = true,
+      .op = op,
+      .layer = cb->prep_layer,
+      .table = t->n.h.id,
+      .pipeline = cb->prep_pipeline->h.id,
+      .root = cb->prep_root ? cb->prep_root : t->addr[0],
+      .draw = t->addr[2],
+      .indirect = indirect,
+      .grid = {(uint32_t)grid.x, (uint32_t)grid.y, (uint32_t)grid.z},
+      .local = {(uint16_t)local.x, (uint16_t)local.y, (uint16_t)local.z},
+   };
+   util_dynarray_append(&cb->hoists, h);
 }
 
 static void raster_flush(struct kosm_cmdbuf *cb);
@@ -1091,6 +1244,9 @@ mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
                          enum mtl_visibility_options visibility)
 {
    (void)visibility;
+   /* The block it runs in ends with one for all stages, */
+   if (is_prep(encoder))
+      return;
    s_barrier(encoder, KOSM_BARRIER_STAGES, after_stages, before_queue_stages);
 }
 
@@ -1100,6 +1256,10 @@ mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
                                  enum mtl_visibility_options visibility)
 {
    (void)visibility;
+   if (is_prep(encoder)) {
+      CB_OF(encoder)->prep_layer++;
+      return;
+   }
    s_barrier(encoder, KOSM_BARRIER_ENCODER_STAGES, after_stages,
              before_stages);
 }
@@ -1111,6 +1271,9 @@ mtl_barrier_after_queue_stages(void *encoder,
                                enum mtl_visibility_options visibility)
 {
    (void)visibility;
+   /* and begins with one. */
+   if (is_prep(encoder))
+      return;
    s_barrier(encoder, KOSM_BARRIER_QUEUE_STAGES, after_queue_stages,
              before_stages);
 }
@@ -1471,6 +1634,12 @@ mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
    struct kosm_named *p = state_handle;
+   if (is_prep(encoder)) {
+      if (p && p != cb->prep_pipeline)
+         rec_retain_obj(cb, p);
+      cb->prep_pipeline = p;
+      return;
+   }
    if (!p || cb->pipeline == p->h.id)
       return;
    s_object(cb, KOSM_OP_S_COMPUTE_PIPELINE, p->h.id);
@@ -1546,6 +1715,10 @@ mtl_dispatch_threads(mtl_compute_encoder *encoder, struct mtl_size grid_size,
                      struct mtl_size local_size)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
+   if (is_prep(encoder)) {
+      prep_dispatch(cb, KOSM_OP_S_DISPATCH, grid_size, local_size, 0);
+      return;
+   }
    cb->compute_used_stages |= MTL_STAGE_DISPATCH;
    struct kosm_s_dispatch *r =
       (void *)s_reserve(cb, sizeof(struct kosm_s_dispatch));
@@ -1565,6 +1738,11 @@ mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
                                                struct mtl_size local_size)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
+   if (is_prep(encoder)) {
+      prep_dispatch(cb, KOSM_OP_S_DISPATCH_INDIRECT, (struct mtl_size){0},
+                    local_size, addr);
+      return;
+   }
    cb->compute_used_stages |= MTL_STAGE_DISPATCH;
    if (!cb->dev->v13) {
       kosm_unsupported("indirect dispatches (S_DISPATCH_INDIRECT, 1.3)");
@@ -1586,6 +1764,11 @@ mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
                                           uint64_t addr)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
+   if (is_prep(encoder)) {
+      prep_dispatch(cb, KOSM_OP_S_DISPATCH_THREADS_INDIRECT,
+                    (struct mtl_size){0}, (struct mtl_size){0}, addr);
+      return;
+   }
    cb->compute_used_stages |= MTL_STAGE_DISPATCH;
    if (!cb->dev->v13) {
       kosm_unsupported("indirect dispatches (S_DISPATCH_THREADS_INDIRECT, 1.3)");

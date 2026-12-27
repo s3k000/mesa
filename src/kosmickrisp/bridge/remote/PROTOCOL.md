@@ -1185,7 +1185,8 @@ most `KOSM_MAX_STREAM_CHUNKS` (1,024) chunks; the helper refuses the context at 
 jump cycle cannot keep an encode thread busy.
 `S_JUMP` may also name a record in the middle of a chunk, the jump's own chunk included, and the
 guest may point a jump it has written somewhere else until the stream is committed. The guest uses
-this to run a draw's count predicate before the render encoder it was asked in: a jump stands
+this to run a draw's count predicate, and the compute work of geometry shaders, tessellation and
+index buffers that Metal cannot read, before the render encoder it was asked in: a jump stands
 before `S_RENDER_BEGIN`, the dispatches are written after the encoder's end with a jump back, and
 the first jump is turned to them. The helper counts every jump it takes against the same limit, a
 mesh range's body once per replay, so the guest puts none inside a body and stops at half the limit.

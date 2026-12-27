@@ -145,6 +145,26 @@ void mtl_render_set_argument_table(mtl_render_encoder *encoder,
 bool kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
                          uint64_t root, mtl_compute_pipeline_state *pipeline,
                          struct mtl_size grid, struct mtl_size local);
+
+/* A compute encoder whose work runs before the open render encoder, which stays
+ * open. For the work that a draw needs before its vertices, when nothing in the
+ * pass before the draw may write what it reads. It takes pipelines, dispatches and
+ * barriers, and has the addresses that the table has at each dispatch.
+ *
+ * The draws of a pass share the block it runs in. A barrier between dispatches
+ * begins the next layer, and the first layers of all draws run together, then the
+ * second ones. `after_count`: a dispatch of kosm_hoist_dispatch for this draw
+ * goes first. NULL when it cannot be, or with no room for `most` dispatches. */
+mtl_compute_encoder *kosm_prep_begin(mtl_render_encoder *encoder,
+                                     mtl_argument_table *table, uint32_t most,
+                                     bool after_count);
+/* Binding 0 for the next dispatches in place of the table's, 0 for that again */
+void kosm_prep_root(mtl_compute_encoder *prep, uint64_t root);
+/* The next draw goes on from this layer, or behind the last fence. */
+uint32_t kosm_prep_layer(mtl_compute_encoder *prep);
+void kosm_prep_next_draw(mtl_compute_encoder *prep, uint32_t layer);
+/* All later work of the pass comes behind what this draw has written so far. */
+void kosm_prep_fence(mtl_compute_encoder *prep);
 bool kosm_multi_draw_indirect(mtl_render_encoder *encoder,
                               enum mtl_primitive_type primitive_type,
                               bool indexed, enum mtl_index_type index_type,
