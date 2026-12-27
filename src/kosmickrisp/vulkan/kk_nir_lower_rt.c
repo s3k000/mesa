@@ -3294,10 +3294,12 @@ choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
       nir_def *groups =
          nir_bcsel(b, nir_ieq_imm(b, most, 0), slot_groups,
                    nir_umin(b, ray_groups, most));
-      nir_def *its = nir_vec3(b, groups, nir_channel(b, command, 1),
-                              nir_channel(b, command, 2));
+      /* A size beyond what a launch may have can come to no slots. */
+      nir_def *its_runs =
+         nir_iand(b, nir_iand(b, hit, runs), nir_ine_imm(b, groups, 0));
+      nir_def *its = nir_vec3(b, groups, nir_imm_int(b, 1), nir_imm_int(b, 1));
       nir_store_global(
-         b, nir_bcsel(b, nir_iand(b, hit, runs), its, none),
+         b, nir_bcsel(b, its_runs, its, none),
          nir_iadd_imm(b, out_addr,
                       (1u + i) * sizeof(VkDispatchIndirectCommand)),
          .align_mul = 4, .write_mask = 0x7);
