@@ -2393,6 +2393,7 @@ kosm_host_stop(struct kosm_host *h)
       return;
    atomic_store(&h->stop, true);
    kosm_host_kick(h);
+   kosm_host_pipelines_stopping(h->pipelines); /* contexts may take seconds to close */
    pthread_join(h->ring_thread, NULL);
    kh_pipe_async_stop(h);
    kh_mapper_stop(h);

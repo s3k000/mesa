@@ -1652,7 +1652,8 @@ value slot is written only after its object exists).
   cores, which the log says. Of a burst the archiver takes 128 pipelines
   (`GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX`), of large kernels eight times as many, up to 256 MiB of
   their libraries. It saves 3 s after the last, and at the latest 30 s after the
-  first that is not saved.
+  first that is not saved. When the helper is to end it saves at once, before it waits for contexts
+  or builds, as it may be killed; what the archiver could not take by then follows after them.
   - **A generation's name is the SHA-256 of its bytes** (the first 16 bytes, hex). At start the
     helper opens every generation, in the background (builds wait for it; 80-100 ms for the
     80 MB of three Counter-Strike 2 sessions), after it hashed the file: one whose bytes are not what was written is

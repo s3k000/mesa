@@ -47,7 +47,8 @@ again after a crash of the compiler, and waits at any moment. Eighty large
 kernels at once must leave threads for the rest of the process. The store
 must get on while a program waits, also onto the disk, and when its queue
 is full still take large kernels, but not without a limit in bytes. What
-is ready must be on the disk soon also when only a long build goes on. A second argument (`raise`, `crowd`, `store`
+is ready must be on the disk soon also when only a long build goes on, and
+at once when the helper ends. A second argument (`raise`, `crowd`, `store`
 or `queue`) runs one part, so that they can run side by side. It only compiles. The command line tools are enough, no Xcode is needed. Run it
 with `-fsanitize=thread`, too:
 

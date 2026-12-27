@@ -21,6 +21,7 @@ extern _Atomic uint64_t kosm_host_pipeline_archive_bytes;
 
 static struct kosm_host_pipelines *P;
 static int bad;
+static NSMutableArray *asked; /* the functions of all pipelines, for one who wants to ask again */
 
 /* A kernel that takes some tenths of a second, unlike all before. A library counts as large by the
  * bytes the guest sent, so that spaces make it one. */
@@ -47,6 +48,7 @@ ask_as(bool large, unsigned length, uint32_t arg)
    MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
    fn.library = lib;
    fn.name = @"k";
+   [asked addObject:fn];
    struct kosm_create_compute_pipeline cp = {.hdr = arg << 16};
    return kosm_host_pipeline_compute(P, &cp, (__bridge void *)fn);
 }
@@ -351,6 +353,55 @@ quiet(id<MTLDevice> device, const char *dir)
    return ok;
 }
 
+/* The helper ends while a build takes long, and the archiver has much to do still. What it has goes
+ * onto the disk at once, as the helper may be killed, and in the end nothing is missing. */
+static bool
+ending(id<MTLDevice> device, const char *dir)
+{
+   enum { MANY = 8 };
+   P = with_store(device, dir, @"ending.mtl4archive");
+   kosm_host_pipeline_test_hold_ms = 5000;
+   struct kosm_host_pipeline *slow = ask(true, 20);
+   usleep(100000);
+   kosm_host_pipeline_test_hold_ms = 0;
+   kosm_host_pipeline_test_archive_ms = 200;
+   asked = [NSMutableArray array];
+   for (unsigned i = 0; i < MANY; i++) {
+      struct kosm_host_pipeline *pl = ask(false, 20);
+      kosm_host_pipeline_get(pl);
+      kosm_host_pipeline_release(pl);
+   }
+   NSArray *fns = asked;
+   asked = nil;
+   kosm_host_pipeline_release(slow);
+   dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+   struct kosm_host_pipelines *p = P;
+   [NSThread detachNewThreadWithBlock:^{
+      kosm_host_pipelines_destroy(p);
+      dispatch_semaphore_signal(ended);
+   }];
+   const bool early = !dispatch_semaphore_wait(ended, dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC));
+   const NSUInteger n = files(dir, @"ending");
+   if (!early)
+      dispatch_semaphore_wait(ended, DISPATCH_TIME_FOREVER);
+   kosm_host_pipeline_test_archive_ms = 0;
+   P = with_store(device, dir, @"ending.mtl4archive");
+   for (id fn in fns) {
+      struct kosm_create_compute_pipeline cp = {0};
+      struct kosm_host_pipeline *pl = kosm_host_pipeline_compute(P, &cp, (__bridge void *)fn);
+      kosm_host_pipeline_get(pl);
+      kosm_host_pipeline_release(pl);
+   }
+   kosm_host_pipelines_save(P);
+   struct kosm_host_pipeline_stats st;
+   kosm_host_pipelines_stats(P, &st);
+   kosm_host_pipelines_destroy(P);
+   const bool ok = !early && n && st.archive_hits == MANY;
+   printf("%s: %lu saves within 1.2 s of the end, %llu of %u found again after it%s\n", ok ? "PASS" : "FAIL",
+          (unsigned long)n, (unsigned long long)st.archive_hits, MANY, early ? " (it was too short)" : "");
+   return ok;
+}
+
 /* Who waits for a large kernel raises it. */
 static bool
 raises(id<MTLDevice> device)
@@ -449,8 +500,8 @@ main(int argc, char **argv)
          for (unsigned i = 0; i < 2; i++)
             ok = (bool (*[])(id<MTLDevice>)){crowd, left}[i](device) && ok;
       if (!part || !strcmp(part, "store"))
-         for (unsigned i = 0; i < 2; i++)
-            ok = (bool (*[])(id<MTLDevice>, const char *)){burst, quiet}[i](device, dir) && ok;
+         for (unsigned i = 0; i < 3; i++)
+            ok = (bool (*[])(id<MTLDevice>, const char *)){burst, quiet, ending}[i](device, dir) && ok;
       if (!part || !strcmp(part, "queue")) { /* last: it changes the queue's length */
          ok = queue(device, dir, @"queue.mtl4archive", 0, 2, 3) && ok;
          ok = queue(device, dir, @"bytes.mtl4archive", 700 << 10, 3, 3) && ok;

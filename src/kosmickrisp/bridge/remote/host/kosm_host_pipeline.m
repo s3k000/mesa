@@ -64,6 +64,7 @@
 #define KOSM_PIPELINE_DEFAULT_ID  "com.ruxn.guesthouse.pvg-host"
 #define KOSM_PIPELINE_ARCHIVE_NAME "kosm-pipelines.mtl4archive"
 #define KOSM_PIPELINE_SAVE_DELAY_S 3
+#define KOSM_PIPELINE_HURRY_MS 500
 /* Each idle flush adds a generation. Allow many small bursts, but bound
  * startup and the number of Metal lookups per miss by default. A game with
  * ray tracing asks for hundreds of kernels of 1 to 30 MB. */
@@ -174,6 +175,7 @@ struct kosm_host_pipelines {
    dispatch_semaphore_t slots;   /* builds of the queue in Metal's compiler */
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
    dispatch_block_t delayed_save, timed_save; /* owned and cancelled on save_queue */
+   _Atomic uint64_t hurry_ns;    /* the helper ends: until when the archiver goes on before it saves */
    dispatch_group_t inflight;    /* builds, archiver work and the stats timer */
    _Atomic uint32_t archive_pending;
    _Atomic uint64_t archive_bytes; /* of the large libraries among them */
@@ -1231,6 +1233,25 @@ save_in_time(struct kosm_host_pipelines *p)
                   p->save_queue, p->timed_save);
 }
 
+/* The helper is going to end, and Guesthouse kills it some seconds later. What the archiver has
+ * goes onto the disk first, before anything that may take long: of its queue only what it gets
+ * done in KOSM_PIPELINE_HURRY_MS, the rest puts itself behind the save (archive_one()). */
+void
+kosm_host_pipelines_stopping(struct kosm_host_pipelines *p)
+{
+   uint64_t none = 0;
+   if (!p || !atomic_compare_exchange_strong(&p->hurry_ns, &none, now_ns() + KOSM_PIPELINE_HURRY_MS * NSEC_PER_MSEC))
+      return;
+   dispatch_group_enter(p->inflight);
+   /* the class also carries what is queued before it past background */
+   dispatch_async(p->save_queue, dispatch_block_create_with_qos_class(
+      DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_USER_INITIATED, 0, ^{
+         save_now(p);
+         atomic_store(&p->hurry_ns, UINT64_MAX);
+         dispatch_group_leave(p->inflight);
+      }));
+}
+
 /* Pipelines */
 
 /* The archiver builds what the builder built, one at a time, then a save
@@ -1241,6 +1262,11 @@ save_in_time(struct kosm_host_pipelines *p)
 static void
 archive_one(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute, uint64_t large_bytes)
 {
+   const uint64_t hurry = atomic_load(&p->hurry_ns);
+   if (hurry && now_ns() >= hurry) {
+      dispatch_async(p->save_queue, ^{ archive_one(p, d, compute, large_bytes); });
+      return;
+   }
    @autoreleasepool {
       if (kosm_host_pipeline_test_archive_ms)
          usleep(kosm_host_pipeline_test_archive_ms * 1000u);
@@ -2063,6 +2089,7 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       return;
    if (p->reporter)
       dispatch_source_cancel(p->reporter);
+   kosm_host_pipelines_stopping(p);
    dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
    dispatch_group_wait(p->inflight, DISPATCH_TIME_FOREVER);
    /* A waiter may have finished the build while its original queue turn
