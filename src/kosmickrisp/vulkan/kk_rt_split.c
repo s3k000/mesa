@@ -128,6 +128,8 @@ kk_rt_split_finish(struct kk_device *dev)
    if (!k)
       return;
    kk_rt_split_heed(dev); /* the last launches, for the log */
+   if (kk_rt_stats() && kk_rt_split_mode() == KK_RT_SPLIT_RULE)
+      kk_rt_say_launches(k);
    /* Jobs that a queue still has when it is destroyed are not cleaned up. */
    mtx_lock(&k->lock);
    k->closing = true;

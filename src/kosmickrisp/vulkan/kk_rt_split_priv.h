@@ -50,6 +50,9 @@ struct kk_rt_kernels {
    bool ask[KK_RT_WRONG_SLOTS];
    uint32_t cookies[KK_RT_WRONG_SLOTS]; /* the last pipeline there, for the log */
    uint32_t mistakes;
+   /* With KK_KOSM_RT_STATS=1: launches for which nobody waited, and why the
+    * driver did for the others */
+   uint32_t placed, unknown, unready, distrusted;
    struct util_queue queue;
    bool closing; /* the device goes: what waits in the queue is not made */
    uint32_t made, reused;
@@ -115,5 +118,7 @@ bool kk_rt_has_raygen(const struct kk_rt_split *split, uint32_t id);
 /* kk_rt_rule.c, both under the lock */
 bool kk_rt_may_offer(const struct kk_rt_split *split, struct split_try *t);
 void kk_rt_heed_mistakes(struct kk_rt_kernels *k);
+/* For KK_KOSM_RT_STATS=1 */
+void kk_rt_say_launches(const struct kk_rt_kernels *k);
 
 #endif /* KK_RT_SPLIT_PRIV_H */

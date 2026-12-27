@@ -61,7 +61,8 @@ bool mtl_device_is_lost(mtl_device *d) { return false; }
 void kosm_compute_put_pipeline(uint32_t *place, mtl_compute_pipeline_state *p) { *place = (uint32_t)((__typeof__(&kernels[0]))p - kernels); }
 
 /* --- the rest of the driver --- */
-bool kk_rt_stats(void) { return false; }
+static bool stats;
+bool kk_rt_stats(void) { return stats; }
 bool kk_rt_stats_gpu(void) { return false; }
 bool kk_rt_plans_inline(const struct kk_rt_pipeline *p) { return false; }
 VkResult
@@ -76,7 +77,7 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj, uint64_t size
 void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo) { free(bo->cpu); free(bo); }
 static uint8_t dark[1]; /* stands for a buffer that the CPU cannot read */
 void *mtl_get_contents(mtl_buffer *b) { return b == (void *)dark ? NULL : (void *)b; }
-static uint32_t said_left_out, said_all_the_same;
+static uint32_t said_left_out, said_all_the_same, counted[4];
 void
 mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...)
 {
@@ -86,6 +87,8 @@ mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...)
    vsnprintf(t, sizeof(t), format, a);
    va_end(a);
    if (strstr(t, "was left out")) p_atomic_inc(&said_left_out);
+   uint32_t n[4];
+   if (sscanf(t, "kk: %u launches of split pipelines went on at once. The driver asked the GPU for %u with an unknown shader, %u whose kernel was not ready, %u after", n, n + 1, n + 2, n + 3) == 4) memcpy(counted, n, sizeof(n));
    if (strstr(t, "it ran all the same")) p_atomic_inc(&said_all_the_same);
    if (getenv("LOUD")) puts(t);
 }
@@ -602,6 +605,31 @@ queues(void)
    kk_rt_tables_finish(dev);
 }
 
+/* What the statistics count */
+static void
+counts(void)
+{
+   struct kk_device *dev = device();
+   struct world *w = world(dev, 0);
+   struct kk_rt_split *p = pipeline(dev, 100, 40, 70);
+   stats = true;
+   dev->rt.tables->found = calloc(1, sizeof(struct kk_bo)), dev->rt.tables->found->cpu = calloc(1, 4);
+   put(w, UP, 101);
+   launch(w, p, UP, true), go(w); /* its kernel is not there */
+   compiler_rests(w);
+   launch(w, p, UP, true), launch(w, p, UP, true), go(w);
+   launch(w, p, GPU, true), go(w), drain(w); /* nobody knows */
+   put(w, UP + 64, 102);
+   copy(w, UP, GPU, 64), launch(w, p, GPU, true), go(w), drain(w);
+   by_shader(w, GPU, 110), launch(w, p, GPU, true), go(w), drain(w);
+   launch(w, p, UP, true), go(w);
+   kk_rt_split_unref(p);
+   kk_rt_split_finish(dev);
+   CHECK(counted[0] == 4 && counted[1] == 1 && counted[2] == 1 && counted[3] == 1);
+   kk_rt_tables_finish(dev);
+   stats = false;
+}
+
 static void
 nothing_followed(void)
 {
@@ -627,6 +655,7 @@ main(int argc, char **argv)
    RUN(wrong);
    RUN(open_queue);
    RUN(queues);
+   RUN(counts);
    RUN(nothing_followed);
    printf("%s, %d checks, a helper that %s\n", bad ? "FAIL" : "PASS", checks, tells ? "tells when a kernel is ready" : "does not tell");
    return bad != 0;

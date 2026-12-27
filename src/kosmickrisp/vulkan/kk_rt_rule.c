@@ -66,6 +66,28 @@ kk_rt_cuts_expect(struct kk_cmd_buffer *cmd)
    }
 }
 
+static bool
+tally(struct kk_rt_kernels *k, uint32_t *what, bool placed)
+{
+   if (kk_rt_stats()) {
+      mtx_lock(&k->lock);
+      ++*what;
+      if ((k->placed + k->unknown + k->unready + k->distrusted) % 1024 == 0)
+         kk_rt_say_launches(k);
+      mtx_unlock(&k->lock);
+   }
+   return placed;
+}
+
+void
+kk_rt_say_launches(const struct kk_rt_kernels *k)
+{
+   mesa_logi("kk: %u launches of split pipelines went on at once. The driver "
+             "asked the GPU for %u with an unknown shader, %u whose kernel was "
+             "not ready, %u after a wrong guess",
+             k->placed, k->unknown, k->unready, k->distrusted);
+}
+
 bool
 kk_rt_cut_place(struct kk_device *dev, mtl_command_queue *queue,
                 struct kk_rt_cut *cut)
@@ -80,8 +102,9 @@ kk_rt_cut_place(struct kk_device *dev, mtl_command_queue *queue,
 
    mtl_compute_pipeline_state *pso = NULL;
    mtx_lock(&k->lock);
-   if (k->ask[split->cookie % KK_RT_WRONG_SLOTS] ||
-       k->mistakes >= KK_RT_WRONG_MOST)
+   const bool ask = k->ask[split->cookie % KK_RT_WRONG_SLOTS] ||
+                    k->mistakes >= KK_RT_WRONG_MOST;
+   if (ask)
       cut->guess = 0;
    for (uint32_t i = 0; cut->guess && i < split->try_count; i++) {
       if (split->tries[i].id == cut->guess)
@@ -94,18 +117,18 @@ kk_rt_cut_place(struct kk_device *dev, mtl_command_queue *queue,
       pso = whole;
       expected = 0;
    } else if (!cut->guess) {
-      return false;
+      return tally(k, ask ? &k->distrusted : &k->unknown, false);
    } else if (!kk_rt_is_ready(split, pso)) {
 #if KK_REMOTE
       /* The GPU cannot be asked before somebody signals, maybe this thread. */
       if (!kosm_queue_is_open(queue))
-         return false;
+         return tally(k, &k->unready, false);
 #endif
       const char *why;
-      pso = kk_rt_wait_for_kernel(split, cut->guess, kk_rt_get_kernel(split, cut->guess),
-                            &why);
+      pso = kk_rt_wait_for_kernel(split, cut->guess,
+                                  kk_rt_get_kernel(split, cut->guess), &why);
       if (!pso)
-         return false;
+         return tally(k, &k->unready, false);
    }
    if (pso == kk_rt_ready_whole(split))
       expected = 0; /* it became ready meanwhile */
@@ -114,7 +137,7 @@ kk_rt_cut_place(struct kk_device *dev, mtl_command_queue *queue,
 #if KK_REMOTE
    kosm_compute_put_pipeline(cut->place, pso);
 #endif
-   return true;
+   return tally(k, &k->placed, true);
 }
 
 void

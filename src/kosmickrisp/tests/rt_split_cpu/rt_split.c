@@ -77,6 +77,7 @@ uint64_t kosm_queue_last_commit(mtl_command_queue *q) { return 1; }
 bool kosm_queue_has_completed(mtl_command_queue *q, uint64_t no) { return p_atomic_read(&completed) >= no; }
 bool mtl_device_is_lost(mtl_device *d) { return p_atomic_read(&lost); }
 void kosm_compute_put_pipeline(uint32_t *place, mtl_compute_pipeline_state *p) { *place = *(uint32_t *)p; }
+bool kk_rt_stats(void) { return false; }
 /* What the CPU knows of records is for tests/rt_rule_cpu. */
 uint32_t kk_rt_tables_last_launch(const struct kk_cmd_buffer *cmd) { return 0; }
 uint32_t kk_rt_tables_guess(const struct kk_cmd_buffer *cmd, uint32_t launch) { return 0; }
