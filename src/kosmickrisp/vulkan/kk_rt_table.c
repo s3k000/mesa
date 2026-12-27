@@ -55,6 +55,8 @@ struct kk_rt_launch {
 };
 
 #define KK_RT_LAUNCH_SLOTS 4096u
+/* Copies are looked through for records up to this size. */
+#define KK_RT_TABLE_MAX_BYTES (8u << 20)
 
 struct kk_rt_tables {
    simple_mtx_t lock;
@@ -285,7 +287,9 @@ follow_copy(struct kk_rt_tables *t, const struct kk_rt_copy *copy)
 
    uint64_t left = 0;
    const uint8_t *cpu = bytes_at(t, copy->src, &left, NULL);
-   if (cpu) {
+   if (cpu && copy->size > KK_RT_TABLE_MAX_BYTES) {
+      /* No table, but something else in the place of one */
+   } else if (cpu && t->raygens->entries) {
       left = MIN2(left, copy->size);
       /* Records lie at multiples of the handle's size in the GPU's memory */
       for (uint64_t at = align64(copy->dst, KK_RT_HANDLE_ALIGN) - copy->dst;

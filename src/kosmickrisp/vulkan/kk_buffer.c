@@ -12,6 +12,7 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
+#include "kk_rt_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #if KK_REMOTE && !defined(_WIN32)
@@ -19,7 +20,6 @@
 #endif
 
 #if KK_REMOTE
-#include "kk_rt_table.h"
 #include "kk_tiled.h"
 #include "kosmickrisp/bridge/remote/kosm_tiles_guest.h"
 #endif

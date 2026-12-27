@@ -1045,6 +1045,8 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .indirect_dims_addr = dims_addr,
       .max_steps = kk_rt_max_steps(),
       .report_addr = report_address(dev),
+      .found_addr = kk_rt_tables_note_launch(cmd, pipeline,
+                                             tables ? tables[0].addr : 0),
    };
    struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
    if (unlikely(!params_ptr.gpu))
