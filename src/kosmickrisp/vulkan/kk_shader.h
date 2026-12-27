@@ -64,6 +64,9 @@ struct kk_shader_info {
    /* Bitmask of descriptor sets accessed by texture/image/texel ops. */
    uint32_t used_tex_sets_mask;
 
+   /* It writes to buffers or images, by itself and not by our lowering */
+   bool writes_memory;
+
    /* Outputs a VS, or a TES followed by a GS, writes for the next stage */
    uint64_t outputs_written;
 

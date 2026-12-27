@@ -1675,6 +1675,22 @@ fs_uses_flat_varying(nir_shader *nir)
    return false;
 }
 
+static bool
+writes_memory(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_intrinsic_writes_external_memory(
+                   nir_instr_as_intrinsic(instr)))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static void
 gather_shader_info(struct kk_shader *shader, nir_shader *nir,
                    const struct vk_graphics_pipeline_state *state)
@@ -3214,6 +3230,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       }
    }
 #endif
+   uint32_t writes = 0; /* a bit for each shader with writes_memory */
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
       nir_shader *nir = info->nir;
@@ -3264,6 +3281,9 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
          return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
       }
+      /* Before anything of ours writes */
+      if (writes_memory(nir))
+         writes |= BITFIELD_BIT(i);
       if (pdev->vk.supported_features.pipelineStatisticsQuery && !nir->info.internal &&
           !(rate != KK_RATE_OFF && nir->info.stage == MESA_SHADER_FRAGMENT) &&
           nir->info.stage != MESA_SHADER_GEOMETRY)
@@ -3506,6 +3526,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       }
 
       shaders[i]->info.used_tex_sets_mask = used_tex_sets[i];
+      shaders[i]->info.writes_memory = writes & BITFIELD_BIT(i);
       if (shaders[i]->info.stage == MESA_SHADER_MESH) {
          shaders[i]->info.pair_mesh_grid = pair_mesh_grid;
          shaders[i]->info.mesh_spill_bytes = mesh_spill_bytes;
