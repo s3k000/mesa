@@ -127,6 +127,18 @@ print_totals(const struct kk_rt_tables *t)
              t->by_copy, t->by_none);
 }
 
+/* Those that were launched, or all */
+static void
+print_pipelines(const struct kk_rt_tables *t, bool all)
+{
+   hash_table_u64_foreach(t->pipelines, e) {
+      const struct kk_rt_noted *noted = e.data;
+      if (all || noted->launches)
+         mesa_logi("kk: ray tracing pipeline %u of %u stages had %u launches",
+                   noted->cookie, noted->stages, noted->launches);
+   }
+}
+
 void
 kk_rt_tables_finish(struct kk_device *dev)
 {
@@ -136,12 +148,9 @@ kk_rt_tables_finish(struct kk_device *dev)
    kk_rt_tables_report(dev);
    if (t->launches)
       print_totals(t);
-   hash_table_u64_foreach(t->pipelines, e) {
-      struct kk_rt_noted *noted = e.data;
-      mesa_logi("kk: ray tracing pipeline %u of %u stages had %u launches",
-                noted->cookie, noted->stages, noted->launches);
-      free(noted);
-   }
+   print_pipelines(t, true);
+   hash_table_u64_foreach(t->pipelines, e)
+      free(e.data);
    _mesa_hash_table_u64_destroy(t->pipelines);
    dev->rt.tables = NULL;
    kk_destroy_bo(dev, t->found);
@@ -496,6 +505,9 @@ kk_rt_tables_report(struct kk_device *dev)
       }
       if (!known || t->launches % 4096 == 0)
          print_totals(t);
+      /* A game may be ended before the end */
+      if (t->launches % 1024 == 0)
+         print_pipelines(t, false);
    }
    simple_mtx_unlock(&t->lock);
 }

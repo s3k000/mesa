@@ -121,6 +121,7 @@ int main(void)
    /* More launches than there are words, answered late, in no order, some never */
    const uint32_t before = dev->rt.tables->launches; uint32_t answered = 0;
    for (uint32_t k = 0; k < 3 * KK_RT_LAUNCH_SLOTS + 7; k++) { w = kk_rt_tables_note_launch(cmd, &pipe_, 0x10000 + 64); kk_rt_tables_submit(cmd); if (k % 5) { gpu(w, 101); answered++; } next(); if (k % 97 == 0) kk_rt_tables_report(dev); }
+   CHECK(strstr(about, " launches") && !strstr(about, "first")); /* the counts come meanwhile, too */ about[0] = 0;
    kk_rt_tables_report(dev); CHECK(dev->rt.tables->launches == before + answered); CHECK(dev->rt.tables->by_none == 5);
    kk_rt_tables_finish(dev); CHECK(!dev->rt.tables); CHECK(strstr(about, " had 1 launches") || strstr(about, " had 2 launches"));
 
