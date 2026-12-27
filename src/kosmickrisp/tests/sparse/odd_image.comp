@@ -1,25 +1,28 @@
 #version 460
 #extension GL_ARB_sparse_texture2 : require
-// A sampler with a border of its own (x: outside, y: a mapped tile, z: a hole), and a cube as a storage image.
+// A sampler with a border of its own (x: outside, y: a mapped tile, z: a hole), or a cube as a storage image.
 layout(local_size_x = 8) in;
-layout(push_constant) uniform P { uint cube, level, face; };
+layout(push_constant) uniform P { uint face; };
 layout(set = 0, binding = 0, std430) buffer Out { uvec4 o[]; };
-layout(set = 0, binding = 4) uniform sampler2DArray t;
+#ifdef CUBE
 layout(set = 0, binding = 5, rgba8) readonly uniform imageCube c;
+#else
+layout(set = 0, binding = 4) uniform sampler2DArray t;
+#endif
 uint bits(vec4 v) { return packUnorm4x8(v); }
 void main() {
    const uint i = gl_GlobalInvocationID.x;
    vec4 v = vec4(0), g = vec4(0);
    int code = 0, codes = 0;
-   if (cube != 0) {
-      if (i >= 4) return;
-      code = sparseImageLoadARB(c, ivec3(int(i % 2) * 128 + 5, int(i / 2) * 128 + 5, face), v);
-      codes = code;
-   } else {
-      if (i >= 3) return;
-      const vec2 at = i == 0 ? vec2(-0.5, 0.25) : i == 1 ? vec2(0.25, 0.25) : vec2(0.75, 0.25);
-      code = sparseTextureLodARB(t, vec3(at, 0), 0.0, v);
-      codes = sparseTextureGatherARB(t, vec3(at, 0), g, 1);
-   }
+#ifdef CUBE
+   if (i >= 4) return;
+   code = sparseImageLoadARB(c, ivec3(int(i % 2) * 128 + 5, int(i / 2) * 128 + 5, face), v);
+   codes = code;
+#else
+   if (i >= 3) return;
+   const vec2 at = i == 0 ? vec2(-0.5, 0.25) : i == 1 ? vec2(0.25, 0.25) : vec2(0.75, 0.25);
+   code = sparseTextureLodARB(t, vec3(at, 0), 0.0, v);
+   codes = sparseTextureGatherARB(t, vec3(at, 0), g, 1);
+#endif
    o[i] = uvec4(bits(v), bits(g), sparseTexelsResidentARB(code) ? 1 : 0, sparseTexelsResidentARB(codes) ? 1 : 0);
 }

@@ -6,7 +6,8 @@
  * buffer, a mip tail of many tiles bound in parts, borders, cubes, elements of three
  * components and of 64 bits. Part of sparse.c.
  */
-#include "odd_image_comp.h"
+#include "odd_border_comp.h"
+#include "odd_cube_comp.h"
 #include "odd_r64_comp.h"
 #include "odd_texel_comp.h"
 
@@ -121,10 +122,10 @@ static void test_tail(void)
 }
 
 /* The left tile of the first row is bound, of the whole image or of faces 1 and 4. */
-static void test_odd(void)
+static void odd(uint32_t cube)
 {
-   VkPipeline p_image = compute(odd_image_comp, sizeof(odd_image_comp));
-   for (uint32_t cube = !has_border; cube < 2; cube++) {
+   if (cube || has_border) {
+      VkPipeline p_image = cube ? compute(odd_cube_comp, sizeof(odd_cube_comp)) : compute(odd_border_comp, sizeof(odd_border_comp));
       more_flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
       struct img m = image(VK_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, cube ? 6 : 1,
                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
@@ -159,7 +160,7 @@ static void test_odd(void)
             (100 + i) * TILE, 128, 0, {m.aspect, 0, i, 1}, {0, 0, 0}, {128, 128, 1}});
       barrier();
       for (uint32_t face = 0; face < m.layers; face++) {
-         dispatch(p_image, s, (uint32_t[]){cube, 0, face}, 12, 8);
+         dispatch(p_image, s, &face, 4, 8);
          CmdCopyBuffer_(cmd, out.b, out.b, 1, &(VkBufferCopy){0, 65536 + face * 64, 64});
          barrier();
       }
@@ -186,6 +187,9 @@ static void test_odd(void)
       FreeMemory_(dev, heap, NULL);
    }
 }
+
+static void test_border(void) { odd(0); }
+static void test_cube(void) { odd(1); }
 
 /* Tiles 1 and 3 of 4 are bound; elements of 12 bytes from byte 12 on, and of 8 bytes from tile 1 on. */
 static void test_elements(void)

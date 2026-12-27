@@ -633,6 +633,7 @@ static void start(void)
       extensions[n++] = "VK_EXT_custom_border_color";
    if (has_r64)
       extensions[n++] = "VK_EXT_shader_image_atomic_int64";
+   printf("borders of one's own %d, elements of 64 bits %d\n", has_border, has_r64);
    open_device(n, extensions);
    out = host_buffer(1u << 20);
    staging = host_buffer(256 * TILE); /* tile v is of bytes v */
@@ -699,7 +700,7 @@ static void start(void)
 int main(int argc, char **argv)
 {
    static const struct test tests[] = {
-      {"apart", test_apart}, {"largest", test_largest}, {"tail", test_tail}, {"odd", test_odd}, {"elements", test_elements},
+      {"apart", test_apart}, {"largest", test_largest}, {"tail", test_tail}, {"border", test_border}, {"cube", test_cube}, {"elements", test_elements},
       {"shapes", test_shapes}, {"buffer", test_buffer}, {"uint", test_uint}, {"filter", test_filter}, {"draw", test_draw},
       {"blocks", test_blocks}};
    setvbuf(stdout, NULL, _IONBF, 0);
