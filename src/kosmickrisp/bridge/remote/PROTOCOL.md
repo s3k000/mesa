@@ -1368,6 +1368,10 @@ rule.
 3. full barrier, then reads `ctx_wait[ctx]`; if non-zero it raises MSI vector 2 (through its socket
    to `pvg-fwd`, like the PVG device's interrupts today), at most once per pass over its completions.
 
+Metal keeps the feedback of a commit back while a wait queued behind it is not over, though the work is
+done. So before a `QUEUE_WAIT` or `QUEUE_WAIT_CTX` the helper puts an empty commit of its own when the
+queue has a commit that is not complete: a guest may wait for that one first and end the wait then.
+
 **Shared events.** Event slots are not written from commit feedback (a submit with only waits and
 signals has none, and a queue wait between commit and signal would make the copy early). For every
 `QUEUE_SIGNAL` on a shared event and every `EVENT_SET` the helper registers Metal's own notification

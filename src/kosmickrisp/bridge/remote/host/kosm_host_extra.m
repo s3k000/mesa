@@ -969,6 +969,46 @@ drain_guest_waits(struct kh_queue *q)
    return KOSM_ERR_NONE;
 }
 
+/* Before the queue waits for an event of the guest's: Metal does the work before the
+ * wait at once, but keeps its feedback back until the wait is over, for every commit
+ * that is not empty (macOS 27.3, an M6: 192 of 192, a fill is enough). The guest
+ * may be about to wait for that very commit and end the wait afterwards. It would
+ * stand still until Metal gives up, and the context would be lost. With an empty
+ * commit in between the feedback comes at once (400 of 400). */
+#define EMPTY_USES 4096u /* some 140 bytes each */
+
+void
+kh_x_before_wait(struct kh_queue *q)
+{
+   const uint64_t last = atomic_load_explicit(&q->submitted_seq, memory_order_relaxed);
+   const uint64_t done = atomic_load_explicit((_Atomic uint64_t *)&q->done_upto, memory_order_acquire);
+   if (kh_no_gpu || last == q->empty_seq || done >= last)
+      return;
+   @autoreleasepool {
+      id<MTL4CommandQueue> queue = q->mtl_queue;
+      const uint32_t other = !q->empty_turn;
+      if (q->empty_uses >= EMPTY_USES && done > q->empty_last[other]) {
+         /* a later commit is complete, so all that the other one made is, too */
+         [(id<MTL4CommandAllocator>)q->empty_alloc[other] reset];
+         q->empty_turn = other;
+         q->empty_uses = 0;
+      }
+      if (!q->empty_cb)
+         q->empty_cb = [queue.device newCommandBuffer];
+      if (!q->empty_alloc[q->empty_turn])
+         q->empty_alloc[q->empty_turn] = [queue.device newCommandAllocator];
+      id<MTL4CommandBuffer> cb = q->empty_cb;
+      if (!cb || !q->empty_alloc[q->empty_turn])
+         return;
+      [cb beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)q->empty_alloc[q->empty_turn]];
+      [cb endCommandBuffer];
+      [queue commit:&cb count:1];
+      q->empty_last[q->empty_turn] = last;
+      q->empty_uses++;
+      q->empty_seq = last;
+   }
+}
+
 bool
 kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
 {

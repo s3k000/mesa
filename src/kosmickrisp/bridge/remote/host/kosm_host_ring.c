@@ -994,11 +994,13 @@ encode_main(void *arg)
             kh_x_notify(w->event->listener_ctx, w->event->mtl, w->value);
          break;
       case KOSM_OP_QUEUE_WAIT:
+         kh_x_before_wait(q);
          mtl_wait_for_event(q->mtl_queue, w->event->mtl, w->value);
          q->pending_event_wait = true;
          break;
       case KOSM_OP_QUEUE_WAIT_CTX:
          if (w->wait_event) {
+            kh_x_before_wait(q);
             mtl_wait_for_event(q->mtl_queue, w->wait_event, w->value);
             q->pending_event_wait = true;
             mtl_release(w->wait_event);

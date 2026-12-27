@@ -573,6 +573,11 @@ struct kh_queue {
    struct kh_multi *multi;            /* from the first S_MULTI_PREPARE on */
    bool multi_late;                   /* the last completion frees it (under ctx->compl_lock) */
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
+   /* kh_x_before_wait(): an empty command buffer, and what it is made with, by turns */
+   void *empty_cb, *empty_alloc[2];
+   uint64_t empty_last[2];            /* the queue's last commit before its last use */
+   uint32_t empty_uses, empty_turn;
+   uint64_t empty_seq;                /* the last commit that has one behind it */
    /* late barriers: an encoder's last barrierAfterStages, moved to the next
     * encoders of this queue that have its stages as barrierAfterQueueStages */
    uint32_t pend_after, pend_before;
@@ -1073,6 +1078,7 @@ void *kh_x_new_tiled_buffer(void *device, uint64_t size);
 void *kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64_t *layout);
 bool kh_x_tiles_own(void *device, void *own[2]);
 bool kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w);
+void kh_x_before_wait(struct kh_queue *q);
 void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);
