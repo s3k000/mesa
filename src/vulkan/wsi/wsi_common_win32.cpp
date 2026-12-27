@@ -348,6 +348,20 @@ wsi_win32_surface_get_capabilities2(VkIcdSurfaceBase *surface,
          break;
       }
 
+      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR: {
+         VkSurfaceCapabilitiesPresentId2KHR *id2 =
+            (VkSurfaceCapabilitiesPresentId2KHR *)ext;
+         id2->presentId2Supported = VK_TRUE;
+         break;
+      }
+
+      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR: {
+         VkSurfaceCapabilitiesPresentWait2KHR *wait2 =
+            (VkSurfaceCapabilitiesPresentWait2KHR *)ext;
+         wait2->presentWait2Supported = VK_TRUE;
+         break;
+      }
+
       case VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT: {
          VkSwapchainFlagsSurfaceCapabilitiesEXT *surface_caps = (VkSwapchainFlagsSurfaceCapabilitiesEXT*)ext;
          VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
@@ -1167,8 +1181,11 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       RECT *rects = NULL;
       if (rect_count > 0) {
          rects = (RECT *)malloc(rect_count * sizeof(RECT));
-         if (!rects)
+         if (!rects) {
+            wsi_win32_signal_present_id(chain, present_id,
+                                        VK_ERROR_OUT_OF_HOST_MEMORY);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
          for (uint32_t r = 0; r < rect_count; r++) {
             rects[r].left = damage->pRectangles[r].offset.x;
             rects[r].top = damage->pRectangles[r].offset.y;
