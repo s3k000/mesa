@@ -16,6 +16,8 @@
 #include <stdint.h>
 
 struct kk_cmd_buffer;
+struct kk_rt_pipeline;
+struct kk_rt_split;
 struct kk_device;
 struct nir_shader;
 struct vk_pipeline_layout;
@@ -127,6 +129,17 @@ static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
  * Pipelines without a stack have no such loop. */
 #define KK_RT_MAX_STEPS (1u << 24)
 
+/* What a shader may lead to */
+#define KK_RT_REACHES_TRACE    (1u << 0) /* a traversal, and miss shaders */
+#define KK_RT_REACHES_CHIT     (1u << 1)
+#define KK_RT_REACHES_ANYHIT   (1u << 2)
+#define KK_RT_REACHES_CALLABLE (1u << 3)
+uint32_t kk_rt_reach(const struct nir_shader *nir);
+/* Whether kk_rt_build_uber_shader would first try to inline */
+bool kk_rt_plans_inline(const struct kk_rt_pipeline *pipeline);
+/* The sizes of the stacks, which that sets too */
+VkResult kk_rt_measure_stacks(struct kk_rt_pipeline *pipeline);
+
 /* KK_KOSM_RT_STATS=1 */
 bool kk_rt_stats(void);
 /* KK_RT_MAX_STEPS or less */
@@ -157,8 +170,13 @@ static_assert(sizeof(struct kk_rt_indirect_prep_args) == 64,
  * which Metal has compiled already, in this run or an earlier one. */
 struct kk_rt_known_shader {
    uint8_t key[32];
+   /* Its NIR, serialized, where pipelines are split (kk_rt_split.h) */
+   void *nir;
+   size_t nir_size;
+   uint32_t reach; /* KK_RT_REACHES_* */
    uint32_t id;
    uint32_t resume_count, first_resume_id;
+   uint32_t stack_size; /* 0: not measured yet */
 };
 
 struct kk_rt_stage {
@@ -189,6 +207,12 @@ struct kk_rt_pipeline {
    uint32_t max_recursion_depth;
    uint32_t default_stack_size;
    uint32_t min_stack_size;
+   /* Kernels for one ray generation shader each (kk_rt_split.h), or NULL.
+    * There is no uber_pso then. */
+   struct kk_rt_split *split;
+   /* For kk_rt_build_uber_shader: the only one that the kernel may run, or 0 */
+   uint32_t only_raygen;
+   bool never_inline;
    uint32_t used_tex_sets_mask;
 
    uint32_t stage_count;
@@ -206,6 +230,14 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
 #if KK_RAY_QUERY && KK_AIR
 void kk_rt_device_init(struct kk_device *dev);
 void kk_rt_device_finish(struct kk_device *dev);
+/* The words at report_addr: a launch reached its bound, that is logged, a kernel
+ * found another shader's record than its own */
+#define KK_RT_REPORT_BOUND  0u
+#define KK_RT_REPORT_LOGGED 1u
+#define KK_RT_REPORT_WRONG  2u
+/* Makes them, for pipelines with a stack */
+void kk_rt_make_report(struct kk_device *dev);
+
 /* Logs once when a launch has reached its bound. For whenever work is done. */
 void kk_rt_report_bound(struct kk_device *dev);
 /* The ID of the first of `count` parts of a shader, 0 without memory. */

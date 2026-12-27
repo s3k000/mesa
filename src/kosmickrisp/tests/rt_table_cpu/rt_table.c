@@ -16,6 +16,9 @@ static bool stats = true;
 static char last[1024];
 
 bool kk_rt_stats(void) { return stats; }
+static int mode; static uint32_t chosen, choices;
+int kk_rt_split_mode(void) { return mode; }
+void kk_rt_split_bind(struct kk_rt_split *split, uint32_t raygen, uint32_t *place) { chosen = raygen; choices++; *place = raygen; }
 VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj, uint64_t size, uint64_t align, struct kk_bo **out) { *out = &found_bo; return VK_SUCCESS; }
 void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo) {}
 /* The test's Metal buffers are their bytes; one address stands for memory without. */
@@ -117,5 +120,21 @@ int main(void)
 
    /* Without the switch nothing is kept */
    stats = false; kk_rt_tables_init(dev); CHECK(!dev->rt.tables); upload.is_rt_table = false; kk_rt_tables_note_buffer(dev, &upload); kk_rt_tables_note_copy(cmd, 1, 2, 64); CHECK(!cmd->rt_copies.size); CHECK(!kk_rt_tables_note_launch(cmd, &pipe_, 0x10000)); kk_rt_tables_submit(cmd); kk_rt_tables_report(dev); kk_rt_tables_finish(dev);
+
+   /* The choice of a kernel, without the statistics */
+   mode = 1; kk_rt_tables_init(dev); CHECK(dev->rt.tables); for (uint32_t id = 100; id < 200; id++) kk_rt_tables_note_raygen(dev, id);
+   gpu_only.is_rt_table = false; kk_rt_tables_note_buffer(dev, &gpu_only); upload.is_rt_table = false; kk_rt_tables_note_buffer(dev, &upload);
+   struct kk_rt_pipeline split = {.pipeline_cookie = 4, .split = (void *)&split}; uint32_t place = 7;
+#define LAUNCH(p, at) CHECK(!kk_rt_tables_note_launch(cmd, p, at)); kk_rt_tables_set_place(cmd, &place)
+   put(up + 64, 101); LAUNCH(&split, 0x10000 + 64); CHECK(!choices); kk_rt_tables_submit(cmd); CHECK(choices == 1 && place == 101); /* it can be read */
+   cmd->submitted = true; put(up + 64, 102); kk_rt_tables_submit(cmd); CHECK(choices == 1 && place == 101); next(); /* again: the choice stays */
+   put(up + 512, 103); kk_rt_tables_note_copy(cmd, 0x10000 + 512, 0x20000, 32); kk_rt_tables_submit(cmd); CHECK(choices == 1); next(); memset(up + 512, 0, 32);
+   LAUNCH(&split, 0x20000); kk_rt_tables_submit(cmd); CHECK(place == 103); next(); /* a copy of earlier work */
+   put(up + 512, 104); put(up + 64, 101); kk_rt_tables_note_copy(cmd, 0x10000 + 512, 0x10000 + 64, 32); LAUNCH(&split, 0x10000 + 64); kk_rt_tables_submit(cmd); CHECK(place == 104); next(); /* a copy over what can be read still */
+   LAUNCH(&split, 0x20000 + 4096); kk_rt_tables_submit(cmd); CHECK(place == 0); next(); /* only the GPU knows */
+   LAUNCH(&split, 0); kk_rt_tables_submit(cmd); CHECK(place == 0); next(); /* indirect */
+   const uint32_t c = choices; CHECK(!kk_rt_tables_note_launch(cmd, &pipe_, 0x10000)); kk_rt_tables_submit(cmd); CHECK(choices == c); next(); /* a pipeline that is not split */
+   place = 9; CHECK(!kk_rt_tables_note_launch(cmd, &split, 0x10000)); kk_rt_tables_submit(cmd); CHECK(choices == c && place == 9); next(); /* a launch that was given up while recording */
+   kk_rt_tables_report(dev); kk_rt_tables_finish(dev);
    printf("%s, %d checks\n", bad ? "FAIL" : "PASS", checks); return bad != 0;
 }

@@ -1468,6 +1468,25 @@ mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
    cb->pipeline = p->h.id;
 }
 
+uint32_t *
+mtl_compute_leave_pipeline_place(mtl_compute_encoder *encoder)
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   uint32_t *p = s_reserve(cb, 8);
+   p[0] = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 2, 0);
+   p[1] = 0;
+   cb->pipeline = 0;
+   return &p[1];
+}
+
+void
+mtl_compute_fill_pipeline_place(uint32_t *place,
+                                mtl_compute_pipeline_state *state_handle)
+{
+   const struct kosm_named *p = state_handle;
+   __atomic_store_n(place, p ? p->h.id : 0u, __ATOMIC_RELEASE);
+}
+
 void
 mtl_compute_set_argument_table(mtl_compute_encoder *encoder,
                                mtl_argument_table *table)

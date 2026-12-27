@@ -82,11 +82,54 @@ def order(driver, name):
             u = u0[:]; R.shuffle(u) if k else None; seen.add(kernel(f'{work}/order-{name}', 3 if form == 'stack' else 1, sum(u, []), driver, form)[0])
         forms.append(len(seen))
     return forms
+SPLITS = {  # one kernel for each ray generation shader (KK_KOSM_RT_SPLIT): depth, ray generation shaders, the rest, scene
+ 'hits': (3, 'plain two shadow opaque only', 'sky.rmiss sky2.rmiss hit.rchit +skip.rahit more.rchit +stop.rahit', SOFT), 'boxes': (1, 'shadow plain opaque', 'sky.rmiss hit.rchit +box.rint hit2.rchit +box.rint +skip.rahit', BOX),
+ 'callables': (1, 'call plain only', 'sky.rmiss hit.rchit leaf.rcall nest.rcall', WALLS), 'one shader twice': (2, 'plain plain loop', 'sky.rmiss hit.rchit hit2.rchit more.rchit', WALLS)}
+def compile_run(o, d, t, depth):
+    os.makedirs(o, exist_ok=True); open(o + '/k.bc', 'wb').write(d[d.index(b'\xde\xc0\x17\x0b'):])
+    must(run([L + 'llvm-dis', o + '/k.bc', '-o', o + '/k.ll'])); must(run([sys.executable, '-I', here + '/tocpu.py', o + '/k.ll', o + '/cpu.ll']))
+    open(o + '/handles', 'w').write(t + 'stack %d depth %d\n' % (max(int(x) for x in re.findall(r'stack (\d+)', t)) + 64, depth))
+    must(run([L + 'clang', '-O1', '-w', '-fsanitize=address,undefined', '-Wno-override-module', o + '/cpu.ll', here + '/cpu.c', '-o', o + '/run', '-isysroot', sdk])); return o
+def make(o, depth, stages, driver, split):
+    os.makedirs(o, exist_ok=True)
+    for f in os.listdir(o):
+        if f.endswith('.metallib'): os.unlink(f'{o}/{f}')
+    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', KK_KOSM_RT_INLINE='0', KK_KOSM_RT_SPLIT=split)
+    t = must(run([work + '/shape', str(depth)] + [re.sub(r'(\.r\w+)', r'\1.spv', s) for s in stages], env=env, cwd=work))
+    return [open(f'{o}/{f}', 'rb').read() for f in sorted(os.listdir(o)) if f.endswith('.metallib')], t.stdout + t.stderr
+def split(name):
+    out = []; bad = 0; depth, rg, rest, scene = SPLITS[name]; rgens = rg.split(); base = f'{work}/split-{name}'.replace(' ', '_')
+    try:
+        stages = [r + '.rgen' for r in rgens] + rest.split(); libs, t = make(base, depth, stages, drv, '2'); kinds = list(dict.fromkeys(rgens))
+        if len(libs) != len(kinds) + 1: raise RuntimeError(f'{len(libs)} kernels for {len(kinds)} shaders')
+        r, rt = make(base + '-ref', depth, stages, ref or drv, '0'); r = compile_run(base + '-ref', r[0], rt, depth); parts = [compile_run(f'{base}-{i}', d, t, depth) for i, d in enumerate(libs)]
+        n = [int(x) for x in re.findall(r'pipeline of (\d+) stages', t)]
+        for i, g in enumerate(rgens):
+            want = launch(r, scene, '', (8, 4), RG=str(i), DIRT='1')
+            for k, o in enumerate(parts):
+                mine = k == len(kinds) or kinds[k] == g
+                for dirt in '12':
+                    got = launch(o, scene, '', (8, 4), RG=str(i), DIRT=dirt)
+                    ok = got == want if mine else not got[1] and 'wrong record' in got[0] and not re.search(r'\d+:[0-9a-f]{8}|p\d', got[0])
+                    if not ok: bad += 1; out.append(f'  kernel {k} on {g}: {got[0][:200]!r}')
+            got = launch(parts[kinds.index(g)], scene, 'r', (8, 4), RG=str(i))
+            if got[1] or 'wrong' in got[0] or re.search(r'\d+:[0-9a-f]{8}', got[0]): bad += 1; out.append(f'  {g}, empty record: {got[0][:200]!r}')
+        what = ', '.join(f'{g} {x}' for g, x in zip(kinds + ['all'], n))
+    except Exception as e: bad += 1; what = str(e)[-600:]
+    return bad, f'{"FAIL" if bad else "PASS"} split, {name}: shaders in each kernel: {what}' + ''.join('\n' + x for x in out[:6])
+def grow():
+    try:
+        a = 'plain.rgen shadow.rgen opaque.rgen only.rgen sky.rmiss hit.rchit +skip.rahit'.split(); o = work + '/grow'; one_, _ = make(o, 1, a, drv, '2')
+        chit, _ = make(o, 1, a + ['--'] + a + ['hit2.rchit'], drv, '2'); same, _ = make(o, 1, a + ['--'] + a, drv, '2'); any_, _ = make(o, 1, a + ['--'] + a + ['hit2.rchit', '+stop.rahit'], drv, '2')
+        n = (len(one_), len(chit) - len(one_), len(same) - len(one_), len(any_) - len(one_)); ok = n == (5, 3, 0, 4)
+        return not ok, f'{"PASS" if ok else "FAIL"} a grown pipeline: {n[0]} kernels at first; made anew for one more closest-hit shader {n[1]}, for nothing new {n[2]}, for one with an any-hit shader {n[3]} (the whole one is among them)'
+    except Exception as e: return 1, 'FAIL a grown pipeline: ' + str(e)[-500:]
 for f in sorted(os.listdir(here)):
     if f.split('.')[-1] in ('rgen', 'rmiss', 'rchit', 'rahit', 'rint', 'rcall'): must(run([glslang, '-V', '--target-env', 'vulkan1.3', f'{here}/{f}', '-o', f'{work}/{f}.spv']))
 must(run(['cc', '-std=c11', '-O1', '-w', '-I' + vkh, '-I' + here + '/..', here + '/shape.c', '-o', work + '/shape'])); sdk = must(run(['xcrun', '--show-sdk-path'])).stdout.strip()
 with ThreadPoolExecutor(4) as pool:
     e = pool.submit(endless); a = pool.submit(order, drv, 'new'); b = pool.submit(order, ref, 'ref') if ref else None; res = list(pool.map(one, SHAPES)); res.append(e.result()); a = a.result()
+    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + [grow()]
     res.append((a != [1, 1], f'{"PASS" if a == [1, 1] else "FAIL"} the same bytes in six orders of the shaders: {a[0]} different kernels on the stack, {a[1]} by default' + (f' (reference: {b.result()})' if b else '')))
 for _, t in res: print(t)
 n = sum(1 for x, _ in res if x); print(f'{len(res) - n} of {len(res)} pass'); sys.exit(n != 0)

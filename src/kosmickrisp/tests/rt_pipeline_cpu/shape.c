@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // makes one ray tracing pipeline and submits nothing: shape DEPTH STAGE...   the driver writes its library (KK_KOSM_RT_DUMP)
+// --: another pipeline of the same program from here on
 // STAGE: FILE.spv[:SEED] with rgen, rmiss, rchit, rahit, rint, rcall before .spv. Groups: general ones by themselves; +FILE joins the hit group before it.
 #include "vk_small.h"
 #include <unistd.h>
@@ -17,8 +18,9 @@ int main(int c,char**v){
  VkDescriptorSetLayoutBinding x[]={{0,VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,1,VK_SHADER_STAGE_ALL},{1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_ALL},{2,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_ALL}};
  VkDescriptorSetLayout sl; OK(CreateDescriptorSetLayout_(dev,&(VkDescriptorSetLayoutCreateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,NULL,0,3,x},NULL,&sl));
  VkPipelineLayout pl; OK(CreatePipelineLayout_(dev,&(VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&sl},NULL,&pl));
- static VkPipelineShaderStageCreateInfo st[64];static VkRayTracingShaderGroupCreateInfoKHR gr[64];static uint32_t seed[64];static VkSpecializationInfo sp[64];const VkSpecializationMapEntry me={0,0,4};int ns=0,ng=0;
- for(int i=2;i<c;i++){char*n=v[i];int join=*n=='+';n+=join;char*colon=strchr(n,':');if(colon){*colon=0;seed[ns]=atoi(colon+1);}
+ static VkPipelineShaderStageCreateInfo st[64];static VkRayTracingShaderGroupCreateInfoKHR gr[64];static uint32_t seed[64];static VkSpecializationInfo sp[64];const VkSpecializationMapEntry me={0,0,4};int ns=0,ng=0,at=2,more=0;
+ again: ns=ng=0;memset(st,0,sizeof st);memset(gr,0,sizeof gr);
+ for(int i=at;i<c;i++){char*n=v[i]; if(!strcmp(n,"--")){more=i+1;break;}int join=*n=='+';n+=join;char*colon=strchr(n,':');if(colon){*colon=0;seed[ns]=atoi(colon+1);}
   VkShaderStageFlagBits s=strstr(n,"rgen")?VK_SHADER_STAGE_RAYGEN_BIT_KHR:strstr(n,"rmiss")?VK_SHADER_STAGE_MISS_BIT_KHR:strstr(n,"rchit")?VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR:strstr(n,"rahit")?VK_SHADER_STAGE_ANY_HIT_BIT_KHR:strstr(n,"rint")?VK_SHADER_STAGE_INTERSECTION_BIT_KHR:VK_SHADER_STAGE_CALLABLE_BIT_KHR;
   sp[ns]=(VkSpecializationInfo){1,&me,4,&seed[ns]};
   st[ns]=(VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=s,.module=mod(n),.pName="main",.pSpecializationInfo=colon?&sp[ns]:NULL};
@@ -31,4 +33,5 @@ int main(int c,char**v){
  VkPipeline p; OK(mk(dev,0,0,1,&(VkRayTracingPipelineCreateInfoKHR){VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,.stageCount=ns,.pStages=st,.groupCount=ng,.pGroups=gr,.maxPipelineRayRecursionDepth=atoi(v[1]),.layout=pl},NULL,&p));
  uint32_t h[64*8]; OK(gh(dev,p,0,ng,sizeof h,h));
  for(int i=0;i<ng;i++){VkShaderStageFlagBits s=gr[i].generalShader==~0u?0:st[gr[i].generalShader].stage;printf("group %c",!s?'h':s==VK_SHADER_STAGE_RAYGEN_BIT_KHR?'r':s==VK_SHADER_STAGE_MISS_BIT_KHR?'m':'c');for(int k=0;k<8;k++)printf(" %08x",h[i*8+k]);puts("");}
+ if(more){puts("another pipeline");fflush(stdout);at=more;more=0;goto again;}
  fflush(stdout);_exit(0);}

@@ -145,6 +145,7 @@ struct kk_device {
       struct set *shader_ids; /* given out: uint32_t, under lock */
       struct kk_bo *report;   /* kk_rt_dispatch_params::report_addr, or NULL */
       struct kk_rt_tables *tables; /* kk_rt_table.h, NULL without it */
+      struct kk_rt_kernels *kernels; /* kk_rt_split.h, NULL without it */
       struct hash_table *shaders; /* struct kk_rt_known_shader, under lock */
       uint32_t next_pipeline_cookie;
    } rt;

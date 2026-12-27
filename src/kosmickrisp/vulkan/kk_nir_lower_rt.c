@@ -2258,6 +2258,95 @@ plan_inline_calls(struct kk_rt_uber_ctx *ctx)
    return ctx->inline_stack_size <= KK_RT_INLINE_MAX_STACK;
 }
 
+uint32_t
+kk_rt_reach(const nir_shader *nir)
+{
+   uint32_t reach = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint((nir_shader *)nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_execute_callable)
+            reach |= KK_RT_REACHES_CALLABLE;
+         if (intr->intrinsic != nir_intrinsic_trace_ray)
+            continue;
+         reach |= KK_RT_REACHES_TRACE;
+         /* A ray's flags stand above those of instances and geometries. */
+         const uint32_t flags =
+            nir_src_is_const(intr->src[1]) ? nir_src_as_uint(intr->src[1]) : 0;
+         if (!(flags & SpvRayFlagsSkipClosestHitShaderKHRMask))
+            reach |= KK_RT_REACHES_CHIT;
+         if (!(flags & SpvRayFlagsOpaqueKHRMask))
+            reach |= KK_RT_REACHES_ANYHIT;
+      }
+   }
+   return reach;
+}
+
+bool
+kk_rt_plans_inline(const struct kk_rt_pipeline *pipeline)
+{
+   struct kk_rt_uber_ctx ctx = {.pipeline = (struct kk_rt_pipeline *)pipeline};
+   return plan_inline_calls(&ctx);
+}
+
+/* As build_uber_shader does it at its end */
+static VkResult
+set_stack_sizes(struct kk_rt_pipeline *pipeline, uint32_t raygen, uint32_t chit,
+                uint32_t miss, uint32_t isec, uint32_t ahit, uint32_t callable,
+                bool uses_callable)
+{
+   const uint64_t max_call_stack =
+      KK_RT_MAX_STACK_STRIDE - KK_RT_WORKER_HEADER_SIZE;
+   const uint64_t rec = pipeline->max_recursion_depth;
+   const uint64_t max_hit_or_miss =
+      MAX3((uint64_t)chit, (uint64_t)miss, (uint64_t)isec + (uint64_t)ahit);
+   const uint64_t default_call_stack =
+      (uint64_t)raygen + rec * max_hit_or_miss +
+      (uses_callable ? 4ull * (uint64_t)callable : 0ull);
+   const uint64_t min_stack64 = align64(MAX2((uint64_t)raygen, 256ull), 16ull);
+   if (min_stack64 > max_call_stack)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   const uint64_t def_stack64 =
+      MIN2(align64(MAX2(default_call_stack, 256ull), 16ull), 1ull << 31);
+   pipeline->default_stack_size = (uint32_t)def_stack64;
+   pipeline->min_stack_size = (uint32_t)min_stack64;
+   return VK_SUCCESS;
+}
+
+VkResult
+kk_rt_measure_stacks(struct kk_rt_pipeline *pipeline)
+{
+   uint32_t most[MESA_SHADER_CALLABLE + 1] = {0};
+   most[MESA_SHADER_RAYGEN] = KK_RT_FRAME_HEADER_SIZE;
+   bool uses_callable = false;
+   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+      struct kk_rt_stage *st = &pipeline->stages[i];
+      if (st->stage == MESA_SHADER_ANY_HIT ||
+          st->stage == MESA_SHADER_INTERSECTION)
+         st->stack_size = align(
+            MAX2(st->nir->scratch_size, KK_RT_FRAME_HEADER_SIZE), 16u);
+      else if (!st->known->stack_size)
+         st->known->stack_size = st->stack_size =
+            kk_rt_measure_recursive_stage_stack(st->nir);
+      else
+         st->stack_size = st->known->stack_size;
+      most[st->stage] = MAX2(most[st->stage], st->stack_size);
+   }
+   for (uint32_t g = 0; g < pipeline->group_count; g++) {
+      const struct kk_rt_group *grp = &pipeline->groups[g];
+      uses_callable |=
+         grp->type == VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR &&
+         grp->general_or_chit != VK_SHADER_UNUSED_KHR &&
+         pipeline->stages[grp->general_or_chit].stage == MESA_SHADER_CALLABLE;
+   }
+   return set_stack_sizes(
+      pipeline, most[MESA_SHADER_RAYGEN], most[MESA_SHADER_CLOSEST_HIT],
+      most[MESA_SHADER_MISS], most[MESA_SHADER_INTERSECTION],
+      most[MESA_SHADER_ANY_HIT], most[MESA_SHADER_CALLABLE], uses_callable);
+}
+
 static uint32_t
 count_instrs(nir_shader *nir)
 {
@@ -2390,7 +2479,8 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    ctx.uber = ub.shader;
 
    init_uber_vars(&ctx);
-   ctx.inline_calls = may_inline && plan_inline_calls(&ctx);
+   ctx.inline_calls =
+      may_inline && !pipeline->never_inline && plan_inline_calls(&ctx);
    ctx.vars.local_stack = ctx.inline_calls;
    pipeline->inline_calls = ctx.inline_calls;
 
@@ -2706,27 +2796,14 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
 
    /* Record computed stack sizes & descriptor set usage on pipeline. */
    pipeline->used_tex_sets_mask = used_tex_sets;
-   const uint64_t max_call_stack =
-      KK_RT_MAX_STACK_STRIDE - KK_RT_WORKER_HEADER_SIZE;
-   const uint64_t rec = pipeline->max_recursion_depth;
-   const uint64_t max_hit_or_miss =
-      MAX3((uint64_t)max_chit_stack, (uint64_t)max_miss_stack,
-           (uint64_t)max_isec_stack + (uint64_t)max_ahit_stack);
-   const uint64_t default_call_stack =
-      (uint64_t)max_raygen_stack + rec * max_hit_or_miss +
-      (ctx.uses_callable ? 4ull * (uint64_t)max_callable_stack : 0ull);
-   const uint64_t min_stack64 =
-      align64(MAX2((uint64_t)max_raygen_stack, 256ull), 16ull);
-   if (min_stack64 > max_call_stack) {
+   if (set_stack_sizes(pipeline, max_raygen_stack, max_chit_stack,
+                       max_miss_stack, max_isec_stack, max_ahit_stack,
+                       max_callable_stack, ctx.uses_callable) != VK_SUCCESS) {
       uber_ctx_finish(&ctx);
       ralloc_free(tmp_ctx);
       ralloc_free(ctx.uber);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
-   const uint64_t def_stack64 =
-      MIN2(align64(MAX2(default_call_stack, 256ull), 16ull), 1ull << 31);
-   pipeline->default_stack_size = (uint32_t)def_stack64;
-   pipeline->min_stack_size = (uint32_t)min_stack64;
 
    /* Build Uber-Compute entrypoint with bounded persistent-worker grid-stride
     * loop and switch-dispatch state machine. */
@@ -2774,6 +2851,23 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          &ub, offsetof(struct kk_rt_dispatch_params, raygen), NULL, false);
 
       nir_def *can_run = nir_ine_imm(&ub, rg_sbt.general_or_chit_id, 0);
+      if (pipeline->only_raygen) {
+         /* The CPU chose this kernel by what it knew of the record. Should the
+          * GPU find another shader's there, nothing runs, and the driver hears
+          * of it (kk_rt_split_heed). */
+         nir_def *own = nir_ieq_imm(&ub, rg_sbt.general_or_chit_id,
+                                    pipeline->only_raygen);
+         nir_def *report = load_rt_param(
+            &ub, 1, 64, offsetof(struct kk_rt_dispatch_params, report_addr), 8);
+         nir_push_if(&ub, nir_iand(&ub, nir_iand(&ub, can_run, nir_inot(&ub, own)),
+                                   nir_iand(&ub, nir_ieq_imm(&ub, worker_id, 0),
+                                            nir_ine_imm(&ub, report, 0))));
+         nir_store_global(&ub, nir_imm_int(&ub, 1),
+                          nir_iadd_imm(&ub, report, KK_RT_REPORT_WRONG * 4),
+                          .align_mul = 4, .write_mask = 0x1);
+         nir_pop_if(&ub, NULL);
+         can_run = nir_iand(&ub, can_run, own);
+      }
       if (debug_get_option_rt_stats()) {
          /* For kk_rt_tables_report */
          nir_def *found = load_rt_param(

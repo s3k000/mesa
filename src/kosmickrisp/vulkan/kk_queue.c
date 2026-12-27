@@ -14,6 +14,7 @@
 #include "kk_image.h"
 #include "kk_physical_device.h"
 #include "kk_rt_pipeline.h"
+#include "kk_rt_split.h"
 #include "kk_rt_table.h"
 #if KK_REMOTE
 #include "kk_tiled.h"
@@ -191,6 +192,7 @@ check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
 {
    kk_rt_report_bound(dev);
 #if KK_RAY_QUERY && KK_AIR
+   kk_rt_split_heed(dev);
    kk_rt_tables_report(dev);
 #endif
    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {

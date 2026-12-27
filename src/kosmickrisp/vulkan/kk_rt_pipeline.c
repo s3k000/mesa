@@ -11,6 +11,7 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
+#include "kk_rt_split.h"
 #include "kk_rt_table.h"
 #include "kk_shader.h"
 
@@ -41,6 +42,7 @@ kk_rt_device_init(struct kk_device *dev)
    dev->rt.shader_ids = NULL;
    dev->rt.report = NULL;
    kk_rt_tables_init(dev);
+   kk_rt_split_init(dev);
    dev->rt.shaders = NULL;
    dev->rt.next_pipeline_cookie = 0u;
 }
@@ -60,6 +62,7 @@ kk_rt_device_finish(struct kk_device *dev)
       kk_destroy_bo(dev, dev->rt.report);
       dev->rt.report = NULL;
    }
+   kk_rt_split_finish(dev);
    kk_rt_tables_finish(dev);
    simple_mtx_destroy(&dev->rt.lock);
 }
@@ -78,8 +81,8 @@ known_shader_equal(const void *a, const void *b)
 
 /* The word that a launch sets when it reaches its bound, made with the first
  * pipeline on the stack. Without memory there is none, and no report. */
-static void
-make_report(struct kk_device *dev)
+void
+kk_rt_make_report(struct kk_device *dev)
 {
    simple_mtx_lock(&dev->rt.lock);
    struct kk_bo *bo = NULL;
@@ -97,11 +100,11 @@ kk_rt_report_bound(struct kk_device *dev)
    struct kk_bo *bo = p_atomic_read(&dev->rt.report);
    if (likely(!bo))
       return;
-   /* The kernels write the first word, the second says that it was logged. */
    uint32_t *words = bo->cpu;
-   if (p_atomic_read(&words[0]) == 0 || p_atomic_read(&words[1]) != 0)
+   if (p_atomic_read(&words[KK_RT_REPORT_BOUND]) == 0 ||
+       p_atomic_read(&words[KK_RT_REPORT_LOGGED]) != 0)
       return;
-   if (p_atomic_cmpxchg(&words[1], 0u, 1u) == 0u)
+   if (p_atomic_cmpxchg(&words[KK_RT_REPORT_LOGGED], 0u, 1u) == 0u)
       mesa_loge("kk: a ray tracing launch was cut off: an invocation took %u "
                 "steps (shaders and traces) and did not end",
                 kk_rt_max_steps());
@@ -149,6 +152,7 @@ kk_rt_know_shader(struct kk_device *dev, const nir_shader *nir,
    struct blob blob;
    blob_init(&blob);
    nir_serialize(&blob, nir, true);
+   const size_t nir_size = blob.size;
    /* Its descriptors are lowered by these later. */
    const uint32_t robustness[] = {
       rs->storage_buffers, rs->uniform_buffers, rs->vertex_inputs, rs->images,
@@ -158,6 +162,13 @@ kk_rt_know_shader(struct kk_device *dev, const nir_shader *nir,
    const bool whole = !blob.out_of_memory;
    if (whole)
       _mesa_blake3_compute(blob.data, blob.size, key);
+   /* The shader alone, without what was written behind it */
+   void *own = NULL;
+   if (whole && dev->rt.kernels) {
+      own = malloc(nir_size);
+      if (own)
+         memcpy(own, blob.data, nir_size);
+   }
    blob_finish(&blob);
    if (!whole)
       return NULL;
@@ -184,7 +195,13 @@ kk_rt_know_shader(struct kk_device *dev, const nir_shader *nir,
          }
       }
    }
+   if (known && own && !known->nir) {
+      known->reach = kk_rt_reach(nir);
+      known->nir_size = nir_size;
+      known->nir = ralloc_memdup(known, own, nir_size);
+   }
    simple_mtx_unlock(&dev->rt.lock);
+   free(own);
    return known;
 }
 
@@ -230,6 +247,8 @@ kk_rt_pipeline_destroy(struct vk_device *vk_dev,
    struct kk_rt_pipeline *pipeline =
       container_of(vk_pipeline, struct kk_rt_pipeline, vk);
 
+   kk_rt_split_unref(pipeline->split);
+   pipeline->split = NULL;
    if (pipeline->uber_pso) {
       mtl_release(pipeline->uber_pso);
       pipeline->uber_pso = NULL;
@@ -598,17 +617,31 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
 
    if (!is_library) {
       VK_FROM_HANDLE(vk_pipeline_layout, layout, create_info->layout);
+      if (kk_rt_split_wanted(dev, pipeline)) {
+         result = kk_rt_measure_stacks(pipeline);
+         kk_rt_make_report(dev);
+         pipeline->used_tex_sets_mask = ~0u;
+         if (result == VK_SUCCESS)
+            result = kk_rt_split_create(dev, pipeline, layout, flags,
+                                        &pipeline->split);
+         if (result != VK_SUCCESS) {
+            result = vk_error(dev, result);
+            goto fail;
+         }
+         goto made;
+      }
       nir_shader *uber = NULL;
       result = kk_rt_build_uber_shader(dev, pipeline, layout, flags, &uber);
       if (result != VK_SUCCESS)
          goto fail;
 
       if (!pipeline->inline_calls)
-         make_report(dev);
+         kk_rt_make_report(dev);
       result = kk_compile_nir_compute_pso(dev, uber, true, &pipeline->uber_pso);
       if (result != VK_SUCCESS)
          goto fail;
 
+made:
       /* Executable pipelines no longer need stage NIRs after PSO creation. */
       for (uint32_t i = 0; i < pipeline->stage_count; i++) {
          if (pipeline->stages[i].nir) {
@@ -847,7 +880,15 @@ kk_rt_flush_state(struct kk_cmd_buffer *cmd, struct kk_rt_pipeline *pipeline,
       return false;
 
    kk_cmd_bind_root_to_argument_table(cmd, root_gpu);
-   mtl_compute_set_pipeline_state(encoder, pipeline->uber_pso);
+#if KK_REMOTE
+   if (pipeline->split) {
+      uint32_t *place = mtl_compute_leave_pipeline_place(encoder);
+      mtl_compute_fill_pipeline_place(
+         place, kk_rt_split_nothing(kk_cmd_buffer_device(cmd)));
+      kk_rt_tables_set_place(cmd, place);
+   } else
+#endif
+      mtl_compute_set_pipeline_state(encoder, pipeline->uber_pso);
    return true;
 }
 
@@ -866,7 +907,7 @@ kk_CmdTraceRaysKHR(
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
-   if (unlikely(!pipeline || !pipeline->uber_pso))
+   if (unlikely(!pipeline || (!pipeline->uber_pso && !pipeline->split)))
       return;
 
    cmd->rt_used = true;
@@ -972,7 +1013,7 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
-   if (unlikely(!pipeline || !pipeline->uber_pso))
+   if (unlikely(!pipeline || (!pipeline->uber_pso && !pipeline->split)))
       return;
 
    mtl_compute_pipeline_state *prep_pso = kk_rt_get_indirect_prep_pso(dev);
@@ -1045,6 +1086,8 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    if (unlikely(!prep_ptr.gpu))
       return;
 
+   if (pipeline->split)
+      (void)kk_rt_tables_note_launch(cmd, pipeline, 0u);
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
 
    /* 1-thread prep kernel computes clamped indirect threadgroups. */

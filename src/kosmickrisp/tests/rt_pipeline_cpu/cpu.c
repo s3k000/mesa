@@ -79,6 +79,7 @@ int main(int c, char **v) {
       if (getenv("EMPTY") && kind == *getenv("EMPTY")) memset(h, 0, 32); // an empty record
       memcpy(at, h, 32); for (int i = 0; i < 8; i++) ((uint32_t *)at)[8 + i] = 1000 * (k + 1) + 10 * n[k] + i; n[k]++; }
    struct region *R[] = {&P->rgen, &P->miss, &P->hit, &P->call}; for (int k = 0; k < 4; k++) if (n[k]) *R[k] = (struct region){(uintptr_t)tables[k], 64, 64 * n[k]};
+   if (getenv("RG")) P->rgen.addr += 64 * atoi(getenv("RG")), P->rgen.size = 64; // the ray generation shader that is launched
    *(uint64_t *)set0 = 0xacce1; *(uint64_t *)(set0 + 16) = (uintptr_t)out; *(uint64_t *)(set0 + 24) = sizeof out; *(uint64_t *)(set0 + 32) = 0x7e80;
    // many:N: walls one behind the other, all of which ask an any-hit shader
    if (!strncmp(v[4], "many:", 5)) { for (nprims = 0; nprims < atoi(v[4] + 5); nprims++) scene[nprims] = (struct prim){0, 8, 1 + nprims * .01f, 0, 0, 0, 0, nprims}; v[4] = "-"; }
@@ -91,4 +92,5 @@ int main(int c, char **v) {
       else main_entrypoint((v3){t, 0, 0}, (v3){1, 1, 1}, root); }
    for (int i = 0; i < 4096; i++) if (out[i]) printf("%d:%08x%c", i, out[i], i % 8 == 7 ? '\n' : ' ');
    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) if (img[y][x][3]) printf("p%d,%d:%08x,%08x,%08x ", x, y, img[y][x][0], img[y][x][1], img[y][x][2]);
+   if (report[2]) printf("\nwrong record");
    printf("\nreport %u\n%s\n", report[0], bad ? "ENDLESS" : "OK"); fprintf(stderr, "%ld ticks\n", total); return bad != 0; }
