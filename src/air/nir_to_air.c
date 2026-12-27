@@ -4027,7 +4027,8 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
  * for DIM 2d, 2d_array and 3d, with OP add, min, max, and, or, xor, the
  * value in every component of a vector of four, and the old value in the
  * first component of what it returns; the comparing exchange leaves the old
- * value where the expected one was. What the zeroes after the place say is
+ * value where the expected one was, and returns whether it was done
+ * (emit_image_exchange). What the zeroes after the place say is
  * not known; they are written as the public compiler writes them.
  *
  * A storage texel buffer is a texture_buffer, DIM buffer_1d, by its handle
@@ -4173,6 +4174,53 @@ push_image_coords(struct air_ctx *ctx, struct call_args *args,
    }
 }
 
+/* A comparing exchange on a texel. Metal has only the weak one: it may fail for
+ * no reason. And it may compare the whole texel, of which NIR gives one
+ * component; the others of a texture with one are 0, 0 and 1. Whatever made it
+ * fail, it leaves the texel where the expected value was, so while that has the
+ * component asked for, the texel itself is tried next. Not for ever. */
+#define IMAGE_EXCHANGE_TRIES 64u
+
+static struct air_value *
+emit_image_exchange(struct air_ctx *ctx, const char *name,
+                    struct air_value **args, unsigned count,
+                    struct air_value *expected, struct air_value *wanted)
+{
+   struct air_type *v4i32 = air_type_vector(ctx->m, ctx->i32, 4);
+   struct air_value *texel = splat(ctx, const_i32(ctx, 0), 4);
+   texel = build_insert_element(ctx, texel, wanted, 0);
+   texel = build_insert_element(ctx, texel, const_i32(ctx, 1), 3);
+   air_build_store(&ctx->b, texel, expected, 16);
+
+   struct air_block *before = air_get_insert_block(&ctx->b);
+   struct air_block *attempt = air_append_block(ctx->fn);
+   struct air_block *failed = air_append_block(ctx->fn);
+   struct air_block *after = air_append_block(ctx->fn);
+   air_build_br(&ctx->b, attempt);
+
+   air_position_at_end(&ctx->b, attempt);
+   struct air_value *tries = air_build_phi(&ctx->b, ctx->i32);
+   air_phi_add_incoming(tries, const_i32(ctx, 1), before);
+   struct air_value *done = air_call(ctx, name, ctx->i1, args, count);
+   air_build_cond_br(&ctx->b, done, after, failed);
+
+   air_position_at_end(&ctx->b, failed);
+   struct air_value *seen = build_extract_element(
+      ctx, air_build_load(&ctx->b, v4i32, expected, 16), 0);
+   struct air_value *again = build_binop(
+      ctx, AIR_OP_AND, air_build_icmp(&ctx->b, AIR_ICMP_EQ, seen, wanted),
+      air_build_icmp(&ctx->b, AIR_ICMP_ULT, tries,
+                     const_i32(ctx, IMAGE_EXCHANGE_TRIES)));
+   air_phi_add_incoming(tries,
+                        build_binop(ctx, AIR_OP_ADD, tries, const_i32(ctx, 1)),
+                        failed);
+   air_build_cond_br(&ctx->b, again, attempt, after);
+
+   air_position_at_end(&ctx->b, after);
+   return build_extract_element(
+      ctx, air_build_load(&ctx->b, v4i32, expected, 16), 0);
+}
+
 static void
 emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
                   const struct image_ref *ref)
@@ -4239,17 +4287,14 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
       struct air_value *expected =
          air_build_cast(&ctx->b, AIR_OP_BITCAST, ctx->expected4,
                         air_type_typed_pointer(ctx->m, v4i32, 0));
-      air_build_store(&ctx->b,
-                      splat(ctx, to_int(ctx, get_src(ctx, intr->src[3])), 4),
-                      expected, 16);
       push(&args, expected);
       push(&args, splat(ctx, to_int(ctx, get_src(ctx, intr->src[4])), 4));
       push(&args, const_i32(ctx, 0));
       push(&args, const_i32(ctx, 0));
       push(&args, const_i32(ctx, ref->access));
-      air_call(ctx, name, ctx->i1, args.values, args.count);
-      struct air_value *old = air_build_load(&ctx->b, v4i32, expected, 16);
-      ctx->defs[intr->def.index] = build_extract_element(ctx, old, 0);
+      ctx->defs[intr->def.index] =
+         emit_image_exchange(ctx, name, args.values, args.count, expected,
+                             to_int(ctx, get_src(ctx, intr->src[3])));
       return;
    }
    push(&args, splat(ctx, to_int(ctx, get_src(ctx, intr->src[3])), 4));

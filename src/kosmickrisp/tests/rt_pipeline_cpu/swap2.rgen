@@ -1,0 +1,8 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer Out { uint o[]; };
+layout(set = 0, binding = 2, r32ui) uniform uimage2D img;
+struct P { uint a, b, c, depth; vec4 v; };
+void main() { uint i = gl_LaunchIDEXT.x; uint was = uint(o[4000 + i]); // what the test put there
+  o[i] = uint(imageAtomicCompSwap(img, ivec2(i, 1), was, uint(60 + i))); o[8 + i] = uint(imageAtomicCompSwap(img, ivec2(i, 1), was, uint(1))); o[16 + i] = uint(imageAtomicCompSwap(img, ivec2(i, 1), uint(60 + i), uint(70 + i))); o[24 + i] = 1; }

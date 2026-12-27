@@ -186,6 +186,20 @@ def switches():
         ok = same and differ
         return not ok, f'{"PASS" if ok else "FAIL"} KK_KOSM_RT_STATS and KK_KOSM_PASS_PROFILE leave {n} kernels as they are: {same}, KK_KOSM_RT_STATS_GPU changes them: {differ}'
     except Exception as e: return 1, 'FAIL the switches for statistics: ' + str(e)[-500:]
+def exchange():
+    """A comparing exchange on a texture that Metal compares as a whole texel, or by the channel that is there, and that fails now and then for no reason: done once,
+    with the right old value; not done where another value is there; and never tried for ever."""
+    out = []; bad = 0
+    try:
+        for f, z in ('swap2', 0), ('swap2i', 0), ('swaparray', 2), ('swap3', 2):
+            o, _ = build(f + '.rgen', 'default', drv, 'new'); at = 8 + 32 * z; start = [507 + i for i in range(128)]; w = start[at:at + 8]
+            for how, env in ('whole texel', {}), ('one channel', {'TEXEL': '1'}):
+                r = run([o + '/run', o + '/handles', '8', '1', '-'], env=dict(os.environ, STEPS=str(bound), EXCHANGE=str(z), **env), timeout=50); t = r.stdout
+                got = {int(a): int(b, 16) for a, b in re.findall(r'(\d+):([0-9a-f]{8})', t)}; want = w + [60 + i for i in range(8)] * 2 + [1] * 8; texels = [int(x) for x in re.search(r'texels(.*)', t)[1].split()] if 'texels' in t else []
+                ok = r.returncode == 0 and [got.get(i, 0) for i in range(32)] == want and texels == start[:at] + [70 + i for i in range(8)] + start[at + 8:]; bad += not ok; out.append(f'{f} by the {how} {"right" if ok else "WRONG, texels " + str(texels[at:at + 8]) + (r.stdout + r.stderr)[-200:] * (not texels)}')
+        r = run([o + '/run', o + '/handles', '8', '1', '-'], env=dict(os.environ, STEPS=str(bound), EXCHANGE='2', NEVER='1'), timeout=50); m = re.search(r'most (\d+)', r.stdout); ok = r.returncode == 0 and m and int(m[1]) < 4000; bad += not ok; out.append(f'one that never succeeds is given up {"in time" if ok else "TOO LATE"}')
+    except Exception as e: bad += 1; out.append(str(e)[-600:])
+    return bad, f'{"FAIL" if bad else "PASS"} exchanges on textures: ' + ', '.join(out)
 def step():
     try:
         o = work + '/step'; os.makedirs(o, exist_ok=True)
@@ -202,7 +216,7 @@ for f in sorted(os.listdir(here)):
 must(run(['cc', '-std=c11', '-O1', '-w', '-I' + vkh, '-I' + here + '/..', here + '/shape.c', '-o', work + '/shape'])); sdk = must(run(['xcrun', '--show-sdk-path'])).stdout.strip()
 with ThreadPoolExecutor(4) as pool:
     e = [pool.submit(endless, *x) for x in ENDLESS]; a = pool.submit(order, drv, 'new'); b = pool.submit(order, ref, 'ref') if ref else None; res = list(pool.map(one, SHAPES)); res += [x.result() for x in e]; a = a.result()
-    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + list(pool.map(lambda x: split(x, '2'), SPLITS)) + [workers(), dynamic(), grow(), step(), switches()]
+    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + list(pool.map(lambda x: split(x, '2'), SPLITS)) + [workers(), dynamic(), exchange(), grow(), step(), switches()]
     res.append((a != [1, 1], f'{"PASS" if a == [1, 1] else "FAIL"} the same bytes in six orders of the shaders: {a[0]} different kernels on the stack, {a[1]} by default' + (f' (reference: {b.result()})' if b else '')))
 for _, t in res: print(t)
 n = sum(1 for x, _ in res if x); print(f'{len(res) - n} of {len(res)} pass'); sys.exit(n != 0)

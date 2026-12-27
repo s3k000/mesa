@@ -66,6 +66,20 @@ float c_air_fast_fmax_f32(float a, float b) { return a > b ? a : b; }
 uint32_t c_air_max_u_i32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 uint32_t c_air_min_u_i32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 uint64_t c_air_min_u_i64(uint64_t a, uint64_t b) { return a < b ? a : b; }
+// A texture of one channel, and Metal's weak exchange as strict as it may be: the whole texel is compared (TEXEL=1: only the channel that is there), whose missing
+// channels are 0, 0 and 1, and every third one that could be done fails for no reason (NEVER: all of them). Then the texel is left where the expected one was.
+static uint32_t texels[4][4][8], exchanges, most;
+static uint32_t exchange(void *t, uint32_t *at, uint32_t z, uint32_t *want, uint32_t *new) {
+   if (t != (void *)0x7e80 || at[0] > 7 || at[1] > 3 || z > 3) { puts("BAD texture"); exit(3); }
+   const uint32_t texel[4] = {texels[z][at[1]][at[0]], 0, 0, 1}; static uint32_t could, row; const int same = !memcmp(texel, want, getenv("TEXEL") ? 4 : 16); exchanges++;
+   if (same && !getenv("NEVER") && ++could % 3) { texels[z][at[1]][at[0]] = new[0]; row = 0; return 1; }
+   if (++row > most) most = row; memcpy(want, texel, 16); return 0; }
+void c_air_fence_texture_2d(void *t) {} void c_air_fence_texture_2d_array(void *t) {} void c_air_fence_texture_3d(void *t) {}
+#define EXCHANGE(name) c_air_atomic_compare_exchange_weak_explicit_texture_##name##_v4i32
+uint32_t EXCHANGE(2d_u)(void *t, uint32_t *at, uint32_t *none, uint32_t *want, uint32_t *new, uint32_t a, uint32_t b, uint32_t c) { return exchange(t, at, 0, want, new); }
+uint32_t EXCHANGE(2d_s)(void *t, uint32_t *at, uint32_t *none, uint32_t *want, uint32_t *new, uint32_t a, uint32_t b, uint32_t c) { return exchange(t, at, 0, want, new); }
+uint32_t EXCHANGE(2d_array_u)(void *t, uint32_t *at, uint32_t z, uint32_t *none, uint32_t *want, uint32_t *new, uint32_t a, uint32_t b, uint32_t c) { return exchange(t, at, z, want, new); }
+uint32_t EXCHANGE(3d_u)(void *t, uint32_t *at, uint32_t *none, uint32_t *want, uint32_t *new, uint32_t a, uint32_t b, uint32_t c) { return exchange(t, at, at[2], want, new); }
 void c_air_write_texture_2d_v4f32(void *t, uint32_t *at, float *v, uint32_t l, uint32_t a) { (void)l; (void)a; if (t != (void *)0x7e80) { puts("BAD texture"); exit(3); } memcpy(img[at[1]][at[0]], v, 16); }
 int main(int c, char **v) {
    if (c < 5) return 2;
@@ -87,6 +101,7 @@ int main(int c, char **v) {
    if (!strncmp(v[4], "many:", 5)) { for (nprims = 0; nprims < atoi(v[4] + 5); nprims++) scene[nprims] = (struct prim){0, 8, 1 + nprims * .01f, 0, 0, 0, 0, nprims}; v[4] = "-"; }
    if (!strncmp(v[4], "deep:", 5)) { for (nprims = 0; nprims < atoi(v[4] + 5); nprims++) scene[nprims] = (struct prim){0, 8, 1 + nprims, 0, 1, 0, 0, nprims}; v[4] = "-"; }
    for (char *s = strtok(v[4], "/"); s && *s != '-'; s = strtok(NULL, "/")) { struct prim *r = &scene[nprims]; r->prim = nprims++; sscanf(s, "%f,%f,%f,%d,%d,%d,%d", &r->x0, &r->x1, &r->z, &r->box, &r->opaque, &r->geom, &r->inst); }
+   if (getenv("EXCHANGE")) for (int i = 0; i < 128; i++) { texels[i / 32][i / 8 % 4][i % 8] = 507 + i; if (i < 8) out[4000 + i] = 507 + i + 8 + 32 * atoi(getenv("EXCHANGE")); }
    if (getenv("DIRT")) noise = atoi(getenv("DIRT")); dirt(stack, sizeof stack);
    if (getenv("STRIDE")) P->stride = atoi(getenv("STRIDE")); // less than the pipeline needs, as a program may say
    if (P->stride > 65536) { puts("stack"); return 2; }
@@ -101,4 +116,5 @@ int main(int c, char **v) {
       users += wrote; }
    for (int i = 0; i < 4096; i++) if (out[i]) printf("%d:%08x%c", i, out[i], i % 8 == 7 ? '\n' : ' ');
    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) if (img[y][x][3]) printf("p%d,%d:%08x,%08x,%08x ", x, y, img[y][x][0], img[y][x][1], img[y][x][2]);
+   if (exchanges) { printf("\ntexels"); for (int i = 0; i < 128; i++) printf(" %u", texels[i / 32][i / 8 % 4][i % 8]); printf("\nmost %u", most); }
    printf("\nreport %u\n%s\n", report[0], bad ? "ENDLESS" : "OK"); fprintf(stderr, "%ld ticks\n%u threads with a stack\n", total, users); return bad != 0; }

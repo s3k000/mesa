@@ -89,7 +89,7 @@ if host_machine.system() == 'darwin'
     depend_files : nir_algebraic_depends,
   )
 
-  executable(
+  air_oracle = executable(
     'air_oracle',
     files(
       'air_oracle.c',
@@ -153,6 +153,14 @@ if prog_glslang.found() and _glslang_version.version_compare('>= 14.0')
     )
   endif
   test('air_query_stages', prog_python, args : query_args, suite : ['air'])
+
+  if with_tools.contains('air')
+    test(
+      'air_exchange_msl', prog_python,
+      args : [files('tests/exchange.py'), prog_glslang.full_path(), air_oracle, meson.get_compiler('c').cmd_array()[0]],
+      suite : ['air'],
+    )
+  endif
 
   mesh_args = [
     files('tests/mesh.py'), prog_glslang.full_path(), airc,

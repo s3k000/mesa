@@ -1626,16 +1626,25 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       P(ctx, ").x;\n");
       break;
    case nir_intrinsic_bindless_image_atomic_swap: {
+      /* Metal has only the weak exchange: it may fail for no reason. And it may
+       * compare the whole texel, of which NIR gives one component; the others of
+       * a texture with one are 0, 0 and 1. Whatever made it fail, it leaves the
+       * texel in ta, so while that has the component asked for, the texel itself
+       * is tried next. Not for ever. */
       const char *type = msl_type_for_def(ctx->types, &instr->def);
-      P_IND(ctx, "%s4 ta%d = ", type, instr->def.index);
+      const unsigned index = instr->def.index;
+      P_IND(ctx, "%s4 ta%d = %s4(", type, index, type);
       src_to_msl(ctx, &instr->src[3]);
-      P(ctx, "; ");
+      P(ctx, ", 0, 0, 1); for (uint tries%d = 1; !", index);
       src_to_msl(ctx, &instr->src[0]);
       P(ctx, ".%s(", atomic_op_to_msl(nir_intrinsic_atomic_op(instr)));
       image_coord_swizzle(ctx, instr);
-      P(ctx, ", &ta%d, ", instr->def.index);
+      P(ctx, ", &ta%d, ", index);
       src_to_msl(ctx, &instr->src[4]);
-      P(ctx, "); %s t%d = ta%d.x;\n", type, instr->def.index, instr->def.index);
+      P(ctx, ") && ta%d.x == ", index);
+      src_to_msl(ctx, &instr->src[3]);
+      P(ctx, " && tries%d < 64; tries%d++); %s t%d = ta%d.x;\n", index, index,
+        type, index, index);
       break;
    }
    case nir_intrinsic_bindless_image_fence_kk: {
