@@ -116,13 +116,13 @@ int main(void)
    CHECK(strstr(about, "pipeline 5 of 9 stages made in ") && strstr(about, "2 new parts since the last one, the first 70 ms before it"));
    kk_rt_tables_note_pipeline(dev, &six, os_time_get_nano()); CHECK(strstr(about, "pipeline 6 of 10 stages") && strstr(about, "0 new parts"));
    kk_rt_tables_note_launch(cmd, &five, 0); CHECK(strstr(about, "pipeline 5 of 9 stages: first launch recorded")); about[0] = 0;
-   kk_rt_tables_note_launch(cmd, &five, 0); CHECK(!about[0]); next();
+   kk_rt_tables_note_launch(cmd, &five, 0); CHECK(!about[0]); kk_rt_tables_note_launch(cmd, &six, 0); CHECK(strstr(about, "Until now pipeline 5 had 2 launches")); next();
 
    /* More launches than there are words, answered late, in no order, some never */
    const uint32_t before = dev->rt.tables->launches; uint32_t answered = 0;
    for (uint32_t k = 0; k < 3 * KK_RT_LAUNCH_SLOTS + 7; k++) { w = kk_rt_tables_note_launch(cmd, &pipe_, 0x10000 + 64); kk_rt_tables_submit(cmd); if (k % 5) { gpu(w, 101); answered++; } next(); if (k % 97 == 0) kk_rt_tables_report(dev); }
    kk_rt_tables_report(dev); CHECK(dev->rt.tables->launches == before + answered); CHECK(dev->rt.tables->by_none == 5);
-   kk_rt_tables_finish(dev); CHECK(!dev->rt.tables); CHECK(!strcmp(about, "kk: ray tracing pipeline 6 of 10 stages was never launched"));
+   kk_rt_tables_finish(dev); CHECK(!dev->rt.tables); CHECK(strstr(about, " had 1 launches") || strstr(about, " had 2 launches"));
 
    /* Without the switch nothing is kept */
    stats = false; kk_rt_tables_init(dev); CHECK(!dev->rt.tables); upload.is_rt_table = false; kk_rt_tables_note_buffer(dev, &upload); kk_rt_tables_note_copy(cmd, 1, 2, 64); CHECK(!cmd->rt_copies.size); CHECK(!kk_rt_tables_note_launch(cmd, &pipe_, 0x10000)); kk_rt_tables_submit(cmd); kk_rt_tables_report(dev); kk_rt_tables_finish(dev);

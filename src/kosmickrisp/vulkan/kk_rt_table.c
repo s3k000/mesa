@@ -75,12 +75,13 @@ struct kk_rt_tables {
    struct hash_table_u64 *pipelines; /* struct kk_rt_noted, by their cookies */
    uint32_t new_parts; /* since the last pipeline, and when the first came */
    int64_t first_part;
+   struct kk_rt_noted *last; /* the last one launched for the first time */
 };
 
 struct kk_rt_noted {
    uint32_t cookie, stages;
    int64_t made;
-   bool launched;
+   uint32_t launches; /* recorded */
 };
 
 void
@@ -137,9 +138,8 @@ kk_rt_tables_finish(struct kk_device *dev)
       print_totals(t);
    hash_table_u64_foreach(t->pipelines, e) {
       struct kk_rt_noted *noted = e.data;
-      if (!noted->launched)
-         mesa_logi("kk: ray tracing pipeline %u of %u stages was never launched",
-                   noted->cookie, noted->stages);
+      mesa_logi("kk: ray tracing pipeline %u of %u stages had %u launches",
+                noted->cookie, noted->stages, noted->launches);
       free(noted);
    }
    _mesa_hash_table_u64_destroy(t->pipelines);
@@ -284,7 +284,7 @@ kk_rt_tables_note_pipeline(struct kk_device *dev,
    struct kk_rt_noted *noted = calloc(1, sizeof(*noted));
    if (noted) {
       *noted = (struct kk_rt_noted){pipeline->pipeline_cookie,
-                                    pipeline->stage_count, now, false};
+                                    pipeline->stage_count, now, 0};
       _mesa_hash_table_u64_insert(t->pipelines, noted->cookie, noted);
    }
    mesa_logi("kk: ray tracing pipeline %u of %u stages made in %u ms, %u new "
@@ -311,12 +311,14 @@ kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
    simple_mtx_lock(&t->lock);
    struct kk_rt_noted *noted =
       _mesa_hash_table_u64_search(t->pipelines, pipeline->pipeline_cookie);
-   if (noted && !noted->launched) {
-      noted->launched = true;
+   if (noted && !noted->launches++) {
       mesa_logi("kk: ray tracing pipeline %u of %u stages: first launch "
-                "recorded %u ms after it was made",
+                "recorded %u ms after it was made. Until now pipeline %u had "
+                "%u launches",
                 noted->cookie, noted->stages,
-                ms(os_time_get_nano() - noted->made));
+                ms(os_time_get_nano() - noted->made),
+                t->last ? t->last->cookie : 0, t->last ? t->last->launches : 0);
+      t->last = noted;
    }
    launch.serial = t->next++;
    launch.recorded = look_at(t, record);
