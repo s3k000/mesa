@@ -32,6 +32,17 @@ test_deserialize(void *ctx, const nir_shader_compiler_options *o, struct blob_re
    CHECK(blob_read_uint32(r) == 0x51ade2); /* freed memory has something else */
    return rzalloc(NULL, nir_shader);
 }
+/* Shaders that lead to callable ones: how deep, only the program knows. */
+static bool
+calls(uint32_t id)
+{
+   return id % 3 == 0;
+}
+static uint32_t
+own_stack(uint32_t raygen)
+{
+   return raygen && !calls(raygen) ? 256 + raygen % 5 * 16 : 0;
+}
 VkResult
 kk_rt_measure_stacks(struct kk_rt_pipeline *p)
 {
@@ -49,7 +60,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *p, const s
    /* Only a kernel for one shader goes by its own stack, and may be inlined. */
    CHECK(p->never_inline == !p->only_raygen);
    p->inline_calls = p->only_raygen % 2;
-   CHECK(p->own_stack_size == (p->only_raygen ? 256 + p->only_raygen % 5 * 16 : 0));
+   CHECK(p->own_stack_size == own_stack(p->only_raygen));
    *out = rzalloc(NULL, nir_shader);
    return VK_SUCCESS;
 }
@@ -116,7 +127,8 @@ start(struct world *w)
       s->nir = malloc(4);
       memcpy(s->nir, &code, 4);
       s->nir_size = 4;
-      s->reach = KK_RT_REACHES_TRACE | KK_RT_REACHES_CHIT;
+      s->reach = KK_RT_REACHES_TRACE | KK_RT_REACHES_CHIT |
+                 (i < RAYGENS && calls(s->id) ? KK_RT_REACHES_CALLABLE : 0);
    }
    kk_rt_split_init(&w->dev);
    CHECK(w->dev.rt.kernels);
@@ -167,7 +179,7 @@ runs(struct kk_rt_split *split, uint32_t raygen)
    CHECK(kk_rt_split_kernels(split, false, &set) && set.whole && set.seen_addr == 0x5000);
    for (uint32_t i = 0; i < KK_RT_TRIES; i++) {
       CHECK(!set.tries[i] == !set.kernels[i]);
-      CHECK(!set.tries[i] || set.forms[i].own_stack_size == 256 + set.tries[i] % 5 * 16);
+      CHECK(!set.tries[i] || set.forms[i].own_stack_size == own_stack(set.tries[i]));
       CHECK(!set.tries[i] || set.forms[i].inlined == set.tries[i] % 2);
       if (set.tries[i] == raygen)
          return *(uint32_t *)set.kernels[i];

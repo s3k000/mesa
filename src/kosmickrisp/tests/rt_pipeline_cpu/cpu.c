@@ -88,6 +88,7 @@ int main(int c, char **v) {
    if (!strncmp(v[4], "deep:", 5)) { for (nprims = 0; nprims < atoi(v[4] + 5); nprims++) scene[nprims] = (struct prim){0, 8, 1 + nprims, 0, 1, 0, 0, nprims}; v[4] = "-"; }
    for (char *s = strtok(v[4], "/"); s && *s != '-'; s = strtok(NULL, "/")) { struct prim *r = &scene[nprims]; r->prim = nprims++; sscanf(s, "%f,%f,%f,%d,%d,%d,%d", &r->x0, &r->x1, &r->z, &r->box, &r->opaque, &r->geom, &r->inst); }
    if (getenv("DIRT")) noise = atoi(getenv("DIRT")); dirt(stack, sizeof stack);
+   if (getenv("STRIDE")) P->stride = atoi(getenv("STRIDE")); // less than the pipeline needs, as a program may say
    if (P->stride > 65536) { puts("stack"); return 2; }
    const uint32_t groups = getenv("GROUPS") ? atoi(getenv("GROUPS")) : 1, bytes = 64 * P->stride;
    static uint8_t was[sizeof stack]; static uint32_t owner[sizeof stack], users; memcpy(was, stack, sizeof stack);

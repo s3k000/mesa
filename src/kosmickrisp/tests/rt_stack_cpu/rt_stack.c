@@ -25,10 +25,20 @@ main(void)
               size += 16 + size / 128 * 16) {
             const uint32_t own = kk_rt_own_stride(size);
             const uint32_t runs = kk_rt_max_workers(own, all * (uint32_t)stride);
+            /* By sums of its own: 64 bytes and the stack for each worker */
+            const uint64_t groups = kk_rt_try_groups(size, stride, all);
+            bad += groups * 64 * (64 + (size + 15) / 16 * 16) > bytes ||
+                   groups * 64 != runs;
             bad += (uint64_t)runs * own > bytes || runs < all ||
                    runs % KK_RT_LOCAL_SIZE;
             tried++;
          }
+         /* A program that says less than the shaders could need: no worker gets
+          * more than that. The same for one that goes by it anyway. */
+         for (uint64_t size = stride; size < stride * 9; size += stride)
+            bad += kk_rt_try_groups(size, stride, all) * 64ull * stride > bytes ||
+                   kk_rt_try_groups(size, stride, all) * 64 != all;
+         bad += kk_rt_try_groups(0, stride, all) * 64 != all;
       }
    }
    const uint32_t whole = kk_rt_max_workers(2016, 32u << 20);

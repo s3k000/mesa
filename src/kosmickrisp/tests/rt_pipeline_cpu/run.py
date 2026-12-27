@@ -14,7 +14,7 @@ drv, host, glslang, vkh, work = map(os.path.abspath, sys.argv[1:6]); ref = os.pa
 here = os.path.dirname(os.path.abspath(__file__)); L = os.environ.get('LLVM', '/opt/homebrew/opt/llvm/bin/'); os.makedirs(work, exist_ok=True)
 bound = 1 << int(re.search(r'define KK_RT_MAX_STEPS \(1u << (\d+)\)', open(here + '/../../vulkan/kk_rt_pipeline.h').read())[1])
 WALLS = '0,3,1,0,1,0,0/2,6,2,0,1,1,0/1,8,3,0,1,0,1'; SOFT = '0,3,1,0,0,0,0/2,6,2,0,0,1,0/1,8,3,0,0,0,1/0,5,4,0,0,1,1'; BOX = '0,3,1,1,1,0,0/2,6,2,1,0,1,0/5,8,3,0,1,0,0'
-AHEAD = '0,8,1,0,1,0,0'; SOFTLY = '0,8,1,0,0,0,0'  # one wall in front of every pixel, and one that asks an any-hit shader
+AHEAD = '0,8,1,0,1,0,0'  # one wall in front of every pixel
 SHAPES = {  # name: depth, stages, scene, table record that is empty, launch
  'raygen only': (1, 'only.rgen', '-', ''), 'miss': (1, 'plain.rgen sky.rmiss', '-', ''), 'two misses': (1, 'two.rgen sky.rmiss sky2.rmiss', WALLS, ''),
  'closest hit': (1, 'plain.rgen sky.rmiss hit.rchit', WALLS, ''), 'any hit': (1, 'plain.rgen sky.rmiss hit.rchit +skip.rahit hit2.rchit +skip.rahit', SOFT, ''),
@@ -23,7 +23,7 @@ SHAPES = {  # name: depth, stages, scene, table record that is empty, launch
  'several hit groups': (3, 'two.rgen sky.rmiss sky2.rmiss hit.rchit more.rchit +skip.rahit', SOFT, ''), 'equal shaders': (1, 'plain.rgen sky.rmiss same1.rchit:1 same2.rchit:2', WALLS, ''),
  'intersection': (1, 'plain.rgen sky.rmiss hit.rchit +box.rint hit2.rchit +box.rint +skip.rahit', BOX, ''), 'many traces': (1, 'loop.rgen sky.rmiss hit.rchit hit2.rchit', WALLS, ''),
  'empty miss record': (1, 'plain.rgen sky.rmiss hit.rchit hit2.rchit', WALLS, 'm'), 'empty hit records': (1, 'plain.rgen sky.rmiss hit.rchit +skip.rahit hit2.rchit', SOFT, 'h'),
- 'empty raygen record': (1, 'plain.rgen sky.rmiss', '-', 'r'), 'loops in loops': (1, 'loops.rgen sky.rmiss hit.rchit', WALLS, ''),
+ 'empty raygen record': (1, 'plain.rgen sky.rmiss', '-', 'r'), 'loops in loops': (1, 'loops.rgen sky.rmiss hit.rchit', WALLS, ''), 'inner loops that could be long': (1, 'least.rgen', '-', '', (1, 1)), 'callables that call none': (1, 'call.rgen leaf.rcall leaf.rcall', '-', ''),
  # legal launches that take long
  '31 levels': (31, 'plain.rgen sky.rmiss deep.rchit', 'deep:40', ''), '8000 any hits a ray': (1, 'plain.rgen sky.rmiss hit.rchit +count.rahit', 'many:8000', ''),
  '300000 traces a pixel': (1, 'long.rgen sky.rmiss hit.rchit', WALLS, '', (1, 1)), '12 levels of two rays': (12, 'plain.rgen sky.rmiss fork.rchit', 'deep:40', '', (2, 1))}
@@ -65,19 +65,35 @@ def one(shape):
             words += len(re.findall(r'\d+:[0-9a-f]{8}', want[0]))
     except Exception as e: bad += 1; out.append('  ' + str(e)[-700:])
     return bad, f'{"FAIL" if bad else "PASS"} {shape}: {" and ".join(how)}, {words} words' + ''.join('\n' + x for x in out)
-def endless(form, what, stages):
+def endless(form, what, stages, wall='0,8,1,0,1,0,0'):
     """A program that never ends: every thread is cut off at the bound and says so, and no shader goes on behind it."""
     try:
         o, inl = build(stages, form, drv, 'new')
         if inl != (form in ('default', 'split inlined')): raise RuntimeError('not the form that was asked for')
-        wall = SOFTLY if 'any-hit' in what else AHEAD; r = run([o + '/run', o + '/handles', '8', '4', wall, '1000000'], env=dict(os.environ, STEPS='4096'), timeout=50); t = r.stdout
-        ok = r.returncode == 0 and 'report 1' in t and len(re.findall(r'\b(?:[12]?\d|3[01]):00000005', t)) == 32 and '00000006' not in t
+        r = run([o + '/run', o + '/handles', '8', '4', wall, '1000000'], env=dict(os.environ, STEPS='4096'), timeout=50); t = r.stdout
+        ok = r.returncode == 0 and 'report 1' in t and len(re.findall(r'\b(?:[12]?\d|3[01]):00000005', t)) == 32 and '00000006' not in t and not re.search(r'\b2\d\d\d:', t) and len(re.findall(r'\b30\d\d:', t)) == ('first.' in stages) # what must not run, and one that runs first
         t0 = time.time(); r = run([o + '/run', o + '/handles', '1', '1', wall, '1000000000'], env=dict(os.environ, STEPS=str(bound)), timeout=50); full = r.returncode == 0 and 'report 1' in r.stdout
         return not (ok and full), f'{"PASS" if ok and full else "FAIL"} {what} that never ends, {form}: cut off at 4096 steps {ok}, at the real bound of {bound} {full} ({time.time() - t0:.1f} s on the CPU)'
     except Exception as e: return 1, f'FAIL {what} that never ends, {form}: ' + str(e)[-400:]
-ENDLESS = [('stack', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit')] + [(form, what, stages) for form in FORMS if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read() for what, stages in (
- ('a loop of traces', 'endless.rgen sky.rmiss hit.rchit'), ('a loop without a trace', 'spin.rgen sky.rmiss hit.rchit'), ('a loop in a hit shader', 'once.rgen sky.rmiss spin.rchit'),
- ('a loop in an any-hit shader', 'once.rgen sky.rmiss hit.rchit +spin.rahit')) if (form, what) != ('stack', 'a loop of traces')]
+SOFTLY, FARTHER, BOXES, SOFT_BOX = '0,8,1,0,0,0,0', '0,8,3,0,0,0,0/0,8,2,0,0,0,0/0,8,1,0,0,0,0', '0,8,3,1,1,0,0/0,8,1,1,1,0,0', '0,8,1,1,0,0,0'
+ENDLESS = [('stack', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit')] + [(form, *x) for form in FORMS if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read() for x in (
+ ('a loop of traces', 'endless.rgen sky.rmiss hit.rchit'), ('a loop without a trace', 'spin.rgen sky.rmiss hit.rchit'), ('a loop of 2^32 - 1 rounds', 'vast.rgen'), ('a loop of 2^31 - 1 rounds', 'vast31.rgen'), # the most that Mesa counts
+  ('a loop in a hit shader', 'once.rgen sky.rmiss spin.rchit'),
+ ('a loop in a callable shader', 'ring.rgen spin.rcall'), ('a loop in an any-hit shader', 'once.rgen sky.rmiss hit.rchit +spin.rahit', SOFTLY), ('a loop before a hit shader', 'once.rgen sky.rmiss mark.rchit +spin.rahit', SOFTLY),
+ ('a loop at the first of three walls', 'once.rgen sky.rmiss mark.rchit +first.rahit', FARTHER), ('a loop at the first of two boxes', 'once.rgen mark.rmiss mark.rchit +first.rint', BOXES),
+ ('a loop below an intersection shader', 'once.rgen sky.rmiss mark.rchit +mark.rint +spin.rahit', SOFT_BOX)) if (form, x[0]) != ('stack', 'a loop of traces')]
+def dynamic():
+    """A program that says how much stack its launch needs, less than its largest shader could: the launch is recorded, and no kernel takes more for a worker."""
+    try:
+        out = []; ok = True; huge = 'plain.rgen shadow.rgen sky.rmiss huge.rchit'.split()
+        for sp in ('0', '2'):
+            _, t = make(f'{work}/dynamic{sp}', 31, huge, drv, sp, '0', STACK='1024'); good = 'recorded 0' in t; ok &= good; out.append(f'split {sp}: {"recorded" if good else "refused"}')
+        libs, t = make(work + '/dynamic', 2, 'wide.rgen plain.rgen sky.rmiss hit.rchit more.rchit'.split(), drv, '2'); k = [compile_run(f'{work}/dynamic-{i}', d, t, 2) for i, d in enumerate(libs)]
+        for i, o in enumerate(k):
+            r = run([o + '/run', o + '/handles', '8', '8', WALLS], env=dict(os.environ, STEPS=str(bound), RG=str(min(i, 1)), GROUPS='1', STRIDE='336', DIRT='1'), timeout=50); good = r.returncode == 0; ok &= good
+            out.append(f'kernel {i} in 336 bytes a worker: ' + ('inside' if good else (r.stdout + r.stderr)[-200:]))
+        return not ok, f'{"PASS" if ok else "FAIL"} a stack size by the program: ' + ', '.join(out)
+    except Exception as e: return 1, 'FAIL a stack size by the program: ' + str(e)[-500:]
 def order(driver, name):
     st = 'plain.rgen sky.rmiss sky2.rmiss hit.rchit +skip.rahit hit2.rchit more.rchit +stop.rahit leaf.rcall nest.rcall'.split(); units = []
     for s in st:
@@ -98,11 +114,11 @@ def compile_run(o, d, t, depth):
     must(run([L + 'llvm-dis', o + '/k.bc', '-o', o + '/k.ll'])); must(run([sys.executable, '-I', here + '/tocpu.py', o + '/k.ll', o + '/cpu.ll']))
     open(o + '/handles', 'w').write(t + 'stack %d depth %d\n' % (max(int(x) for x in re.findall(r'stack (\d+)', t)) + 64, depth))
     must(run([L + 'clang', '-O1', '-w', '-fsanitize=address,undefined', '-Wno-override-module', o + '/cpu.ll', here + '/cpu.c', '-o', o + '/run', '-isysroot', sdk])); return o
-def make(o, depth, stages, driver, split, inline='0'):
+def make(o, depth, stages, driver, split, inline='0', **more):
     os.makedirs(o, exist_ok=True)
     for f in os.listdir(o):
         if f.endswith('.metallib'): os.unlink(f'{o}/{f}')
-    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', KK_KOSM_RT_INLINE=inline, KK_KOSM_RT_SPLIT=split, MallocScribble='1', MallocPreScribble='1', RECORD='1')
+    env = dict(os.environ, KOSM_HOST=host, KK_DRIVER=driver, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, KK_KOSM_RT_STATS='1', KK_KOSM_RT_INLINE=inline, KK_KOSM_RT_SPLIT=split, MallocScribble='1', MallocPreScribble='1', RECORD='1', **more)
     t = must(run([work + '/shape', str(depth)] + [re.sub(r'(\.r\w+)', r'\1.spv', s) for s in stages], env=env, cwd=work))
     if 'device destroyed' not in t.stdout: raise RuntimeError('the device was not destroyed')
     return [open(f'{o}/{f}', 'rb').read() for f in sorted(os.listdir(o)) if f.startswith('rt-')], t.stdout + t.stderr
@@ -185,7 +201,7 @@ for f in sorted(os.listdir(here)):
 must(run(['cc', '-std=c11', '-O1', '-w', '-I' + vkh, '-I' + here + '/..', here + '/shape.c', '-o', work + '/shape'])); sdk = must(run(['xcrun', '--show-sdk-path'])).stdout.strip()
 with ThreadPoolExecutor(4) as pool:
     e = [pool.submit(endless, *x) for x in ENDLESS]; a = pool.submit(order, drv, 'new'); b = pool.submit(order, ref, 'ref') if ref else None; res = list(pool.map(one, SHAPES)); res += [x.result() for x in e]; a = a.result()
-    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + list(pool.map(lambda x: split(x, '2'), SPLITS)) + [workers(), grow(), step(), switches()]
+    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + list(pool.map(lambda x: split(x, '2'), SPLITS)) + [workers(), dynamic(), grow(), step(), switches()]
     res.append((a != [1, 1], f'{"PASS" if a == [1, 1] else "FAIL"} the same bytes in six orders of the shaders: {a[0]} different kernels on the stack, {a[1]} by default' + (f' (reference: {b.result()})' if b else '')))
 for _, t in res: print(t)
 n = sum(1 for x, _ in res if x); print(f'{len(res) - n} of {len(res)} pass'); sys.exit(n != 0)

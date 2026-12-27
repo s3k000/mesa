@@ -1,0 +1,8 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer Out { uint o[]; };
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D img;
+struct P { uint a, b, c, depth; vec4 v; };
+layout(location = 0) rayPayloadEXT P p;
+void main() { uint i = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x; uint s = 0, none = min(o[4000], 1000u), one = min(o[4000] + 1, 1000u); for (uint j = 0; j < 20000; j++) { for (uint k = 0; k < none; k++) s = s * 3 + o[k]; for (uint k = 0; k < one; k++) s = s * 5 + j; o[i + 8] = s; } o[i] = 7; }

@@ -23,9 +23,9 @@ int main(void) {
    uint32_t nobodys = 0, bad = 0, skipped = 0, inlined = 0, small = 0, whole = 0, empty = 0;
    for (int n = 0; n < 300000; n++) {
       static _Alignas(64) uint32_t record[8], dims[3], cond, params[48]; static _Alignas(16) uint32_t space[27]; uint32_t out[3 * (TRIES + 3)]; static uint32_t seen[SEEN + 2], old[SEEN + 2]; // a word before and behind that must stay
-      static const uint32_t sizes[] = {0, 1, 2, 31, 32, 33, 1920, 1080, 65536, 0x7fffffff, 0xffffffff}; for (int i = 0; i < 3; i++) dims[i] = sizes[rnd(rnd(4) ? 8 : 11)];
+      static const uint32_t sizes[] = {0, 1, 2, 31, 32, 33, 1920, 1080, 65536, 5, 9, (1u << 28) + 4, 1u << 30, 0x7fffffff, 0xffffffff}; for (int i = 0; i < 3; i++) dims[i] = sizes[rnd(rnd(4) ? 11 : 15)];
       const uint32_t ids[] = {0, 1, 2, 0x100, 0x200, 0x80000001, 0xffffffef, 77, 78, 79, 0xfffffff0, 0xffffffff /* these two are nobody's */}; record[0] = rnd(9) ? MAGIC : rnd(2) ? 0 : 0x4b4b5255; record[1] = ids[rnd(12)]; for (int i = 2; i < 8; i++) record[i] = rnd(100);
-      struct args a = {.dims = (uintptr_t)dims, .out = (uintptr_t)(out + 3), .cond = (uintptr_t)&cond, .max_groups = 1 + rnd(2048), .local = 32, .cond_on = !rnd(4), .cond_inv = rnd(2)}; cond = rnd(2) * (1 + rnd(9));
+      struct args a = {.dims = (uintptr_t)dims, .out = (uintptr_t)(out + 3), .cond = (uintptr_t)&cond, .max_groups = 1 + rnd(2048), .local = rnd(4) ? 64 : 32, .cond_on = !rnd(4), .cond_inv = rnd(2)}; cond = rnd(2) * (1 + rnd(9));
       for (int i = 0, k = rnd(TRIES + 1); i < k; i++) a.tries[i] = rnd(7) ? ids[1 + rnd(11)] : 0; // twice the same one, and gaps, too
       for (int i = 0; i < TRIES; i++) a.try_groups[i] = rnd(3) ? 1 + rnd(2048) : 0;
       const int by_table = !rnd(3), none = !rnd(12), learn = rnd(5) != 0; const uint32_t len = rnd(5) ? 32 + 32 * rnd(2) : rnd(32); a.cond_on = a.cond_on; const uint32_t go = !a.cond_on || (cond != 0) != a.cond_inv, runs = go && dims[0] && dims[1] && dims[2];
@@ -38,9 +38,10 @@ int main(void) {
       unsigned __int128 all = (unsigned __int128)dims[0] * dims[1] * dims[2];
       int want = 0; for (int i = TRIES; i-- > 0;) if (id && a.tries[i] == id) want = 1 + i;
       const uint32_t most = want ? a.try_groups[want - 1] : a.max_groups, tw = dims[1] < 4 ? 32 : 8, th = dims[1] < 4 ? 1 : 4;
-      unsigned __int128 per_layer = (unsigned __int128)((uint32_t)(dims[0] + tw - 1) / tw) * ((uint32_t)(dims[1] + th - 1) / th), rays = (all + 31) / 32, tiles = per_layer * dims[2]; const uint64_t cap = 1ull << 26;
-      if (!most && (dims[0] > 1u << 30 || dims[1] > 1u << 30 || dims[2] > 1u << 30 || all > 1u << 30)) { skipped++; continue; } // more than a launch may have
-      const uint32_t groups = !runs || !id ? 0 : most ? (rays < most ? rays : most) : (tiles > cap ? rays : tiles); if (want && !most) inlined++;
+      unsigned __int128 per_layer = (unsigned __int128)((uint32_t)(dims[0] + tw - 1) / tw) * ((uint32_t)(dims[1] + th - 1) / th), rays = (all + a.local - 1) / a.local, tiles = per_layer * dims[2]; const uint64_t cap = 1ull << 26;
+      if (!most && (dims[0] > 1u << 30 || dims[1] > 1u << 28 || dims[2] > 1u << 30 || all > 1u << 30)) { // more than a launch may have, or a row beyond 2^28, where build_launch_grid leaves some out: any number, but one command
+         int one = 1; for (int i = 0; i <= TRIES; i++) { const uint32_t *c = out + 3 + 3 * i; one &= c[1] == (c[0] != 0) && c[2] == (c[0] != 0) && (i == want || !c[0]); } skipped++; if (!one && bad++ < 4) printf("case %d: %u %u %u, a command of its own kind\n", n, dims[0], dims[1], dims[2]); continue; }
+      const uint32_t groups = !runs || !id ? 0 : most ? (rays < most ? rays : most) : (tiles > cap ? rays : (tiles * 32 + a.local - 1) / a.local); if (want && !most) inlined++;
       int ok = 1; for (int i = 0; i <= TRIES; i++) { const uint32_t *c = out + 3 + 3 * i, g = i == want ? groups : 0; ok &= c[0] == g && c[1] == (g != 0) && c[2] == (g != 0); }
       ok &= out[2] == 0xeeeeeeee && out[3 * (TRIES + 2)] == 0xeeeeeeee; // nothing beside them
       ok &= !memcmp(old, seen, sizeof seen);
