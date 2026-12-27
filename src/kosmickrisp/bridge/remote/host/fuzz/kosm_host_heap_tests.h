@@ -71,6 +71,22 @@ ht_refused(struct kh_ctx **c, uint32_t storage, const void *rec, uint32_t bytes)
    return true;
 }
 
+/* One texture: Metal first, then the helper. */
+static void
+ht_ask(void *dev, void *heap, struct kh_ctx **c, uint32_t storage, struct kosm_create_texture *t, uint32_t count[3])
+{
+   static uint32_t id = 200;
+   t->id = t->serial = id = id == 900 ? 200 : id + 1;
+   count[0]++;
+   const bool returns = ht_returns(dev, heap, t, NULL);
+   count[1] += !returns;
+   const uint32_t gone[2] = {KOSM_HDR(KOSM_OP_DESTROY, 2, 1), t->id};
+   if (ht_refused(c, storage, t, sizeof(*t)))
+      count[2] += returns;
+   else
+      rput(MD_CTX, gone, sizeof(gone));
+}
+
 static void
 ht_everything(void)
 {
@@ -80,7 +96,10 @@ ht_everything(void)
    static const uint32_t offsets[] = {0, 16, 256, 4096, 65536, (4u << 20) - 256};
    void *pool = kh_x_pool_push();
    void *dev = mtl_device_create();
-   uint32_t asked = 0, ends = 0, stricter = 0, id = 200;
+   /* of a texel buffer, which alone may be wider than a texture: up to the most the
+    * helper takes. In small formats they fit into the heap up to four millions. */
+   static const uint32_t widths[] = {4096, 16383, 16384, 16385, 65536, 1u << 20, 4u << 20, 128u << 20, 256u << 20};
+   uint32_t count[3] = {0};
    for (uint32_t storage = 0; storage <= 2; storage += 2) {
       void *heap = kh_x_new_heap(dev, 4u << 20, (uint8_t)storage, false);
       struct kh_ctx *c = ht_open(storage);
@@ -96,22 +115,25 @@ ht_everything(void)
                   .memory = {HT_HEAP, offsets[way % 6]}, .flags = KOSM_TEXTURE_HEAP};
                if (!kh_format(t.pixel_format))
                   continue;
-               t.id = t.serial = id = id == 900 ? 200 : id + 1;
-               asked++;
-               const bool returns = ht_returns(dev, heap, &t, NULL);
-               ends += !returns;
-               const uint32_t gone[2] = {KOSM_HDR(KOSM_OP_DESTROY, 2, 1), t.id};
-               if (ht_refused(&c, storage, &t, sizeof(t)))
-                  stricter += returns;
-               else
-                  rput(MD_CTX, gone, sizeof(gone));
+               ht_ask(dev, heap, &c, storage, &t, count);
             }
+      uint32_t wide[3] = {0};
+      for (uint32_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
+         for (uint32_t way = 0; kh_format(formats[f]) && way < 9 * 2; way++) {
+            struct kosm_create_texture t = {
+               .hdr = KOSM_HDR(KOSM_OP_CREATE_TEXTURE, KOSM_WORDS(t), 0), .type = MTL_TEXTURE_TYPE_TEXTURE_BUFFER,
+               .pixel_format = formats[f], .width = widths[way / 2], .height = 1, .depth = 1, .layers = 1, .levels = 1,
+               .samples = 1, .usage = 1, .memory = {HT_HEAP, way % 2 * 65536}, .flags = KOSM_TEXTURE_HEAP};
+            ht_ask(dev, heap, &c, storage, &t, wide);
+         }
+      printf("heaps: storage mode %u: %u texel buffers of up to 256M elements asked, %u end the process, %u refused that Metal comes back from\n",
+             storage, wide[0], wide[1], wide[2]);
       for (uint32_t way = 0; way < 8 * 6; way++) {
          const struct kosm_create_buffer b = {
             .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER, KOSM_WORDS(b), 0), .id = 901 + way, .serial = 1, .heap_id = HT_HEAP,
             .offset = kosm_u64_make(offsets[way / 8]), .size = kosm_u64_make(256), .options = way % 8 >> 2 << 8 | (way % 8 & 2) << 4 | (way % 8 & 1)};
-         asked++;
-         ends += !ht_returns(dev, heap, NULL, &b);
+         count[0]++;
+         count[1] += !ht_returns(dev, heap, NULL, &b);
          ht_refused(&c, storage, &b, sizeof(b));
       }
       ctx_close_at(MD_CTX, ht_serial);
@@ -119,8 +141,8 @@ ht_everything(void)
    }
    mtl_release(dev);
    kh_x_pool_drain(&pool);
-   printf("heaps: %u asked, %u end the process, none got through; %u refused that Metal comes back from\n", asked, ends, stricter);
-   if (ends < 100)
+   printf("heaps: %u asked, %u end the process, none got through; %u refused that Metal comes back from\n", count[0], count[1], count[2]);
+   if (count[1] < 100)
       fail("heaps: hardly anything ended it, so little was tested");
 }
 
