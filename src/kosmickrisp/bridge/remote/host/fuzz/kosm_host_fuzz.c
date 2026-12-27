@@ -2755,6 +2755,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_crash_tests.h"
 #include "kosm_host_tiles_tests.h"
 #include "kosm_host_tiles_orders.h"
+#include "kosm_host_heap_tests.h"
 #include "kosm_host_wait_tests.h"
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
@@ -3795,6 +3796,8 @@ main(int argc, char **argv)
       return test_pipeline_quit();
    if (!strcmp(argv[1], "pipeline-formats"))
       return test_pipeline_formats();
+   if (!strcmp(argv[1], "heaps"))
+      return test_heaps();
    if (!strcmp(argv[1], "waits"))
       return test_waits();
    if (!strcmp(argv[1], "crashes"))
