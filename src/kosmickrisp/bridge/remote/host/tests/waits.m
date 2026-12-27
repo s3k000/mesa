@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Usage: waits DIR [raise|crowd|store|queue]  (compiles only; Metal 4, no guest, no Xcode; README.md)
+ * Usage: waits DIR [raise|crowd|store|end|queue]  (compiles only; Metal 4, no guest, no Xcode; README.md)
  *
  * Who waits for a large kernel raises the thread that builds it, once, and only then. The store
  * gets on while somebody waits, and its queue has room for large kernels.
@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 extern _Atomic uint32_t kosm_host_pipeline_test_crashes;
@@ -402,6 +403,55 @@ ending(id<MTLDevice> device, const char *dir)
    return ok;
 }
 
+/* Until the archiver, which runs at background on a Mac that may be busy, has had so many
+ * pipelines and tried so many saves; at most 8 s. */
+static struct kosm_host_pipeline_stats
+archiver_at(uint64_t archived, uint64_t tries)
+{
+   struct kosm_host_pipeline_stats st;
+   for (unsigned i = 0; i < 800; i++) {
+      kosm_host_pipelines_stats(P, &st);
+      if (st.archived >= archived && st.saves + st.saves_failed >= tries)
+         break;
+      usleep(10000);
+   }
+   return st;
+}
+
+/* The store cannot be written for a while. That is tried once, as the archiver has nothing any
+ * more after it, and what comes later is saved again. */
+static bool
+refused(id<MTLDevice> device, const char *dir)
+{
+   P = with_store(device, dir, @"refused.mtl4archive");
+   kosm_host_pipeline_save_ms = 100;
+   kosm_host_pipeline_test_hold_ms = 12000; /* a build under way, so that only the timer saves */
+   struct kosm_host_pipeline *slow = ask(true, 20);
+   usleep(100000);
+   kosm_host_pipeline_test_hold_ms = 0;
+   NSString *root = [@(dir) stringByAppendingPathComponent:@"refused"];
+   NSFileManager *fm = [NSFileManager defaultManager];
+   NSString *store = [root stringByAppendingPathComponent:[fm contentsOfDirectoryAtPath:root error:nil].firstObject];
+   struct kosm_host_pipeline_stats st[2];
+   for (unsigned i = 0; i < 2; i++) {
+      chmod(store.fileSystemRepresentation, i ? 0700 : 0500);
+      struct kosm_host_pipeline *pl = ask(false, 20);
+      kosm_host_pipeline_get(pl);
+      kosm_host_pipeline_release(pl);
+      archiver_at(i + 1, i + 1);
+      usleep(600000); /* for a try too many */
+      kosm_host_pipelines_stats(P, &st[i]);
+   }
+   const bool early = kosm_host_pipeline_ready(slow);
+   kosm_host_pipeline_release(slow);
+   kosm_host_pipelines_destroy(P);
+   kosm_host_pipeline_save_ms = 30000;
+   const bool ok = !early && !st[0].saves && st[0].saves_failed == 1 && st[1].saves == 1 && st[1].saves_failed == 1;
+   printf("%s: a store that cannot be written: %llu tries of 1 failed, then %llu saves of 1%s\n", ok ? "PASS" : "FAIL",
+          (unsigned long long)st[0].saves_failed, (unsigned long long)st[1].saves, early ? " (it was too short)" : "");
+   return ok;
+}
+
 /* Who waits for a large kernel raises it. */
 static bool
 raises(id<MTLDevice> device)
@@ -500,8 +550,11 @@ main(int argc, char **argv)
          for (unsigned i = 0; i < 2; i++)
             ok = (bool (*[])(id<MTLDevice>)){crowd, left}[i](device) && ok;
       if (!part || !strcmp(part, "store"))
-         for (unsigned i = 0; i < 3; i++)
-            ok = (bool (*[])(id<MTLDevice>, const char *)){burst, quiet, ending}[i](device, dir) && ok;
+         for (unsigned i = 0; i < 2; i++)
+            ok = (bool (*[])(id<MTLDevice>, const char *)){burst, quiet}[i](device, dir) && ok;
+      if (!part || !strcmp(part, "end"))
+         for (unsigned i = 0; i < 2; i++)
+            ok = (bool (*[])(id<MTLDevice>, const char *)){ending, refused}[i](device, dir) && ok;
       if (!part || !strcmp(part, "queue")) { /* last: it changes the queue's length */
          ok = queue(device, dir, @"queue.mtl4archive", 0, 2, 3) && ok;
          ok = queue(device, dir, @"bytes.mtl4archive", 700 << 10, 3, 3) && ok;

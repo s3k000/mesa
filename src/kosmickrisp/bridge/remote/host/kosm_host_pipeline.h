@@ -171,6 +171,7 @@ struct kosm_host_pipeline_stats {
    uint64_t archive_open_ns;    /* checking and opening the store */
    uint64_t archive_bytes;      /* at open, then after each save */
    uint64_t saves;
+   uint64_t saves_failed;       /* what was in them is not in the store */
    uint64_t build_ns;           /* builds, from handed to Metal to ended, summed */
    uint64_t build_max_ns;
    uint64_t archive_hits;       /* built pipelines an opened archive had */

@@ -200,7 +200,7 @@ struct kosm_host_pipelines {
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
-         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again, raised, soon;
+         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again, raised, soon, saves_failed;
    } st;
    uint64_t archive_open_ns;
    dispatch_source_t reporter;   /* GUESTHOUSE_KOSM_STATS_MS: a line of the counters */
@@ -1141,11 +1141,22 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
 
 /* Saving */
 
+/* What the archiver had is not in the store. The serializer is empty after any try to write it, so
+ * another could only fail with "Nothing to serialize": those pipelines are archived again when a
+ * later helper builds them. */
+static void
+save_failed(struct kosm_host_pipelines *p, NSURL *tmp, const char *what, const char *why)
+{
+   fprintf(stderr, "kosm: pipeline archive not %s: %s\n", what, why);
+   atomic_fetch_add(&p->st.saves_failed, 1);
+   [[NSFileManager defaultManager] removeItemAtURL:tmp error:nil];
+   release_archiver_locked(p);
+}
+
 static void
 save_now(struct kosm_host_pipelines *p)
 {
-   uint64_t dirty = atomic_exchange(&p->dirty, 0);
-   if (!dirty || !p->archiver || !p->serializer || !p->work)
+   if (!atomic_exchange(&p->dirty, 0) || !p->archiver || !p->serializer || !p->work)
       return;
    @autoreleasepool {
       NSFileManager *fm = [NSFileManager defaultManager];
@@ -1153,8 +1164,7 @@ save_now(struct kosm_host_pipelines *p)
       [fm removeItemAtURL:tmp error:nil];
       NSError *err = nil;
       if (![p->serializer serializeAsArchiveAndFlushToURL:tmp error:&err]) {
-         fprintf(stderr, "kosm: pipeline archive not saved: %s\n", err.localizedDescription.UTF8String);
-         atomic_fetch_add(&p->dirty, dirty);
+         save_failed(p, tmp, "saved", err.localizedDescription.UTF8String ?: "no reason given");
          return;
       }
       /* A single oversized flush cannot be reopened within the budget.
@@ -1171,9 +1181,7 @@ save_now(struct kosm_host_pipelines *p)
       NSString *h = file_hash(tmp);
       NSURL *to = h ? [p->store URLByAppendingPathComponent:[h stringByAppendingPathExtension:@KOSM_PIPELINE_EXT]] : nil;
       if (!to || ![fm createDirectoryAtURL:p->store withIntermediateDirectories:YES attributes:nil error:nil]) {
-         fprintf(stderr, "kosm: pipeline archive not moved into place: %s\n", strerror(errno));
-         [fm removeItemAtURL:tmp error:nil];
-         atomic_fetch_add(&p->dirty, dirty);
+         save_failed(p, tmp, "moved into place", strerror(errno));
          return;
       }
       struct stat st;
@@ -1182,9 +1190,7 @@ save_now(struct kosm_host_pipelines *p)
          [fm removeItemAtURL:tmp error:nil];
          utimes(to.fileSystemRepresentation, NULL);
       } else if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
-         fprintf(stderr, "kosm: pipeline archive not moved into place: %s\n", strerror(errno));
-         [fm removeItemAtURL:tmp error:nil];
-         atomic_fetch_add(&p->dirty, dirty);
+         save_failed(p, tmp, "moved into place", strerror(errno));
          return;
       }
       atomic_fetch_add(&p->st.saves, 1);
@@ -1223,11 +1229,10 @@ save_in_time(struct kosm_host_pipelines *p)
 {
    if (p->timed_save)
       dispatch_block_cancel(p->timed_save);
-   p->timed_save = dispatch_block_create(0, ^{
+   /* not at background, the queue's class: on a busy Mac that has no turn for many seconds */
+   p->timed_save = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_UTILITY, 0, ^{
       p->timed_save = nil;
       save_now(p);
-      if (atomic_load(&p->dirty)) /* it failed */
-         save_in_time(p);
    });
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kosm_host_pipeline_save_ms * NSEC_PER_MSEC),
                   p->save_queue, p->timed_save);
@@ -2076,7 +2081,7 @@ kosm_host_pipelines_stats(struct kosm_host_pipelines *p, struct kosm_host_pipeli
    o->waits = p->st.waits; o->wait_ns = p->st.wait_ns;
    o->wait_max_ns = p->st.wait_max_ns; o->hurried = p->st.hurried;
    o->archive_open_ns = p->archive_open_ns; o->archive_bytes = p->st.archive_bytes;
-   o->saves = p->st.saves; o->build_ns = p->st.build_ns;
+   o->saves = p->st.saves; o->saves_failed = p->st.saves_failed; o->build_ns = p->st.build_ns;
    o->build_max_ns = p->st.build_max_ns;
    o->archive_hits = p->st.archive_hits; o->archived = p->st.archived;
    o->again = p->st.again; o->raised = p->st.raised; o->soon = p->st.soon;
