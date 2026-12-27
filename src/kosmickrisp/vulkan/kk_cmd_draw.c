@@ -3771,13 +3771,12 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
          if (kk_grid_is_indirect(draw_data.grid))
             kk_count_draw(cmd, data, draw_data.grid.addr);
       }
-#if KK_REMOTE
       /* The GS reads what the tessellator wrote. */
-      if (cmd->prep && tess && geom)
-         mtl_barrier_after_encoder_stages(cmd->prep, MTL_STAGE_DISPATCH,
+      if (tess && geom)
+         mtl_barrier_after_encoder_stages(cs_get_compute(cmd),
+                                          MTL_STAGE_DISPATCH,
                                           MTL_STAGE_DISPATCH,
                                           MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-#endif
       if (geom) {
          struct kk_pass_profile *p = cmd->profile;
          uint64_t before = p ? p->counts.split_compute : 0;
