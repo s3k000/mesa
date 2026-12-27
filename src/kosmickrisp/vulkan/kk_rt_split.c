@@ -106,7 +106,7 @@ struct kk_rt_split {
    uint32_t tries[KK_RT_TRIES];
    mtl_compute_pipeline_state *kernels[KK_RT_TRIES];
    mtl_compute_pipeline_state *whole;
-   bool whole_started;
+   bool whole_started, whole_said;
 };
 
 static uint32_t
@@ -539,6 +539,22 @@ add_launched(struct kk_rt_split *split, uint32_t added[KK_RT_TRIES])
    return count;
 }
 
+/* Says once for a pipeline why a launch takes the kernel of all shaders before
+ * that was ready: this is what a program may stand still for. */
+static void
+say_whole(struct kk_rt_split *split, const char *why)
+{
+   struct kk_rt_kernels *k = split->dev->rt.kernels;
+   mtx_lock(&k->lock);
+   const bool said = split->whole_said;
+   split->whole_said = true;
+   mtx_unlock(&k->lock);
+   if (!said)
+      mesa_logw("kk: ray tracing pipeline %u of %u stages has to wait for its "
+                "kernel of all shaders: %s",
+                split->cookie, split->stage_count, why);
+}
+
 /* Has the kernel of all shaders made in the background, once */
 static void
 start_whole(struct kk_rt_split *split)
@@ -657,8 +673,10 @@ kk_rt_split_kernels(struct kk_rt_split *split, bool may_cut,
    start_whole(split);
 
    set->whole = ready_whole(split);
-   if (!set->whole && !may_cut)
+   if (!set->whole && !may_cut) {
+      say_whole(split, "commands that may be pending twice are not cut");
       set->whole = get_kernel(split, 0);
+   }
    return set->whole || may_cut;
 }
 
@@ -691,12 +709,15 @@ is_lost(struct kk_device *dev)
  * when the kernel of all shaders is ready. */
 static uint32_t
 wait_for_answer(struct kk_device *dev, mtl_command_queue *queue,
-                const struct kk_rt_cut *cut)
+                const struct kk_rt_cut *cut, const char **why)
 {
+   *why = "the step before the launch did not run";
 #if KK_REMOTE
    /* The thread that would end the wait on the GPU may be this one. */
-   if (kosm_queue_is_open(queue))
+   if (kosm_queue_is_open(queue)) {
+      *why = "the queue waits for a signal that nobody has submitted";
       return p_atomic_read(cut->found);
+   }
    const uint64_t commit = kosm_queue_last_commit(queue);
 #endif
    const int64_t start = os_time_get_nano();
@@ -711,6 +732,7 @@ wait_for_answer(struct kk_device *dev, mtl_command_queue *queue,
          return id;
       if (os_time_get_nano() - start > KK_RT_ANSWER_NS) {
          mesa_logw("kk: a ray tracing launch did not come to its turn");
+         *why = "the GPU did not come to the launch for too long";
          return 0;
       }
       os_time_sleep(100);
@@ -722,7 +744,8 @@ kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
                 const struct kk_rt_cut *cut)
 {
    struct kk_rt_split *split = cut->split;
-   const uint32_t id = wait_for_answer(dev, queue, cut);
+   const char *why;
+   const uint32_t id = wait_for_answer(dev, queue, cut, &why);
    mtl_compute_pipeline_state *pso = ready_whole(split);
    if (id == ~0u) {
       pso = cut->idle; /* all commands are empty */
@@ -731,6 +754,8 @@ kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
       for (uint32_t i = 0; i < split->stage_count && !ours; i++)
          ours = split->stages[i].stage == MESA_SHADER_RAYGEN &&
                 split->stages[i].known->id == id;
+      why = ours ? "the driver could not make the shader's own"
+                 : "the record names a shader of another pipeline";
       if (ours)
          pso = get_kernel(split, id);
       /* Metal may refuse it, and nothing would run. When that takes too long to
@@ -741,13 +766,23 @@ kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
              !(whole = ready_whole(split)) &&
              os_time_get_nano() - start < KK_RT_ANSWER_NS)
          os_time_sleep(100);
-      if (whole || word_of(split, pso) == WORD_REFUSED)
+      const enum kernel_word word = word_of(split, pso);
+      if (whole || word == WORD_REFUSED) {
+         why = "Metal refused the shader's own";
          pso = whole;
+      } else if (pso && word == WORD_NONE && !is_lost(dev)) {
+         mesa_logw("kk: Metal's compiler has been at the kernel of ray "
+                   "generation shader %08x for %u s; should it refuse it, a "
+                   "launch is left out",
+                   id, (uint32_t)(KK_RT_ANSWER_NS / 1000000000ll));
+      }
    }
    if (is_lost(dev))
       return false;
-   if (!pso)
+   if (!pso) {
+      say_whole(split, why);
       pso = get_kernel(split, 0);
+   }
    if (!pso)
       return false;
 #if KK_REMOTE
