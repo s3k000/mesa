@@ -1,0 +1,8 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer Out { uint o[]; };
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D img;
+struct P { uint a, b, c, depth; vec4 v; };
+hitAttributeEXT vec2 bc;
+void main() { for (uint k = 0; k < 20000000u; k++) { bc = vec2(k, 1); reportIntersectionEXT(1.0, 5u); } }

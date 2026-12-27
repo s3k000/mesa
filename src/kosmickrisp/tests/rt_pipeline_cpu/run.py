@@ -23,7 +23,8 @@ SHAPES = {  # name: depth, stages, scene, table record that is empty, launch
  'several hit groups': (3, 'two.rgen sky.rmiss sky2.rmiss hit.rchit more.rchit +skip.rahit', SOFT, ''), 'equal shaders': (1, 'plain.rgen sky.rmiss same1.rchit:1 same2.rchit:2', WALLS, ''),
  'intersection': (1, 'plain.rgen sky.rmiss hit.rchit +box.rint hit2.rchit +box.rint +skip.rahit', BOX, ''), 'many traces': (1, 'loop.rgen sky.rmiss hit.rchit hit2.rchit', WALLS, ''),
  'empty miss record': (1, 'plain.rgen sky.rmiss hit.rchit hit2.rchit', WALLS, 'm'), 'empty hit records': (1, 'plain.rgen sky.rmiss hit.rchit +skip.rahit hit2.rchit', SOFT, 'h'),
- 'empty raygen record': (1, 'plain.rgen sky.rmiss', '-', 'r'), 'loops in loops': (1, 'loops.rgen sky.rmiss hit.rchit', WALLS, ''), 'inner loops that could be long': (1, 'least.rgen', '-', '', (1, 1)), 'callables that call none': (1, 'call.rgen leaf.rcall leaf.rcall', '-', ''),
+ 'empty raygen record': (1, 'plain.rgen sky.rmiss', '-', 'r'), 'loops in loops': (1, 'loops.rgen sky.rmiss hit.rchit', WALLS, ''), 'inner loops that could be long': (1, 'least.rgen', '-', '', (1, 1)), 'rays that end a short loop at once': (1, 'first.rgen sky.rmiss hit.rchit +short.rint', '0,8,1,1,1,0,0', '', (1, 1)), 'rays that end a long loop at once': (1, 'first.rgen sky.rmiss hit.rchit +long.rint', '0,8,1,1,1,0,0', '', (1, 1)),
+ 'callables that call none': (1, 'call.rgen leaf.rcall leaf.rcall', '-', ''),
  # legal launches that take long
  '31 levels': (31, 'plain.rgen sky.rmiss deep.rchit', 'deep:40', ''), '8000 any hits a ray': (1, 'plain.rgen sky.rmiss hit.rchit +count.rahit', 'many:8000', ''),
  '300000 traces a pixel': (1, 'long.rgen sky.rmiss hit.rchit', WALLS, '', (1, 1)), '12 levels of two rays': (12, 'plain.rgen sky.rmiss fork.rchit', 'deep:40', '', (2, 1))}

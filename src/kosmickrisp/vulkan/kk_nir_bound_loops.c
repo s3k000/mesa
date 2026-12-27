@@ -11,7 +11,10 @@
 
 /* A loop that is known to run exactly so often, or less than that when it is left
  * early, and has none in it, is counted as a whole in front of it. Where only a
- * limit is known, as in min(count, 1000), the rounds may be none at all. */
+ * limit is known, as in min(count, 1000), the rounds may be none at all.
+ *
+ * And only a short one, should a loop be left in a way that does not show here:
+ * 20 million rounds would be over the bound before the first. */
 #define COUNTED_AT_ONCE 1024u
 
 struct found_loop {
@@ -19,12 +22,21 @@ struct found_loop {
    uint32_t trips; /* 0: count each */
 };
 
+/* Whether each round has to be counted: another loop is in it, or a report of an
+ * intersection. That one ends the shader when the ray takes its first hit, which
+ * the loop does not show yet. */
 static bool
-holds_a_loop(nir_loop *loop)
+counts_each(nir_loop *loop)
 {
    nir_foreach_block_in_cf_node(block, &loop->cf_node) {
       if (nir_block_get_following_loop(block))
          return true;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_report_ray_intersection)
+            return true;
+      }
    }
    return false;
 }
@@ -52,7 +64,7 @@ kk_nir_bound_loops(nir_function_impl *impl, nir_variable *steps,
       const bool known = info && !info->complex_loop &&
                          info->exact_trip_count_known && info->max_trip_count &&
                          info->max_trip_count <= COUNTED_AT_ONCE &&
-                         !holds_a_loop(loop);
+                         !counts_each(loop);
       struct found_loop found = {loop, known ? info->max_trip_count : 0u};
       util_dynarray_append(&loops, found);
    }
