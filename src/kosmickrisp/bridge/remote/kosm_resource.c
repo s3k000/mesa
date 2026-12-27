@@ -1031,6 +1031,16 @@ kosm_sparse_buffer(mtl_device *device, uint64_t size, bool track_pages)
    return b;
 }
 
+/* What stands for the memory of a tiled resource, which has none of its own. */
+static struct kosm_heap *
+no_memory(struct kosm_device *dev)
+{
+   struct kosm_heap *heap = heap_new(dev, 0);
+   if (heap)
+      heap->size = 0; /* heap_destroy takes it off the device's bytes */
+   return heap;
+}
+
 mtl_buffer *
 kosm_tiled_buffer(mtl_device *device, uint64_t size)
 {
@@ -1038,7 +1048,7 @@ kosm_tiled_buffer(mtl_device *device, uint64_t size)
    struct kosm_buffer *b = kosm_object_new(sizeof(*b), KOSM_T_BUFFER, buffer_destroy);
    if (!b)
       return NULL;
-   b->heap = heap_new(dev, 0); /* it has none; what reads its kind finds private memory */
+   b->heap = no_memory(dev); /* what reads its kind finds private memory */
    b->length = size;
    if (!b->heap ||
        !private_buffer_new(dev, 0, 0, align64(size, KOSM_TILE_BYTES), KOSM_BUFFER_TILED,
@@ -1155,7 +1165,7 @@ mtl_texture *
 kosm_tiled_texture(mtl_device *device, const struct kk_image_layout *layout)
 {
    struct kosm_device *dev = device;
-   struct kosm_heap *none = heap_new(dev, 0);
+   struct kosm_heap *none = no_memory(dev);
    if (!none)
       return NULL;
    const struct kosm_ref ref = {KOSM_REGION_PRIVATE, 0};
