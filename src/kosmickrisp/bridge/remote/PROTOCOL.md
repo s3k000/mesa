@@ -1668,9 +1668,10 @@ value slot is written only after its object exists).
     time. At startup and after each save the helper evicts the least recently used generations
     above 2 GiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) or 1024 files (`GUESTHOUSE_KOSM_ARCHIVE_FILES`).
     Above the file limit those smaller than 512 KiB go first, until they are a quarter of it:
-    size stands for build time, and one kernel of a ray tracing pipeline costs more than all of
-    them. Above the byte limit the larger ones go first. Set the file limit to `0` to use only the byte budget. More files cost time at startup
-    and on each lookup miss. A flush larger than the entire budget is discarded.
+    size stands for build time, and one kernel of a ray tracing pipeline costs more than many of
+    them. Above the byte limit the larger ones go first, unless the small ones have more than a
+    quarter of it. Set the file limit to `0` to use only the byte budget. More files cost time at
+    startup and on each lookup miss. A flush larger than the entire budget is discarded.
     Pipelines from evicted generations are built again once and land
     in a new generation. Entries are found by what they are made of (library bytes, entry
     points, the pipeline's descriptor), so those of different games, guests and guest driver

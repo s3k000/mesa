@@ -359,23 +359,29 @@ store_files(struct kosm_host_pipelines *p)
 }
 
 /* Which file goes when the store is over a cap, by their sizes, most
- * recently used first.
+ * recently used first. `own` is the size of one more that stays, or 0.
  * Too many files: the least recently used small one, since many of those cost
- * less to build again than one large one. Only when the small ones are down
- * to a quarter of the cap does the least recently used of all go, so that
- * large ones nobody asks for any more do not stay for good.
- * Too many bytes: the least recently used large one, since the small ones
- * would all go for little room. */
+ * less to build again than one large one. Too many bytes: the least recently
+ * used large one, since the small ones would all go for little room.
+ * But the kind that is spared so has only a share: small ones a quarter of
+ * the bytes, large ones three quarters of the files. Beyond it the least
+ * recently used of all goes, so that none stays for good unused. */
 static NSUInteger
-store_victim(struct kosm_host_pipelines *p, NSArray<NSNumber *> *sizes, bool bytes)
+store_victim(struct kosm_host_pipelines *p, NSArray<NSNumber *> *sizes, uint64_t own, bool bytes)
 {
    NSUInteger last[2] = {0, 0}, count[2] = {0, 0};
+   const bool own_small = own && own < KOSM_PIPELINE_LARGE;
+   uint64_t small_bytes = own_small ? own : 0;
+   count[0] = own_small;
    for (NSUInteger i = 0; i < sizes.count; i++) {
-      bool large = sizes[i].unsignedLongLongValue >= KOSM_PIPELINE_LARGE;
+      const uint64_t n = sizes[i].unsignedLongLongValue;
+      const bool large = n >= KOSM_PIPELINE_LARGE;
       last[large] = i;
       count[large]++;
+      small_bytes += large ? 0 : n;
    }
-   if (bytes ? count[1] > 0 : count[0] > p->cap_files / 4)
+   if (bytes ? count[1] > 0 && small_bytes <= p->cap_bytes / 4
+             : count[0] > (own_small ? 1 : 0) && count[0] > p->cap_files / 4)
       return last[bytes];
    return sizes.count - 1;
 }
@@ -401,8 +407,9 @@ store_trim(struct kosm_host_pipelines *p, NSURL *keep)
       bytes += n;
    }
    while (kept.count > cap_files || bytes > cap_bytes) {
-      const bool full = bytes > cap_bytes;
-      const NSUInteger i = store_victim(p, sizes, full);
+      /* the files first: that may be enough for the bytes */
+      const bool full = kept.count <= cap_files;
+      const NSUInteger i = store_victim(p, sizes, own, full);
       fprintf(stderr, "kosm: pipeline archive %s leaves the store (%s cap)\n",
               kept[i].lastPathComponent.UTF8String, full ? "byte" : "file");
       [[NSFileManager defaultManager] removeItemAtURL:kept[i] error:nil];
@@ -679,7 +686,7 @@ attach_generation_locked(struct kosm_host_pipelines *p, NSURL *to, uint64_t byte
       for (NSURL *u in nu)
          [sizes addObject:@(file_size(u))];
       while (na.count && na.count >= p->cap_files) {
-         NSUInteger i = store_victim(p, sizes, false);
+         NSUInteger i = store_victim(p, sizes, bytes, false);
          [p->retired_archives addObject:na[i]];
          [na removeObjectAtIndex:i];
          [nu removeObjectAtIndex:i];

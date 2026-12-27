@@ -32,7 +32,8 @@ blocks on a pipe while the parent changes the store.
 5. Check that a custom limit of three files applies on open and after a save.
 6. Pad an archive to make small and large generations. Over the file limit
    the small ones must leave first, down to a quarter of the limit, and over
-   the byte limit the large ones. Then check the default limit with more than 1024 files.
+   the byte limit the large ones, unless the small ones have more than a
+   quarter of the bytes. Then check the default limit with more than 1024 files.
 
 The test checks both archive hits and newly archived pipelines. It makes
 no assumption about the time taken by the Metal compiler. The subprocess

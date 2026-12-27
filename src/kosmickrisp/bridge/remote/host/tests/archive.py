@@ -179,11 +179,25 @@ def exercise(tmp):
     require(files() == {base, *small[:5], *large}, 'the oldest small generations did not go first')
     run(0, 1, 'next', GUESTHOUSE_KOSM_ARCHIVE_FILES='8')
     after = files()
-    require(len(after) == 8 and {base, small[0], *large[:5]} < after,
-            'the small generations did not keep a quarter of the limit')
+    require(len(after) == 8 and {base, *large} < after and small[0] not in after,
+            'the small generations, the new one among them, are not a quarter of the limit')
     # Over the byte limit it is the large ones: the small ones make no room.
     run(2, 0, 'base', 'next', GUESTHOUSE_KOSM_ARCHIVE_MB='2')
-    require(files() == after - set(large[2:]), 'the oldest large generations did not go first')
+    require(files() == after - set(large[3:]), 'the oldest large generations did not go first')
+
+    def refill(smalls, larges):
+        for f in files() - {base}:
+            f.unlink()
+        return copies(base, smalls, LARGE - 1, now - 5000), copies(base, larges, LARGE, now - 10)
+
+    # But where small ones have more than a quarter of the bytes, the oldest goes.
+    small, large = refill(9, 1)
+    run(1, 0, 'base', GUESTHOUSE_KOSM_ARCHIVE_FILES='0', GUESTHOUSE_KOSM_ARCHIVE_MB='4')
+    require(files() == {base, *small[:6], *large}, 'a new large generation went before old small ones')
+    # Over both limits: what goes for the files may be enough for the bytes.
+    small, large = refill(8, 2)
+    run(1, 0, 'base', GUESTHOUSE_KOSM_ARCHIVE_FILES='5', GUESTHOUSE_KOSM_ARCHIVE_MB='4')
+    require(files() == {base, *small[:2], *large}, 'large generations went though small ones made room')
     print('PASS: small generations go first for the file limit, large ones for the byte limit')
 
     for f in files() - {base}:
