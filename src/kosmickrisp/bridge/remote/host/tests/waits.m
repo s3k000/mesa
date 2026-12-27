@@ -452,6 +452,39 @@ refused(id<MTLDevice> device, const char *dir)
    return ok;
 }
 
+/* The helper is told to end when there is nothing to save. A pipeline is ready after that, and a
+ * long build goes on: it is saved before that, too. */
+static bool
+after_all(id<MTLDevice> device, const char *dir)
+{
+   P = with_store(device, dir, @"after.mtl4archive");
+   kosm_host_pipeline_test_hold_ms = 6000;
+   struct kosm_host_pipeline *slow = ask(true, 20);
+   usleep(100000);
+   kosm_host_pipeline_test_hold_ms = 0;
+   kosm_host_pipelines_stopping(P);
+   usleep(100000);
+   struct kosm_host_pipeline *pl = ask(false, 20);
+   kosm_host_pipeline_get(pl);
+   kosm_host_pipeline_release(pl);
+   archiver_at(1, 0);
+   kosm_host_pipeline_release(slow);
+   dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+   struct kosm_host_pipelines *p = P;
+   [NSThread detachNewThreadWithBlock:^{
+      kosm_host_pipelines_destroy(p);
+      dispatch_semaphore_signal(ended);
+   }];
+   const bool early = !dispatch_semaphore_wait(ended, dispatch_time(DISPATCH_TIME_NOW, 1000 * NSEC_PER_MSEC));
+   const NSUInteger n = files(dir, @"after");
+   if (!early)
+      dispatch_semaphore_wait(ended, DISPATCH_TIME_FOREVER);
+   const bool ok = !early && n == 1;
+   printf("%s: %lu saves of 1 for a pipeline that was ready after the end began%s\n", ok ? "PASS" : "FAIL",
+          (unsigned long)n, early ? " (it was too short)" : "");
+   return ok;
+}
+
 /* Who waits for a large kernel raises it. */
 static bool
 raises(id<MTLDevice> device)
@@ -553,8 +586,8 @@ main(int argc, char **argv)
          for (unsigned i = 0; i < 2; i++)
             ok = (bool (*[])(id<MTLDevice>, const char *)){burst, quiet}[i](device, dir) && ok;
       if (!part || !strcmp(part, "end"))
-         for (unsigned i = 0; i < 2; i++)
-            ok = (bool (*[])(id<MTLDevice>, const char *)){ending, refused}[i](device, dir) && ok;
+         for (unsigned i = 0; i < 3; i++)
+            ok = (bool (*[])(id<MTLDevice>, const char *)){ending, after_all, refused}[i](device, dir) && ok;
       if (!part || !strcmp(part, "queue")) { /* last: it changes the queue's length */
          ok = queue(device, dir, @"queue.mtl4archive", 0, 2, 3) && ok;
          ok = queue(device, dir, @"bytes.mtl4archive", 700 << 10, 3, 3) && ok;

@@ -54,7 +54,8 @@ struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
 
 /* The helper is about to end: what is ready for the archive gets onto the disk
- * now, in the background. Any thread; builds may still come. */
+ * now, in the background. Any thread, any number of times, but not beside or
+ * after kosm_host_pipelines_destroy(), which does it once more. */
 void kosm_host_pipelines_stopping(struct kosm_host_pipelines *p);
 
 /* Waits for queued builds, saves the archive, frees everything. Handles still
