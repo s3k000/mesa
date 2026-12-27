@@ -546,6 +546,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 #if KK_REMOTE
    cmd->pass_prep = pass_prep_now();
    cmd->prep = NULL;
+   cmd->heap_live = false;
+   cmd->heap_need = KK_HEAP_UNKNOWN;
 #endif
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    cmd->merge.enabled = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
@@ -1002,6 +1004,7 @@ cs_end(struct kk_cmd_buffer *cmd)
    if (cmd->metal.render) {
       end_encoder(cmd, cmd->metal.render);
       cmd->metal.render = NULL;
+      cmd->heap_live = false;
 
       /* The stage map is only valid for the current render encoder */
       util_dynarray_clear(&cmd->ts_stage_map);

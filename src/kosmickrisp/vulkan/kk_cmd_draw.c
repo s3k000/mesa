@@ -1370,6 +1370,12 @@ kk_init_heap(const void *data)
    };
 }
 
+static uint64_t
+heap_room(const struct kk_device *dev)
+{
+   return dev->heap->size_B - 2u * sizeof(struct poly_heap);
+}
+
 uint64_t
 kk_heap(struct kk_cmd_buffer *cmd)
 {
@@ -1380,6 +1386,22 @@ kk_heap(struct kk_cmd_buffer *cmd)
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return 0;
    }
+
+#if KK_REMOTE
+   if (cmd->prep) {
+      /* It is free unless a draw of the open encoder needs it, also one whose
+       * work was done between the encoders. The block before the encoder waits
+       * for all that came before, and all waits for its end. */
+      if (!cmd->heap_live) {
+         libkk_write_u32(cmd, kk_grid_1d(1), true,
+                         dev->heap->gpu + offsetof(struct poly_heap, bottom),
+                         0u);
+         kosm_prep_fence(cmd->prep);
+         cmd->heap_live = true;
+      }
+      return dev->heap->gpu;
+   }
+#endif
 
    /* We need to free all allocations after each command buffer execution */
    if (!cmd->uses_heap) {
@@ -1413,6 +1435,9 @@ kk_heap(struct kk_cmd_buffer *cmd)
                                MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
       cmd->uses_heap = true;
+      cmd->heap_live = true;
+      const uint64_t size = heap_room(dev);
+      cmd->heap_left = size - MIN2(cmd->heap_need, size);
    }
 
    return dev->heap->gpu;
@@ -3494,14 +3519,42 @@ kk_try_kosm_multi_indirect(struct kk_cmd_buffer *cmd,
 #define KK_PREP_DRAW 10u
 #define KK_PREP_CALL 4u
 
-/* Whether these draws need the heap. A GS alone has its memory from the pool. */
-static bool
-needs_heap(const struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
-           bool unroll)
+/* What a patch takes from the heap at most: the points and indices of a quad at
+ * a level of 64 (maxTessellationGenerationLevel), and what aligning them costs. */
+#define KK_PREP_PATCH_B                                                        \
+   (65u * 65u * sizeof(struct poly_tess_point) + 64u * 64u * 6u * 4u + 64u)
+
+/* What these draws take from the heap at most, or KK_HEAP_UNKNOWN when only the
+ * GPU knows. */
+static uint64_t
+heap_need(const struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
+          bool unroll)
 {
-   return unroll || data->indirect || !kk_gs_info(cmd) ||
-          cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
-          (data->restart && data->indexed);
+   const bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+   const bool geom = kk_gs_info(cmd) != NULL;
+   const bool adjacency = mesa_prim_has_adjacency(data->prim) && !geom && !tess;
+   const bool restart = geom && !tess && data->restart && data->indexed;
+   /* Alone, a GS has its memory from the pool. */
+   if (geom && !tess && !restart && !unroll && !data->indirect)
+      return 0;
+   if (data->indirect || geom)
+      return KK_HEAP_UNKNOWN;
+   uint64_t need = 0;
+   for (uint32_t i = 0; i < data->draw_count; i++) {
+      const uint64_t vertices = data->indexed ? data->indexed_draws[i].indexCount
+                                              : data->draws[i].vertexCount;
+      const uint64_t instances = data->indexed
+                                    ? data->indexed_draws[i].instanceCount
+                                    : data->draws[i].instanceCount;
+      if (tess) {
+         const uint32_t size =
+            cmd->vk.dynamic_graphics_state.ts.patch_control_points;
+         need += vertices / MAX2(size, 1u) * instances * KK_PREP_PATCH_B + 32u;
+      }
+      /* No topology makes more than a triangle of a vertex. */
+      need += (unroll + adjacency) * (vertices * 3u * sizeof(uint32_t) + 32u);
+   }
+   return need;
 }
 
 /* Whether the compute work of these draws goes before the open render encoder,
@@ -3512,6 +3565,7 @@ static bool
 prep_begin(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
            bool unroll, bool counted)
 {
+   cmd->heap_need = heap_need(cmd, data, unroll);
    if (!cmd->pass_prep || !cmd->metal.render)
       return false;
 
@@ -3537,8 +3591,9 @@ prep_begin(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
       /* The order of such writes is nobody's to count on, either, but programs
        * do. */
       kept = c ? &c->kept_writes : NULL;
-   } else if (needs_heap(cmd, data, unroll)) {
-      /* It is emptied for each draw. */
+   } else if (cmd->heap_need && cmd->heap_live &&
+              cmd->heap_need > cmd->heap_left) {
+      /* Behind a cut a draw has the heap for itself. */
       kept = c ? &c->kept_heap : NULL;
    } else {
       const uint64_t most = (uint64_t)data->draw_count * KK_PREP_DRAW + KK_PREP_CALL;
@@ -3549,6 +3604,16 @@ prep_begin(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
             kosm_prep_begin(cmd->metal.render, cmd->argument_table,
                             MIN2(most, UINT32_MAX), counted);
       kept = c ? cmd->prep ? &c->prep_draws : &c->kept_other : NULL;
+      if (cmd->prep && cmd->heap_need) {
+         if (!cmd->heap_live) {
+            /* kk_heap empties it. */
+            util_call_once_data(&kk_cmd_buffer_device(cmd)->heap_init_once,
+                                kk_init_heap, cmd);
+            const struct kk_device *dev = kk_cmd_buffer_device(cmd);
+            cmd->heap_left = dev->heap ? heap_room(dev) : 0u;
+         }
+         cmd->heap_left -= MIN2(cmd->heap_need, cmd->heap_left);
+      }
    }
    if (kept)
       *kept += data->draw_count;
@@ -3743,6 +3808,7 @@ kk_draw_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
 {
    kk_draw_with_ids(cmd, data, draw_ids);
    cmd->prep = NULL;
+   cmd->heap_need = KK_HEAP_UNKNOWN;
 }
 
 static void

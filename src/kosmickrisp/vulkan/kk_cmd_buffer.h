@@ -375,6 +375,8 @@ struct kk_ts_stage_entry {
    uint32_t index;
 };
 
+#define KK_HEAP_UNKNOWN UINT64_MAX
+
 struct kk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -456,6 +458,11 @@ struct kk_cmd_buffer {
    bool uses_heap;
    /* What is in the heap now is for several draws, so none of them frees it. */
    bool keeps_heap;
+   /* For kosm_prep_begin: draws of the open render encoder need what is in the
+    * heap, and so much of it is left for more of them at least. heap_need: what
+    * the draw at hand takes at most, or KK_HEAP_UNKNOWN. */
+   bool heap_live;
+   uint64_t heap_left, heap_need;
    /* True while inside kk_meta_begin .. kk_meta_end. */
    bool in_meta;
    /* Primary dispatch saves a second copy only for guest-side replay. */
