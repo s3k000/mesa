@@ -765,8 +765,10 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
 
    DeleteDC(chain->chain_dc);
 
+   mtx_lock(&chain->wsi->dxgi_mutex);
    if (chain->surface->current_swapchain == chain)
       chain->surface->current_swapchain = NULL;
+   mtx_unlock(&chain->wsi->dxgi_mutex);
 
    if (chain->dxgi)
       chain->dxgi->Release();
@@ -1052,10 +1054,18 @@ wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
 {
    if (chain->is_d3d11 && chain->base.fences[image_idx] != VK_NULL_HANDLE) {
       uint64_t fencing = wsi_wait_start(chain);
-      chain->wsi->wsi->WaitForFences(chain->base.device, 1,
-                                     &chain->base.fences[image_idx], false,
-                                     UINT64_MAX);
+      const VkResult drawn =
+         chain->wsi->wsi->WaitForFences(chain->base.device, 1,
+                                        &chain->base.fences[image_idx], false,
+                                        UINT64_MAX);
       wsi_wait_end(chain, WSI_WIN32_WAIT_PRESENT_FENCE, fencing);
+      if (drawn != VK_SUCCESS) {
+         mtx_lock(&chain->acquire_mutex);
+         image->state = WSI_IMAGE_QUEUED;
+         u_cnd_monotonic_broadcast(&chain->acquire_cond);
+         mtx_unlock(&chain->acquire_mutex);
+         return drawn;
+      }
    }
 
    DXGI_PRESENT_PARAMETERS params = {
@@ -1080,7 +1090,9 @@ wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
       mtx_unlock(&chain->acquire_mutex);
    }
    switch (hres) {
-   case DXGI_ERROR_DEVICE_REMOVED: return VK_ERROR_DEVICE_LOST;
+   case DXGI_ERROR_DEVICE_REMOVED:
+   case DXGI_ERROR_DEVICE_RESET:
+   case DXGI_ERROR_DEVICE_HUNG: return VK_ERROR_DEVICE_LOST;
    case E_OUTOFMEMORY: return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    default:
       if (FAILED(hres))
@@ -1088,11 +1100,13 @@ wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
       break;
    }
 
+   mtx_lock(&chain->wsi->dxgi_mutex);
    if (chain->surface->current_swapchain != chain) {
       chain->surface->visual->SetContent(chain->dxgi);
       chain->wsi->dxgi.dcomp->Commit();
       chain->surface->current_swapchain = chain;
    }
+   mtx_unlock(&chain->wsi->dxgi_mutex);
 
    return VK_SUCCESS;
 }
@@ -1277,7 +1291,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
       ptr += image->base.row_pitches[0];
    }
    if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+      chain->status = VK_ERROR_SURFACE_LOST_KHR;
 
    wsi_win32_set_image_idle(chain, image);
    wsi_win32_signal_present_id(chain, present_id, chain->status);
@@ -1380,20 +1394,24 @@ wsi_win32_surface_create_swapchain_dxgi(
       swapchain1->Release();
    }
 
+   /* The device is shared with the present threads of all other windows. */
+   VkResult result = VK_SUCCESS;
+   mtx_lock(&wsi->dxgi_mutex);
    if (!surface->target &&
        FAILED(wsi->dxgi.dcomp->CreateTargetForHwnd(surface->base.hwnd, false, &surface->target)))
-      return VK_ERROR_INITIALIZATION_FAILED;
+      result = VK_ERROR_INITIALIZATION_FAILED;
 
-   if (!surface->visual) {
+   if (result == VK_SUCCESS && !surface->visual) {
       if (FAILED(wsi->dxgi.dcomp->CreateVisual(&surface->visual)) ||
           FAILED(surface->target->SetRoot(surface->visual)) ||
           FAILED(surface->visual->SetContent(chain->dxgi)) ||
           FAILED(wsi->dxgi.dcomp->Commit()))
-         return VK_ERROR_INITIALIZATION_FAILED;
-
-      surface->current_swapchain = chain;
+         result = VK_ERROR_INITIALIZATION_FAILED;
+      else
+         surface->current_swapchain = chain;
    }
-   return VK_SUCCESS;
+   mtx_unlock(&wsi->dxgi_mutex);
+   return result;
 }
 
 static bool
@@ -1539,11 +1557,14 @@ wsi_win32_surface_create_swapchain(
    return VK_SUCCESS;
 
 fail:
-   if (surface->visual) {
+   /* The window may still show the swapchain this was to replace. */
+   mtx_lock(&wsi->dxgi_mutex);
+   if (surface->visual && surface->current_swapchain == chain) {
       surface->visual->SetContent(NULL);
       surface->current_swapchain = NULL;
       wsi->dxgi.dcomp->Commit();
    }
+   mtx_unlock(&wsi->dxgi_mutex);
    wsi_win32_swapchain_destroy(&chain->base, allocator);
    return result;
 }
