@@ -415,6 +415,9 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE2_PIPELINE_READY   (1u << 3)
 /* and there KOSM_CP_LATER beside it */
 #define KOSM_FEATURE2_PIPELINE_LATER   (1u << 4)
+/* kosm_ctx_header.encoded and kosm_device_page.builds_done are kept, and a
+ * library's bytes are the guest's again once ring_tail passes its record */
+#define KOSM_FEATURE2_PROGRESS         (1u << 5)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -475,7 +478,9 @@ struct kosm_device_page {
     * No tag means this optional counter is absent. */
    uint64_t gpu_busy_sample;
    uint64_t hostmem_bytes;    /* BAR 2 host-memory window bytes, 0 if absent */
-   uint64_t pad2[12];
+   uint64_t builds_done;      /* KOSM_FEATURE2_PROGRESS: libraries, functions and
+                               * pipelines built or given up, of all programs */
+   uint64_t pad2[11];
    /* line 3: helper-written: the clock (1.1), a seqlock: clock_seq odd while
     * written. GPU time of a guest counter value c (CNTVCT_EL0):
     *   gpu_ts + (c + counter_offset - host_counter)
@@ -495,6 +500,7 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, helper_sleeping) == 128,
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, allocated_bytes) == 256, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, gpu_busy_sample) == 272, "dp GPU usage");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, hostmem_bytes) == 280, "dp hostmem");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, builds_done) == 288, "dp builds");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, clock_seq) == 384, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, counter_frequency) == 416, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, caps) == 512, "caps at 512");
@@ -688,7 +694,9 @@ struct kosm_ctx_header {
    uint32_t error_detail;     /* Metal's MTLCommandBufferError and the like */
    uint64_t allocated_bytes;  /* mtl_device_current_allocated_size */
    uint64_t refusals;         /* non-fatal: records skipped (failed pipelines) */
-   uint64_t pad2[9];
+   uint64_t encoded;          /* KOSM_FEATURE2_PROGRESS: as consumed, but past
+                               * builds that no commit waits for */
+   uint64_t pad2[8];
    /* line 3: helper-written */
    uint64_t completed[KOSM_MAX_QUEUES]; /* highest commit_no done, per queue */
    /* line 4: helper-written */
@@ -702,6 +710,7 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, ring_head) == 128, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, ring_tail) == 256, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, error_pos) == 280, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, allocated_bytes) == 296, "ctx");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, encoded) == 312, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, completed) == 384, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, compl_head) == 512, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, values_seq) == 520, "ctx");

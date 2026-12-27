@@ -248,6 +248,9 @@ pipe_finish_obj(struct kh_ctx *c, struct kh_obj *o, uint32_t state)
 static void
 pipe_job_unlink_consume(struct kh_ctx *c, struct kh_pipe_job *j)
 {
+   /* whatever came of it: the workers get on */
+   atomic_fetch_add_explicit((_Atomic uint64_t *)&c->host->dp->builds_done, 1,
+                             memory_order_release);
    pthread_mutex_lock(&c->compl_lock);
    if (j->ctx_prev)
       j->ctx_prev->ctx_next = j->ctx_next;
