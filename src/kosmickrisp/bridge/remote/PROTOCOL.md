@@ -9,9 +9,10 @@ helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `br
 them on Metal 4. Apple's ParavirtualizedGraphics stays for the display of a guest that still uses it;
 since 1.9 a guest whose kernel sends its surfaces itself needs none of it (sections 7 and 10).
 
-Version 1.12 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
-kernel-ring records, and includes `kosm_records.h` (context-ring and stream records) outside kernel
-builds; this file holds the rules.
+Version 1.12 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants and
+pages, and includes `kosm_kernel_records.h` (kernel-ring records) and, outside kernel builds,
+`kosm_records.h` (context-ring and stream records) with `kosm_records_mesh.h` (those from 1.10 on
+but the second version of acceleration structures); this file holds the rules. A guest needs copies of all that it includes.
 A change to a final record layout is a major version step; a new record, or a planned record made
 final, a minor one. The code prefix is `kosm`; the magic `KOSM_MAGIC` still spells "KKR1", from the
 protocol's working name.
