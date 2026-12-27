@@ -361,15 +361,6 @@ struct kk_ts_stage_entry {
    uint32_t index;
 };
 
-#if KK_RAY_QUERY
-/* Same-command-buffer AS serialization record so Serialize -> Barrier ->
- * Deserialize works before GPU execution populates guest memory. */
-struct kk_as_serial_pending {
-   uint64_t dst_va;
-   uint64_t snapshot_id;
-};
-#endif
-
 struct kk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -379,6 +370,8 @@ struct kk_cmd_buffer {
       mtl_render_encoder *render;
       mtl_compute_encoder *compute;
    } metal;
+   /* The arguments of the last of libkk's kernels, NULL if it did not run */
+   void *precomp_args;
    /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
    struct util_dynarray ts_resolves;
    /* Timestamps already sampled by the current render encoder. (struct
@@ -413,9 +406,14 @@ struct kk_cmd_buffer {
    struct util_dynarray large_bos;
 
 #if KK_RAY_QUERY
-   /* Pending AS serializations recorded in this command buffer
-    * (struct kk_as_serial_pending). */
-   struct util_dynarray as_serial_pending;
+   /* What this does to acceleration structures (struct kk_as_op), and the last
+    * build of each of them among it */
+   struct util_dynarray as_ops;
+   struct hash_table *as_builds;
+   /* uint64_t *: root tables' query_sbt, and the directory they all name, or
+    * ~0 when not the same */
+   struct util_dynarray as_roots;
+   uint64_t as_dir;
 #endif
 
    /* Retained push descriptor buffers across soft resets (0=gfx, 1=cs, 2=rt). */

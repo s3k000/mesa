@@ -1225,7 +1225,10 @@ s_place_geometries(struct kosm_cmdbuf *cb, const struct kosm_as_geometry *geoms,
    return true;
 }
 
-void
+/* The records of acceleration structures. Without an object the caller writes
+ * its id into the record that is returned, and keeps it (kosm_cmdbuf_retain),
+ * before the stream is committed. */
+uint32_t *
 kosm_s_build_as2(mtl_compute_encoder *encoder, struct kosm_named *dst,
                  struct kosm_named *src, bool update, uint32_t type,
                  uint32_t flags, uint32_t count,
@@ -1233,23 +1236,19 @@ kosm_s_build_as2(mtl_compute_encoder *encoder, struct kosm_named *dst,
                  uint64_t scratch, uint64_t scratch_bytes)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
-   if (!dst || (update && !src)) {
-      cb->failed = true;
-      return;
-   }
    struct kosm_ref geo_ref = {0, 0};
    if (type == KOSM_AS2_BOTTOM && count > 0) {
       if (!s_place_geometries(cb, geoms, count, &geo_ref)) {
          cb->failed = true;
-         return;
+         return NULL;
       }
    }
    struct kosm_s_build_as2 *r = (void *)s_reserve(cb, sizeof(*r));
    *r = (struct kosm_s_build_as2){
       .hdr = KOSM_HDR(KOSM_OP_S_BUILD_AS2, KOSM_WORDS(struct kosm_s_build_as2),
                       update ? KOSM_AS2_UPDATE : KOSM_AS2_BUILD),
-      .dst = dst->h.id,
-      .src = update ? src->h.id : 0,
+      .dst = dst ? dst->h.id : 0,
+      .src = update && src ? src->h.id : 0,
       .type = type,
       .flags = flags,
       .count = count,
@@ -1269,49 +1268,44 @@ kosm_s_build_as2(mtl_compute_encoder *encoder, struct kosm_named *dst,
       cb->pipeline = 0;
       cb->compute_used_stages |= MTL_STAGE_DISPATCH;
    }
+   return (uint32_t *)r;
 }
 
-void
+uint32_t *
 kosm_s_copy_as(mtl_compute_encoder *encoder, uint32_t mode,
                struct kosm_named *src, struct kosm_named *dst)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
-   if (!src || !dst) {
-      cb->failed = true;
-      return;
-   }
    struct kosm_s_copy_as *r = (void *)s_reserve(cb, sizeof(*r));
    *r = (struct kosm_s_copy_as){
       .hdr = KOSM_HDR(KOSM_OP_S_COPY_AS, KOSM_WORDS(struct kosm_s_copy_as),
                       mode),
-      .src = src->h.id,
-      .dst = dst->h.id,
+      .src = src ? src->h.id : 0,
+      .dst = dst ? dst->h.id : 0,
    };
    rec_retain_obj(cb, src);
    rec_retain_obj(cb, dst);
    cb->has_as = true;
    cb->compute_used_stages |= MTL_STAGE_ACCELERATION_STRUCTURE;
+   return (uint32_t *)r;
 }
 
-void
+uint32_t *
 kosm_s_write_as_size(mtl_compute_encoder *encoder, struct kosm_named *as,
                      uint64_t dst_addr)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
-   if (!as) {
-      cb->failed = true;
-      return;
-   }
    struct kosm_s_write_as_size *r = (void *)s_reserve(cb, sizeof(*r));
    *r = (struct kosm_s_write_as_size){
       .hdr = KOSM_HDR(KOSM_OP_S_WRITE_AS_SIZE,
                       KOSM_WORDS(struct kosm_s_write_as_size), 0),
-      .id = as->h.id,
+      .id = as ? as->h.id : 0,
       .dst = kosm_u64_make(dst_addr),
    };
    rec_retain_obj(cb, as);
    cb->has_as = true;
    cb->compute_used_stages |= MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_BLIT;
+   return (uint32_t *)r;
 }
 
 void

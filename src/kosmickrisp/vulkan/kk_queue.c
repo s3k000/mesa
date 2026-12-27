@@ -6,6 +6,7 @@
  */
 
 #include "kk_queue.h"
+#include "kk_acceleration.h"
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
@@ -566,6 +567,21 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        * submissions. Kosmodrom's helper encodes a committed stream again
        * (bridge/remote/PROTOCOL.md 2): there it is committed as it is. */
       const bool rerecord = cmd_buffer->submitted && !KK_REMOTE;
+#if KK_RAY_QUERY
+      if (kk_cmd_buffer_has_work(cmd_buffer) && kk_as_cmd_has_ops(cmd_buffer)) {
+         /* Its earlier submission may be in this very batch. */
+         if (cmd_buffer->submitted && batch_count > 0u) {
+            kk_queue_commit_batch(queue, batch, batch_count, commit_callback,
+                                  dev);
+            batch_count = 0u;
+            emitted_commit = true;
+         }
+         result = kk_as_submit(cmd_buffer);
+         if (result != VK_SUCCESS)
+            goto out;
+         kk_device_make_resources_resident(dev);
+      }
+#endif
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
       if (cmd_buffer->profile && kk_cmd_buffer_has_work(cmd_buffer))
          pass_profile_add(queue, cmd_buffer->profile);

@@ -22,6 +22,8 @@
 #include "util/os_time.h"
 #include "util/rand_xor.h"
 #include "util/simple_mtx.h"
+#define XXH_INLINE_ALL
+#include "util/xxhash.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
@@ -107,21 +109,34 @@ struct kk_as_serial_payload {
 static_assert(sizeof(struct kk_as_serial_payload) == 64,
               "kk_as_serial_payload must be 64 bytes");
 
+/* What is in a structure once all that was submitted before has run */
+struct kk_as_contents {
+   bool built;
+   uint32_t role; /* KOSM_AS2_BOTTOM or _TOP */
+   uint32_t build_flags;
+   uint32_t geom_count;
+   uint32_t instance_count;
+   uint64_t update_scratch_bytes;
+   uint64_t shape; /* what an update must have in common, hashed */
+   uint32_t *converted_geoms;
+   uint32_t converted_words;
+   struct kk_as_size_slot *compacted;
+};
+
+/* A blob, or a copy of one, at an address */
+struct kk_as_va_entry {
+   uint64_t va;
+   uint64_t snapshot_id;
+};
+
 struct kk_as_snapshot {
    int refs;
    uint64_t id;
    struct kosm_named *host;
    struct kk_as_bo_ref *sbt_bo;
-   uint32_t sbt_copy_elems;
    uint64_t size;
    uint64_t accounted_bytes;
-   uint32_t role;
-   uint32_t build_flags;
-   uint64_t update_scratch_bytes;
-   uint32_t geom_count;
-   uint32_t instance_count;
-   uint32_t *converted_geoms;
-   uint32_t converted_words;
+   struct kk_as_contents has;
    struct list_head link;
 };
 
@@ -138,6 +153,11 @@ struct kk_as_dev_state {
    struct kk_device *dev;
    struct kk_as_dev_state *next;
    int refs;
+
+   /* Held over a submission's operations: guards every kk_as. Taken before
+    * `lock`. */
+   pthread_mutex_t order;
+   bool serializes; /* there are blobs: copies of buffers matter */
 
    pthread_mutex_t lock;
    bool finished;
@@ -159,7 +179,7 @@ struct kk_as_dev_state {
    struct list_head snapshots; /* struct kk_as_snapshot, oldest first */
    uint32_t snapshot_count;
    uint64_t snapshot_bytes;
-   struct kk_as_serial_pending va_map[KK_AS_VA_MAP_CAP];
+   struct kk_as_va_entry va_map[KK_AS_VA_MAP_CAP];
    uint32_t va_map_head;
    uint32_t va_map_count;
 
@@ -177,44 +197,36 @@ struct kk_as_dev_state {
 
 #define KK_AS_SIZE_SLOTS 65536u
 
-struct kk_as {
-   struct vk_acceleration_structure vk;
-   simple_mtx_t lock;
+/* The helper's storage, and what the driver keeps beside a top structure's:
+ * of each instance its offset into the hit table and its bottom structure. */
+struct kk_as_storage {
    struct kosm_named *host;
-   uint64_t resource, token;
-   bool v2;
-   bool built;
+   uint64_t resource, token, bytes;
    uint32_t role; /* KOSM_AS2_GENERIC / BOTTOM / TOP */
-   uint32_t build_flags;
-   uint64_t update_scratch_bytes;
-   uint32_t geom_count;
-   uint32_t *converted_geoms;
-   uint32_t converted_words;
    struct kk_as_bo_ref *sbt_bo;
    uint32_t sbt_cap;
-   uint32_t sbt_count;
    struct kk_as_bo_ref *blas_addrs_bo;
    uint32_t blas_addrs_cap;
+};
 
-   /* The helper's storage gets the size and the role of what is built or
-    * copied into the structure, when that is recorded: see kk_as_is_placed.
-    * Else it is made with the structure, of the structure's size. */
+struct kk_as {
+   struct vk_acceleration_structure vk;
+   bool v2;
+   uint32_t type; /* KOSM_AS2_*, as created */
+
+   /* The storage gets the size and the role of what is built or copied into
+    * the structure, when that is submitted: see kk_as_is_placed. Else it is
+    * made with the structure, of the structure's size. */
    bool placed;
-   uint64_t host_bytes;
-   uint32_t host_role;
-   /* Storage this structure has outgrown. Commands may still run on it. */
-   struct util_dynarray outgrown; /* struct kk_as_outgrown */
-   /* Where the GPU writes the compacted size of the present contents, for a
-    * copy recorded once the program has read it: a kk_as_dev_state size slot
-    * plus one, or 0. */
-   uint32_t size_slot;
-   struct util_dynarray size_slots; /* uint32_t, all it ever had */
+
+   /* All below under kk_as_dev_state.order, by submissions alone: recording
+    * looks at it only through kk_as_peek. */
+   struct kk_as_storage storage;
+   struct kk_as_storage other_storage; /* of the other level, if placed */
+   struct kk_as_contents has;
 };
 
-struct kk_as_outgrown {
-   struct kosm_named *host;
-   uint64_t resource;
-};
+static void kk_as_contents_finish(struct kk_as_contents *has);
 
 static inline uint64_t
 kk_as_serial_payload_offset(uint64_t handles)
@@ -300,7 +312,7 @@ kk_as_snapshot_unref(struct kk_as_snapshot *snap)
       mtl_release(snap->sbt_bo);
    if (snap->host)
       mtl_release(snap->host);
-   free(snap->converted_geoms);
+   kk_as_contents_finish(&snap->has);
    free(snap);
 }
 
@@ -321,6 +333,7 @@ kk_as_dev_state_unref(struct kk_as_dev_state *st)
       util_dynarray_fini(&st->sizes_free);
       free(st->entries);
       pthread_mutex_destroy(&st->lock);
+      pthread_mutex_destroy(&st->order);
       free(st);
    }
 }
@@ -533,6 +546,7 @@ kk_as_get_dev_state(struct kk_device *dev, bool create)
    st->refs = 2; /* 1 for table, 1 for caller */
    kk_as_init_compat_uuid(dev, st);
    pthread_mutex_init(&st->lock, NULL);
+   pthread_mutex_init(&st->order, NULL);
    list_inithead(&st->active_bo_refs);
    list_inithead(&st->active_dirs);
    list_inithead(&st->snapshots);
@@ -673,8 +687,8 @@ kk_as_sbt_remove(struct kk_device *dev, uint64_t resource_id)
 }
 
 static bool
-kk_as_ensure_sbt_bo_locked(struct kk_device *dev, struct kk_as *as,
-                           uint32_t min_count)
+kk_as_ensure_sbt_bo(struct kk_device *dev, struct kk_as_storage *as,
+                    uint32_t min_count)
 {
    uint32_t need = MAX2(min_count, 1u);
    if (as->sbt_bo && as->sbt_cap >= need)
@@ -705,8 +719,8 @@ kk_as_ensure_sbt_bo_locked(struct kk_device *dev, struct kk_as *as,
 }
 
 static bool
-kk_as_ensure_blas_addrs_bo_locked(struct kk_device *dev, struct kk_as *as,
-                                  uint32_t min_count)
+kk_as_ensure_blas_addrs_bo(struct kk_device *dev, struct kk_as_storage *as,
+                           uint32_t min_count)
 {
    uint32_t need = MAX2(min_count, 1u);
    if (as->blas_addrs_bo && as->blas_addrs_cap >= need)
@@ -735,8 +749,8 @@ static void
 kk_as_va_map_record_locked(struct kk_as_dev_state *st, uint64_t dst_va,
                            uint64_t snapshot_id)
 {
-   st->va_map[st->va_map_head] = (struct kk_as_serial_pending){
-      .dst_va = dst_va,
+   st->va_map[st->va_map_head] = (struct kk_as_va_entry){
+      .va = dst_va,
       .snapshot_id = snapshot_id,
    };
    st->va_map_head = (st->va_map_head + 1u) % KK_AS_VA_MAP_CAP;
@@ -809,7 +823,7 @@ kk_as_va_map_lookup(struct kk_as_dev_state *st, uint64_t va)
       for (uint32_t i = 0; i < st->va_map_count; i++) {
          uint32_t idx =
             (st->va_map_head + KK_AS_VA_MAP_CAP - 1u - i) % KK_AS_VA_MAP_CAP;
-         if (st->va_map[idx].dst_va == va) {
+         if (st->va_map[idx].va == va) {
             id = st->va_map[idx].snapshot_id;
             break;
          }
@@ -883,112 +897,6 @@ kk_as_read_serial_payload_from_regions(struct kk_device *dev,
    }
    pthread_mutex_unlock(&bridge->mem_lock);
    return valid;
-}
-
-void
-kk_as_track_buffer_copy(struct kk_cmd_buffer *cmd, uint64_t src_va,
-                        uint64_t dst_va, uint64_t size)
-{
-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
-   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
-   if (!st)
-      return;
-
-   uint64_t src_snap = 0;
-   bool found_src = false;
-
-   /* Check same-CB pending serializations first. */
-   const uint32_t pend_count = util_dynarray_num_elements(
-      &cmd->as_serial_pending, struct kk_as_serial_pending);
-   if (pend_count > 0) {
-      const struct kk_as_serial_pending *pends =
-         util_dynarray_begin(&cmd->as_serial_pending);
-      for (uint32_t i = pend_count; i > 0; i--) {
-         if (pends[i - 1].dst_va == src_va) {
-            src_snap = pends[i - 1].snapshot_id;
-            found_src = true;
-            break;
-         }
-      }
-   }
-
-   if (!found_src) {
-      struct kk_as_serial_payload payload = {0};
-      const bool cpu_ok =
-         kk_as_read_serial_payload_from_regions(dev, st, src_va, &payload);
-      const uint64_t va_id = kk_as_va_map_lookup(st, src_va);
-      if (cpu_ok && payload.snapshot_id >= va_id)
-         src_snap = payload.snapshot_id;
-      else if (va_id)
-         src_snap = va_id;
-   }
-
-   /* If dst_va previously held a pending serialized blob and is now
-    * overwritten by a non-AS copy, record a tombstone (0) so Tier 1 does not
-    * return the stale snapshot. If src_va holds a serialized blob, propagate
-    * its snapshot_id to dst_va for same-CB CopyBuffer -> Deserialize. */
-   bool dst_had_entry = false;
-   if (pend_count > 0) {
-      const struct kk_as_serial_pending *pends =
-         util_dynarray_begin(&cmd->as_serial_pending);
-      for (uint32_t i = pend_count; i > 0; i--) {
-         if (pends[i - 1].dst_va >= dst_va &&
-             pends[i - 1].dst_va - dst_va < size) {
-            dst_had_entry = true;
-            break;
-         }
-      }
-   }
-
-   if (src_snap != 0) {
-      struct kk_as_serial_pending *slot = util_dynarray_grow(
-         &cmd->as_serial_pending, struct kk_as_serial_pending, 1);
-      if (slot) {
-         slot->dst_va = dst_va;
-         slot->snapshot_id = src_snap;
-      }
-      pthread_mutex_lock(&st->lock);
-      if (!st->finished)
-         kk_as_va_map_record_locked(st, dst_va, src_snap);
-      pthread_mutex_unlock(&st->lock);
-   } else if (dst_had_entry) {
-      struct kk_as_serial_pending *slot = util_dynarray_grow(
-         &cmd->as_serial_pending, struct kk_as_serial_pending, 1);
-      if (slot) {
-         slot->dst_va = dst_va;
-         slot->snapshot_id = 0;
-      }
-   }
-
-   kk_as_dev_state_unref(st);
-}
-
-static inline void
-kk_as_lock_pair(struct kk_as *a, struct kk_as *b)
-{
-   if (a == b) {
-      simple_mtx_lock(&a->lock);
-   } else if ((uintptr_t)a < (uintptr_t)b) {
-      simple_mtx_lock(&a->lock);
-      simple_mtx_lock(&b->lock);
-   } else {
-      simple_mtx_lock(&b->lock);
-      simple_mtx_lock(&a->lock);
-   }
-}
-
-static inline void
-kk_as_unlock_pair(struct kk_as *a, struct kk_as *b)
-{
-   if (a == b) {
-      simple_mtx_unlock(&a->lock);
-   } else if ((uintptr_t)a < (uintptr_t)b) {
-      simple_mtx_unlock(&b->lock);
-      simple_mtx_unlock(&a->lock);
-   } else {
-      simple_mtx_unlock(&a->lock);
-      simple_mtx_unlock(&b->lock);
-   }
 }
 
 void
@@ -1297,8 +1205,8 @@ get_as(VkAccelerationStructureKHR handle)
 }
 
 static bool
-kk_as_ensure_host_locked(struct kk_device *dev, struct kk_as *as, uint32_t role,
-                         uint64_t bytes);
+kk_as_ensure_storage(struct kk_device *dev, mtl_command_buffer *user,
+                     struct kk_as *as, uint32_t role, uint64_t bytes);
 
 uint64_t
 kk_as_resource_id(VkAccelerationStructureKHR handle)
@@ -1308,13 +1216,19 @@ kk_as_resource_id(VkAccelerationStructureKHR handle)
 
    /* A descriptor keeps the ID, so the storage has to stay what it is now. */
    struct kk_as *as = get_as(handle);
-   simple_mtx_lock(&as->lock);
-   if (as->placed && !as->host)
-      kk_as_ensure_host_locked(
-         container_of(as->vk.base.device, struct kk_device, vk), as,
-         KOSM_AS2_GENERIC, as->vk.size);
-   uint64_t resource = as->resource;
-   simple_mtx_unlock(&as->lock);
+   if (!as->placed)
+      return as->storage.resource;
+
+   struct kk_device *dev = container_of(as->vk.base.device, struct kk_device, vk);
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (!st)
+      return 0;
+   pthread_mutex_lock(&st->order);
+   if (!as->storage.host)
+      kk_as_ensure_storage(dev, NULL, as, KOSM_AS2_GENERIC, as->vk.size);
+   const uint64_t resource = as->storage.resource;
+   pthread_mutex_unlock(&st->order);
+   kk_as_dev_state_unref(st);
    return resource;
 }
 
@@ -1434,23 +1348,6 @@ kk_as_query_top_sizes(struct kk_device *dev, struct kosm_device *bridge,
    if (st)
       kk_as_dev_state_unref(st);
    return ok;
-}
-
-static bool
-kk_as_set_converted_geoms(struct kk_as *as, const uint32_t *bits,
-                          uint32_t words)
-{
-   free(as->converted_geoms);
-   as->converted_geoms = NULL;
-   as->converted_words = 0;
-   if (!bits || !words)
-      return true;
-   as->converted_geoms = malloc((size_t)words * sizeof(uint32_t));
-   if (!as->converted_geoms)
-      return false;
-   memcpy(as->converted_geoms, bits, (size_t)words * sizeof(uint32_t));
-   as->converted_words = words;
-   return true;
 }
 
 static void
@@ -1614,105 +1511,811 @@ kk_as_is_placed(struct kk_device *dev,
           kk_is_vkd3d(dev);
 }
 
-/* Storage of at least `bytes` for contents of `role`. What the structure had
- * stays until the structure goes, with its place in the directory.
- */
+static void
+kk_as_retain_storage(mtl_command_buffer *user, const struct kk_as_storage *s)
+{
+   kosm_cmdbuf_retain(user, s->host);
+   kosm_cmdbuf_retain(user, s->sbt_bo);
+   kosm_cmdbuf_retain(user, s->blas_addrs_bo);
+}
+
+/* `user` replaces the storage: work submitted before it may still run on it,
+ * and is done when `user` is. */
+static void
+kk_as_drop_storage(struct kk_device *dev, mtl_command_buffer *user,
+                   struct kk_as_storage *s)
+{
+   if (user)
+      kk_as_retain_storage(user, s);
+   if (s->sbt_bo) {
+      kk_as_sbt_remove(dev, s->resource);
+      mtl_release(s->sbt_bo);
+   }
+   mtl_release(s->blas_addrs_bo);
+   mtl_release(s->host);
+   memset(s, 0, sizeof(*s));
+}
+
 static bool
-kk_as_ensure_host_locked(struct kk_device *dev, struct kk_as *as, uint32_t role,
-                         uint64_t bytes)
+kk_as_storage_takes(const struct kk_as_storage *s, uint32_t role)
+{
+   return s->host && (s->role == role || s->role == KOSM_AS2_GENERIC);
+}
+
+/* Makes as->storage take `bytes` of contents of `role`. A structure whose
+ * address serves both levels in turn keeps storage for each. */
+static bool
+kk_as_ensure_storage(struct kk_device *dev, mtl_command_buffer *user,
+                     struct kk_as *as, uint32_t role, uint64_t bytes)
 {
    struct kosm_device *bridge = dev->mtl_handle;
    const struct kosm_rt_caps *rt = kosm_device_rt_caps(bridge);
 
    bytes = MAX2(bytes, (uint64_t)sizeof(struct kosm_as_header));
-   if (as->host && as->host_bytes >= bytes &&
-       (as->host_role == role || as->host_role == KOSM_AS2_GENERIC)) {
-      as->host_role = role;
+   if (!as->placed)
+      return kk_as_storage_takes(&as->storage, role) &&
+             as->storage.bytes >= bytes;
+
+   if (!kk_as_storage_takes(&as->storage, role))
+      SWAP(as->storage, as->other_storage);
+   if (kk_as_storage_takes(&as->storage, role) && as->storage.bytes >= bytes)
       return true;
-   }
-   if (!as->placed || bytes > rt->max_as_bytes)
+   if (bytes > rt->max_as_bytes)
       return false;
 
    /* Something rebuilt with a little more each time grows in steps. */
-   if (as->host && as->host_role == role)
-      bytes = MIN3(MAX2(bytes, as->host_bytes + as->host_bytes / 2),
+   if (as->storage.host)
+      bytes = MIN3(MAX2(bytes, as->storage.bytes + as->storage.bytes / 2),
                    MAX2(bytes, as->vk.size), rt->max_as_bytes);
 
-   uint64_t resource = 0, token = 0;
+   struct kk_as_storage s = {.bytes = bytes, .role = role};
    uint32_t status = 0;
-   struct kosm_named *host =
-      kosm_create_as2(bridge, role, bytes, &resource, &token, &status);
-   if (!host || !resource || !token) {
-      mtl_release(host);
+   s.host = kosm_create_as2(bridge, role, bytes, &s.resource, &s.token,
+                            &status);
+   if (!s.host || !s.resource || !s.token) {
+      mtl_release(s.host);
       return false;
    }
 
-   if (as->host) {
-      struct kk_as_outgrown old = {.host = as->host, .resource = as->resource};
-      util_dynarray_append(&as->outgrown, old);
-   }
-   as->host = host;
-   as->resource = resource;
-   as->token = token;
-   as->host_bytes = bytes;
-   as->host_role = role;
-   return !as->sbt_bo || kk_as_sbt_upsert(dev, resource, as->sbt_bo);
+   kk_as_drop_storage(dev, user, &as->storage);
+   as->storage = s;
+   return true;
 }
 
-/* A place for the compacted size, or 0 when there is none left. A slot is not
- * used again before its structure goes: an earlier write may still come. */
-static uint64_t
-kk_as_new_size_slot_locked(struct kk_device *dev, struct kk_as *as)
-{
-   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
-   if (!st)
-      return 0;
+/* A place where the GPU writes a compacted size for the driver itself, for a
+ * copy recorded once the program has read it. Commands that write it hold it,
+ * so it is not used again before they are done. */
+struct kk_as_size_slot {
+   struct kosm_object base;
+   struct kk_as_dev_state *state;
+   uint32_t index;
+};
 
-   as->size_slot = 0;
+static void
+kk_as_size_slot_destroy(struct kosm_object *object)
+{
+   struct kk_as_size_slot *slot = (struct kk_as_size_slot *)object;
+   struct kk_as_dev_state *st = slot->state;
+   pthread_mutex_lock(&st->lock);
+   util_dynarray_append(&st->sizes_free, slot->index);
+   pthread_mutex_unlock(&st->lock);
+   kk_as_dev_state_unref(st);
+}
+
+/* NULL when there is none left: the size then stays unknown. */
+static struct kk_as_size_slot *
+kk_as_size_slot_new(struct kk_as_dev_state *st, uint64_t *addr)
+{
    if (!p_atomic_read(&st->sizes_bo)) {
       struct kk_as_bo_ref *ref =
          kk_as_bo_ref_new(st, KK_AS_SIZE_SLOTS * sizeof(uint64_t), 8);
       if (ref && p_atomic_cmpxchg(&st->sizes_bo, NULL, ref) != NULL)
          mtl_release(ref);
    }
+   struct kk_as_size_slot *slot = kosm_object_new(
+      sizeof(*slot), KOSM_T_AS_EXTERNAL, kk_as_size_slot_destroy);
+   if (!slot)
+      return NULL;
 
-   uint64_t addr = 0;
+   bool found = false;
    pthread_mutex_lock(&st->lock);
    if (!st->finished && st->sizes_bo && st->sizes_bo->bo) {
-      uint32_t slot = UINT32_MAX;
-      if (util_dynarray_num_elements(&st->sizes_free, uint32_t))
-         slot = util_dynarray_pop(&st->sizes_free, uint32_t);
-      else if (st->sizes_used < KK_AS_SIZE_SLOTS)
-         slot = st->sizes_used++;
-      if (slot != UINT32_MAX) {
-         p_atomic_set(&((uint64_t *)st->sizes_bo->bo->cpu)[slot], 0);
-         util_dynarray_append(&as->size_slots, slot);
-         as->size_slot = slot + 1;
-         addr = st->sizes_bo->bo->gpu + slot * sizeof(uint64_t);
+      if (util_dynarray_num_elements(&st->sizes_free, uint32_t)) {
+         slot->index = util_dynarray_pop(&st->sizes_free, uint32_t);
+         found = true;
+      } else if (st->sizes_used < KK_AS_SIZE_SLOTS) {
+         slot->index = st->sizes_used++;
+         found = true;
       }
    }
+   if (found) {
+      p_atomic_set(&((uint64_t *)st->sizes_bo->bo->cpu)[slot->index], 0);
+      *addr = st->sizes_bo->bo->gpu + slot->index * sizeof(uint64_t);
+   }
    pthread_mutex_unlock(&st->lock);
-   kk_as_dev_state_unref(st);
-   return addr;
+   if (!found) {
+      free(slot);
+      return NULL;
+   }
+   kk_as_dev_state_ref(st);
+   slot->state = st;
+   return slot;
 }
 
-/* The compacted size of the present contents if the GPU has written it. */
+/* The compacted size of the contents, or 0 if the GPU has not written it. */
 static uint64_t
-kk_as_known_compact_size_locked(struct kk_device *dev, const struct kk_as *as)
+kk_as_known_compact_size(struct kk_as_dev_state *st,
+                         const struct kk_as_contents *has)
 {
-   if (!as->size_slot)
-      return 0;
-   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
-   if (!st)
+   uint64_t size = 0;
+   if (!has->compacted)
       return 0;
    pthread_mutex_lock(&st->lock);
-   uint64_t size = 0;
    if (!st->finished && st->sizes_bo && st->sizes_bo->bo)
       size = p_atomic_read(
-         &((uint64_t *)st->sizes_bo->bo->cpu)[as->size_slot - 1]);
+         &((uint64_t *)st->sizes_bo->bo->cpu)[has->compacted->index]);
    pthread_mutex_unlock(&st->lock);
-   kk_as_dev_state_unref(st);
    return size;
+}
+
+static void
+kk_as_contents_finish(struct kk_as_contents *has)
+{
+   free(has->converted_geoms);
+   mtl_release(has->compacted);
+   memset(has, 0, sizeof(*has));
+}
+
+/* A copy has a compacted size of its own, not known. */
+static bool
+kk_as_contents_copy(struct kk_as_contents *dst,
+                    const struct kk_as_contents *src)
+{
+   uint32_t *bits = NULL;
+   if (src->converted_geoms) {
+      const size_t bytes = (size_t)src->converted_words * sizeof(uint32_t);
+      bits = malloc(bytes);
+      if (!bits)
+         return false;
+      memcpy(bits, src->converted_geoms, bytes);
+   }
+   kk_as_contents_finish(dst);
+   *dst = *src;
+   dst->converted_geoms = bits;
+   dst->compacted = NULL;
+   return true;
+}
+
+/* ------------------------------------------------------------------------
+ * What commands do to structures, settled when they are submitted
+ *
+ * Command buffers may be recorded in another order than they run in, at the
+ * same time, and run more than once. Which storage a structure has, what is in
+ * it and how large that is depends on what ran before, so recording only
+ * leaves the places for it, a kk_as_op each, and kk_as_submit fills them.
+ * ------------------------------------------------------------------------ */
+
+enum kk_as_op_kind {
+   KK_AS_OP_BUILD,
+   KK_AS_OP_COPY,
+   KK_AS_OP_COMPACTED_SIZE,
+   KK_AS_OP_NUMBER,
+   KK_AS_OP_SERIALIZE,
+   KK_AS_OP_DESERIALIZE,
+   KK_AS_OP_BUFFER_COPY,
+};
+
+struct kk_as_op {
+   enum kk_as_op_kind kind;
+   struct kk_as *src, *dst;
+
+   /* The helper's record as it was made, and its place in the stream */
+   uint32_t record[16];
+   uint32_t words;
+   uint32_t *place;
+
+   /* Arguments of kernels and how many threadgroups they run */
+   struct libkk_as_write_header_args *header;
+   struct libkk_as_instances_args *instances;
+   struct libkk_as_copy_tables_args *tables;
+   VkDispatchIndirectCommand *tables_groups;
+   struct libkk_as_serialize_args *blob;
+   VkDispatchIndirectCommand *blob_groups;
+
+   union {
+      struct {
+         struct kk_as_contents contents;
+         uint64_t bytes;
+         bool update;
+      } build;
+      struct {
+         bool compact;
+      } copy;
+      struct {
+         bool own; /* for kk_as_size_slot, not the program's query */
+      } size;
+      struct {
+         uint64_t *value;
+         VkQueryType type;
+      } number;
+      struct {
+         uint64_t src, dst, bytes;
+      } blob_at;
+   };
+};
+
+static struct kk_as_op *
+kk_as_new_op(struct kk_cmd_buffer *cmd, enum kk_as_op_kind kind,
+             struct kk_as *src, struct kk_as *dst)
+{
+   struct kk_as_op *op = util_dynarray_grow(&cmd->as_ops, struct kk_as_op, 1);
+   if (!op) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+   memset(op, 0, sizeof(*op));
+   op->kind = kind;
+   op->src = src;
+   op->dst = dst;
+   return op;
+}
+
+static void
+kk_as_op_record(struct kk_as_op *op, uint32_t *place, uint32_t words)
+{
+   assert(words <= ARRAY_SIZE(op->record));
+   op->place = place;
+   op->words = place ? words : 0;
+   if (place)
+      memcpy(op->record, place, words * sizeof(uint32_t));
+}
+
+void
+kk_as_cmd_forget(struct kk_cmd_buffer *cmd)
+{
+   util_dynarray_foreach(&cmd->as_ops, struct kk_as_op, op) {
+      if (op->kind == KK_AS_OP_BUILD)
+         kk_as_contents_finish(&op->build.contents);
+   }
+   util_dynarray_clear(&cmd->as_ops);
+   util_dynarray_clear(&cmd->as_roots);
+   cmd->as_dir = 0;
+   if (cmd->as_builds)
+      _mesa_hash_table_clear(cmd->as_builds, NULL);
+}
+
+static uint64_t
+kk_as_header_va(const struct kk_as *as)
+{
+   return vk_acceleration_structure_get_va(&as->vk);
+}
+
+static void
+kk_as_record_header(struct kk_cmd_buffer *cmd, struct kk_as_op *op)
+{
+   libkk_as_write_header(cmd, kk_grid_1d(1u), false, kk_as_header_va(op->dst),
+                         0ull, 0ull, 0ull, 0u, KOSM_AS_HEADER_VERSION, 0ull);
+   op->header = cmd->precomp_args;
+}
+
+/* The tables a top structure has beside it at the helper's */
+static bool
+kk_as_record_tables(struct kk_cmd_buffer *cmd, struct kk_as_op *op)
+{
+   struct kk_ptr groups =
+      kk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 4u);
+   if (unlikely(!groups.gpu))
+      return false;
+   op->tables_groups = groups.cpu;
+   *op->tables_groups = (VkDispatchIndirectCommand){0, 1, 1};
+   libkk_as_copy_tables(cmd, kk_grid_indirect(groups.gpu), false, 0ull, 0ull,
+                        0ull, 0ull, 0u);
+   op->tables = cmd->precomp_args;
+   return true;
+}
+
+static void
+kk_as_note_build(struct kk_cmd_buffer *cmd, const struct kk_as *as,
+                 uint32_t op)
+{
+   if (!cmd->as_builds)
+      cmd->as_builds = _mesa_pointer_hash_table_create(NULL);
+   if (cmd->as_builds)
+      _mesa_hash_table_insert(cmd->as_builds, as, (void *)(uintptr_t)op);
+}
+
+struct kk_as_submission {
+   struct kk_device *dev;
+   struct kk_cmd_buffer *cmd;
+   struct kk_as_dev_state *st;
+   mtl_command_buffer *user;
+   bool idle;
+};
+
+/* What an earlier submission of the same commands reads stays as it is while
+ * that one may run. Most often nothing is different. */
+static void
+kk_as_put(struct kk_as_submission *s, void *place, const void *value,
+          size_t bytes)
+{
+   if (!place || !memcmp(place, value, bytes))
+      return;
+   if (s->cmd->submitted && !s->idle) {
+      kosm_device_wait_idle(s->dev->mtl_handle);
+      s->idle = true;
+   }
+   memcpy(place, value, bytes);
+}
+
+static void
+kk_as_put_record(struct kk_as_submission *s, const struct kk_as_op *op,
+                 const void *record)
+{
+   kk_as_put(s, op->place, record, op->words * sizeof(uint32_t));
+}
+
+/* Programs that name a structure nothing was built in are wrong, but not
+ * worth the context: the helper passes over it. */
+static void
+kk_as_put_nothing(struct kk_as_submission *s, const struct kk_as_op *op,
+                  const char *what)
+{
+   if (op->words) {
+      const uint32_t pad[ARRAY_SIZE(op->record)] = {
+         KOSM_HDR(KOSM_OP_PAD, op->words, 0)};
+      kk_as_put_record(s, op, pad);
+   }
+   if (what)
+      mesa_logw_once("kk: an acceleration structure %s", what);
+}
+
+static void
+kk_as_put_header(struct kk_as_submission *s, const struct kk_as_op *op)
+{
+   if (!op->header)
+      return;
+   const struct kk_as_storage *storage = &op->dst->storage;
+   const bool top = op->dst->has.role == KOSM_AS2_TOP && storage->sbt_bo;
+   struct libkk_as_write_header_args args = *op->header;
+   args.token = storage->token;
+   args.resource_id = storage->resource;
+   args.size = storage->bytes;
+   args.type = op->dst->has.role;
+   args.sbt_offsets = top ? storage->sbt_bo->bo->gpu : 0;
+   kk_as_put(s, op->header, &args, sizeof(args));
+}
+
+static void
+kk_as_put_tables(struct kk_as_submission *s, const struct kk_as_op *op,
+                 const struct kk_as_bo_ref *dst_sbt,
+                 const struct kk_as_bo_ref *src_sbt, uint64_t dst_addrs,
+                 uint64_t src_addrs, uint32_t count)
+{
+   if (!op->tables)
+      return;
+   struct libkk_as_copy_tables_args args = *op->tables;
+   args.dst_offsets = dst_sbt ? dst_sbt->bo->gpu : 0;
+   args.src_offsets = src_sbt ? src_sbt->bo->gpu : 0;
+   args.dst_addrs = dst_addrs;
+   args.src_addrs = src_addrs;
+   args.count = count;
+   kk_as_put(s, op->tables, &args, sizeof(args));
+   const VkDispatchIndirectCommand groups = {DIV_ROUND_UP(count, 32u), 1, 1};
+   kk_as_put(s, op->tables_groups, &groups, sizeof(groups));
+}
+
+/* Storage for what the operation puts into op->dst, its tables too */
+static VkResult
+kk_as_prepare_dst(struct kk_as_submission *s, struct kk_as *dst, uint32_t role,
+                  uint64_t bytes, uint32_t instances)
+{
+   if (!kk_as_ensure_storage(s->dev, s->user, dst, role, bytes))
+      return dst->placed ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                         : VK_ERROR_FEATURE_NOT_PRESENT;
+   if (role == KOSM_AS2_TOP &&
+       (!kk_as_ensure_sbt_bo(s->dev, &dst->storage, instances) ||
+        !kk_as_ensure_blas_addrs_bo(s->dev, &dst->storage, instances)))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   return VK_SUCCESS;
+}
+
+static VkResult
+kk_as_submit_build(struct kk_as_submission *s, struct kk_as_op *op)
+{
+   struct kk_as *dst = op->dst, *src = op->src;
+   const struct kk_as_contents *made = &op->build.contents;
+   const bool update = op->build.update;
+   uint64_t bytes = op->build.bytes;
+
+   if (update) {
+      /* The helper compares the rest of the shape itself. */
+      if (!src->has.built || src->has.role != made->role ||
+          !(src->has.build_flags & KOSM_AS2_ALLOW_UPDATE) ||
+          src->has.shape != made->shape) {
+         kk_as_put_header(s, op);
+         kk_as_put_nothing(s, op, "is updated from one that does not fit");
+         return VK_SUCCESS;
+      }
+      bytes = MAX2(bytes, src->storage.bytes);
+   }
+   /* An update in place stays where it is, a compacted structure's too. */
+   if (src == dst && update)
+      bytes = src->storage.bytes;
+
+   const uint32_t instances = made->instance_count;
+   VkResult result = kk_as_prepare_dst(s, dst, made->role, bytes, instances);
+   if (result == VK_ERROR_FEATURE_NOT_PRESENT) {
+      kk_as_put_nothing(s, op, "is too small for its build");
+      return VK_SUCCESS;
+   }
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (op->instances) {
+      struct libkk_as_instances_args args = *op->instances;
+      args.sbt_offsets = dst->storage.sbt_bo->bo->gpu;
+      args.blas_addrs = dst->storage.blas_addrs_bo->bo->gpu;
+      kk_as_put(s, op->instances, &args, sizeof(args));
+   }
+
+   struct kosm_s_build_as2 record;
+   memcpy(&record, op->record, sizeof(record));
+   record.dst = dst->storage.host->h.id;
+   record.src = update ? src->storage.host->h.id : 0;
+   kk_as_put_record(s, op, &record);
+   kk_as_retain_storage(s->user, &dst->storage);
+   if (update)
+      kk_as_retain_storage(s->user, &src->storage);
+
+   if (!kk_as_contents_copy(&dst->has, made))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   kk_as_put_header(s, op);
+   return VK_SUCCESS;
+}
+
+static VkResult
+kk_as_submit_copy(struct kk_as_submission *s, struct kk_as_op *op)
+{
+   struct kk_as *dst = op->dst, *src = op->src;
+   if (!src->has.built) {
+      kk_as_put_header(s, op);
+      kk_as_put_tables(s, op, NULL, NULL, 0, 0, 0);
+      kk_as_put_nothing(s, op, "is copied before anything is built in it");
+      return VK_SUCCESS;
+   }
+
+   uint64_t bytes = src->storage.bytes;
+   if (op->copy.compact) {
+      const uint64_t compact = kk_as_known_compact_size(s->st, &src->has);
+      bytes = compact ? MIN2(compact, bytes) : bytes;
+   }
+   /* The program asks for the size of a structure of its own making, and the
+    * helper knows better than the driver whether the contents fit. */
+   if (!dst->placed)
+      bytes = MIN2(bytes, dst->storage.bytes);
+
+   const uint32_t count = src->has.instance_count;
+   VkResult result = kk_as_prepare_dst(s, dst, src->has.role, bytes, count);
+   if (result == VK_ERROR_FEATURE_NOT_PRESENT) {
+      kk_as_put_header(s, op);
+      kk_as_put_tables(s, op, NULL, NULL, 0, 0, 0);
+      kk_as_put_nothing(s, op, "is copied into one of the other level");
+      return VK_SUCCESS;
+   }
+   if (result != VK_SUCCESS)
+      return result;
+
+   kk_as_put_tables(
+      s, op, dst->storage.sbt_bo, src->storage.sbt_bo,
+      dst->storage.blas_addrs_bo ? dst->storage.blas_addrs_bo->bo->gpu : 0,
+      src->storage.blas_addrs_bo ? src->storage.blas_addrs_bo->bo->gpu : 0,
+      count);
+
+   struct kosm_s_copy_as record;
+   memcpy(&record, op->record, sizeof(record));
+   record.src = src->storage.host->h.id;
+   record.dst = dst->storage.host->h.id;
+   kk_as_put_record(s, op, &record);
+   kk_as_retain_storage(s->user, &src->storage);
+   kk_as_retain_storage(s->user, &dst->storage);
+
+   if (!kk_as_contents_copy(&dst->has, &src->has))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   kk_as_put_header(s, op);
+   return VK_SUCCESS;
+}
+
+static void
+kk_as_submit_compacted_size(struct kk_as_submission *s, struct kk_as_op *op)
+{
+   struct kk_as *src = op->src;
+   struct kosm_s_write_as_size record;
+   memcpy(&record, op->record, sizeof(record));
+
+   /* The kernel that follows writes the least size where nothing is written */
+   if (!src->has.built ||
+       !(src->has.build_flags & KOSM_AS2_ALLOW_COMPACTION)) {
+      kk_as_put_nothing(s, op, "is asked for a compacted size it has not");
+      return;
+   }
+   if (op->size.own) {
+      uint64_t addr = 0;
+      struct kk_as_size_slot *slot = kk_as_size_slot_new(s->st, &addr);
+      if (!slot) {
+         kk_as_put_nothing(s, op, NULL);
+         return;
+      }
+      kosm_cmdbuf_retain(s->user, slot);
+      mtl_release(src->has.compacted);
+      src->has.compacted = slot;
+      record.dst = kosm_u64_make(addr);
+   }
+   record.id = src->storage.host->h.id;
+   kk_as_put_record(s, op, &record);
+   kk_as_retain_storage(s->user, &src->storage);
+}
+
+static void
+kk_as_submit_number(struct kk_as_submission *s, struct kk_as_op *op)
+{
+   const struct kk_as_contents *has = &op->src->has;
+   const uint32_t handles =
+      has->role == KOSM_AS2_TOP ? has->instance_count : 0u;
+   uint64_t value = handles;
+   if (op->number.type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR)
+      value = op->src->storage.bytes;
+   else if (op->number.type ==
+            VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)
+      value = kk_as_serialized_size_for(handles);
+   kk_as_put(s, op->number.value, &value, sizeof(value));
+}
+
+static void
+kk_as_put_no_blob(struct kk_as_submission *s, struct kk_as_op *op,
+                  const char *what)
+{
+   const VkDispatchIndirectCommand none = {0, 1, 1};
+   kk_as_put(s, op->blob_groups, &none, sizeof(none));
+   kk_as_put_tables(s, op, NULL, NULL, 0, 0, 0);
+   kk_as_put_header(s, op);
+   kk_as_put_nothing(s, op, what);
+}
+
+static VkResult
+kk_as_submit_serialize(struct kk_as_submission *s, struct kk_as_op *op)
+{
+   struct kk_as *src = op->src;
+   if (!src->has.built) {
+      kk_as_put_no_blob(s, op, "is serialized before anything is built in it");
+      return VK_SUCCESS;
+   }
+
+   const uint32_t role = src->has.role;
+   const uint32_t handles =
+      role == KOSM_AS2_TOP ? src->has.instance_count : 0u;
+   struct kk_as_snapshot *snap = calloc(1, sizeof(*snap));
+   if (!snap)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   snap->refs = 1;
+   snap->size = src->storage.bytes;
+   if (!kk_as_contents_copy(&snap->has, &src->has)) {
+      kk_as_snapshot_unref(snap);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   uint64_t resource = 0, token = 0;
+   uint32_t status = 0;
+   snap->host = kosm_create_as2(s->dev->mtl_handle, role, snap->size,
+                                &resource, &token, &status);
+   if (snap->host && handles) {
+      kk_as_drain_dead_bos(s->st);
+      snap->sbt_bo =
+         kk_as_bo_ref_new(s->st, (uint64_t)handles * sizeof(uint32_t), 4);
+   }
+   if (!snap->host || (handles && !snap->sbt_bo)) {
+      kk_as_snapshot_unref(snap);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   snap->accounted_bytes =
+      snap->size + (uint64_t)handles * sizeof(uint32_t) +
+      (uint64_t)snap->has.converted_words * sizeof(uint32_t);
+
+   VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (!kk_as_snapshot_register(s->st, snap, op->blob_at.dst, &result)) {
+      kk_as_snapshot_unref(snap);
+      return result;
+   }
+
+   s->st->serializes = true;
+   struct libkk_as_serialize_args args = *op->blob;
+   args.blas_addrs = handles ? src->storage.blas_addrs_bo->bo->gpu : 0;
+   args.serialized_size = kk_as_serialized_size_for(handles);
+   args.deserialized_size = snap->size;
+   args.snapshot_id = snap->id;
+   args.checksum = kk_as_serial_checksum(snap->id, snap->size, role, handles);
+   args.role = role;
+   args.handles = handles;
+   kk_as_put(s, op->blob, &args, sizeof(args));
+   const VkDispatchIndirectCommand groups = {
+      DIV_ROUND_UP(MAX2(handles, 1u), 32u), 1, 1};
+   kk_as_put(s, op->blob_groups, &groups, sizeof(groups));
+   kk_as_put_tables(s, op, snap->sbt_bo, src->storage.sbt_bo, 0, 0, handles);
+
+   struct kosm_s_copy_as record;
+   memcpy(&record, op->record, sizeof(record));
+   record.src = src->storage.host->h.id;
+   record.dst = snap->host->h.id;
+   kk_as_put_record(s, op, &record);
+   kk_as_retain_storage(s->user, &src->storage);
+   kosm_cmdbuf_retain(s->user, snap->host);
+   kosm_cmdbuf_retain(s->user, snap->sbt_bo);
+   kk_as_snapshot_unref(snap);
+   return VK_SUCCESS;
+}
+
+/* The snapshot a blob stands for: what the CPU reads there, or what commands
+ * submitted before put there. The higher number is the later one. */
+static uint64_t
+kk_as_blob_snapshot(struct kk_as_submission *s, uint64_t va)
+{
+   struct kk_as_serial_payload payload = {0};
+   const bool read =
+      kk_as_read_serial_payload_from_regions(s->dev, s->st, va, &payload);
+   const uint64_t noted = kk_as_va_map_lookup(s->st, va);
+   return read && payload.snapshot_id >= noted ? payload.snapshot_id : noted;
+}
+
+static VkResult
+kk_as_submit_deserialize(struct kk_as_submission *s, struct kk_as_op *op)
+{
+   struct kk_as *dst = op->dst;
+   struct kk_as_snapshot *snap =
+      kk_as_snapshot_find(s->st, kk_as_blob_snapshot(s, op->blob_at.src));
+   if (!snap) {
+      kk_as_put_no_blob(s, op, "is deserialized from no blob of this device");
+      return VK_SUCCESS;
+   }
+
+   const uint32_t count = snap->has.instance_count;
+   VkResult result =
+      kk_as_prepare_dst(s, dst, snap->has.role, snap->size, count);
+   if (result == VK_ERROR_FEATURE_NOT_PRESENT) {
+      kk_as_put_no_blob(s, op, "is too small for what is deserialized");
+      result = VK_SUCCESS;
+      goto out;
+   }
+   if (result != VK_SUCCESS)
+      goto out;
+
+   /* The addresses of the bottom structures come from the blob, where the
+    * program may have changed them: they are kept for serializing again. */
+   kk_as_put_tables(
+      s, op, dst->storage.sbt_bo, snap->sbt_bo,
+      dst->storage.blas_addrs_bo ? dst->storage.blas_addrs_bo->bo->gpu : 0,
+      op->blob_at.src + sizeof(struct kk_as_serial_header), count);
+
+   struct kosm_s_copy_as record;
+   memcpy(&record, op->record, sizeof(record));
+   record.src = snap->host->h.id;
+   record.dst = dst->storage.host->h.id;
+   kk_as_put_record(s, op, &record);
+   kosm_cmdbuf_retain(s->user, snap->host);
+   kosm_cmdbuf_retain(s->user, snap->sbt_bo);
+   kk_as_retain_storage(s->user, &dst->storage);
+
+   if (!kk_as_contents_copy(&dst->has, &snap->has))
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+   kk_as_put_header(s, op);
+out:
+   kk_as_snapshot_unref(snap);
+   return result;
+}
+
+/* A copy of a blob is as good as the blob, and one over a blob ends it. */
+static void
+kk_as_submit_buffer_copy(struct kk_as_submission *s, struct kk_as_op *op)
+{
+   struct kk_as_dev_state *st = s->st;
+   if (!st->serializes)
+      return;
+   const uint64_t id = kk_as_blob_snapshot(s, op->blob_at.src);
+
+   pthread_mutex_lock(&st->lock);
+   for (uint32_t i = 0; i < st->va_map_count; i++) {
+      struct kk_as_va_entry *entry = &st->va_map[i];
+      if (entry->va >= op->blob_at.dst &&
+          entry->va - op->blob_at.dst < op->blob_at.bytes)
+         entry->snapshot_id = 0;
+   }
+   if (id && !st->finished)
+      kk_as_va_map_record_locked(st, op->blob_at.dst, id);
+   pthread_mutex_unlock(&st->lock);
+}
+
+/* The directory that inline ray queries look their instances up in is made
+ * anew when a top structure gets other storage. */
+static void
+kk_as_submit_directory(struct kk_as_submission *s)
+{
+   struct kk_cmd_buffer *cmd = s->cmd;
+   if (!util_dynarray_num_elements(&cmd->as_roots, uint64_t *) ||
+       cmd->as_dir == kk_as_query_sbt_addr(s->dev))
+      return;
+   /* Either address is good for a submission that runs already */
+   const uint64_t dir = kk_as_cmd_use_sbt_dir(cmd);
+   util_dynarray_foreach(&cmd->as_roots, uint64_t *, root)
+      p_atomic_set(*root, dir);
+   cmd->as_dir = dir;
+}
+
+bool
+kk_as_cmd_has_ops(const struct kk_cmd_buffer *cmd)
+{
+   return cmd->as_ops.size || cmd->as_roots.size;
+}
+
+VkResult
+kk_as_submit(struct kk_cmd_buffer *cmd)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kk_as_submission s = {
+      .dev = dev,
+      .cmd = cmd,
+      .st = kk_as_get_dev_state(dev, true),
+      .user = cmd->metal.cmd_buf,
+   };
+   if (!s.st)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   VkResult result = VK_SUCCESS;
+   pthread_mutex_lock(&s.st->order);
+   util_dynarray_foreach(&cmd->as_ops, struct kk_as_op, op) {
+      switch (op->kind) {
+      case KK_AS_OP_BUILD: result = kk_as_submit_build(&s, op); break;
+      case KK_AS_OP_COPY: result = kk_as_submit_copy(&s, op); break;
+      case KK_AS_OP_COMPACTED_SIZE: kk_as_submit_compacted_size(&s, op); break;
+      case KK_AS_OP_NUMBER: kk_as_submit_number(&s, op); break;
+      case KK_AS_OP_SERIALIZE: result = kk_as_submit_serialize(&s, op); break;
+      case KK_AS_OP_DESERIALIZE:
+         result = kk_as_submit_deserialize(&s, op);
+         break;
+      case KK_AS_OP_BUFFER_COPY: kk_as_submit_buffer_copy(&s, op); break;
+      }
+      if (result != VK_SUCCESS)
+         break;
+   }
+   if (result == VK_SUCCESS)
+      kk_as_submit_directory(&s);
+   pthread_mutex_unlock(&s.st->order);
+   kk_as_dev_state_unref(s.st);
+   return result == VK_SUCCESS ? result : vk_error(dev, result);
+}
+
+/* What an update has to know of its source while it is recorded: the last
+ * build of it in these commands, or what was submitted. */
+static bool
+kk_as_peek(struct kk_cmd_buffer *cmd, const struct kk_as *as,
+           struct kk_as_contents *out)
+{
+   struct kk_as_dev_state *st = kk_as_get_dev_state(kk_cmd_buffer_device(cmd),
+                                                    true);
+   if (!st)
+      return false;
+   bool ok = false;
+   pthread_mutex_lock(&st->order);
+   const struct kk_as_contents *has = &as->has;
+   if (cmd->as_builds) {
+      const struct hash_entry *e = _mesa_hash_table_search(cmd->as_builds, as);
+      if (e)
+         has = &util_dynarray_element(&cmd->as_ops, struct kk_as_op,
+                                      (uintptr_t)e->data)
+                   ->build.contents;
+   }
+   if (has->built)
+      ok = kk_as_contents_copy(out, has);
+   pthread_mutex_unlock(&st->order);
+   kk_as_dev_state_unref(st);
+   return ok;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1759,55 +2362,52 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
       VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
    if (!as)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   simple_mtx_init(&as->lock, mtx_plain);
    as->vk.buffer = buffer;
    as->vk.offset = info->offset;
    as->vk.size = info->size;
    as->v2 = use_v2;
-   as->role = role;
-   util_dynarray_init(&as->outgrown, NULL);
-   util_dynarray_init(&as->size_slots, NULL);
+   as->type = role;
    as->placed = use_v2 && kk_as_is_placed(dev, info);
    if (as->placed) {
       *out = vk_acceleration_structure_to_handle(&as->vk);
       return VK_SUCCESS;
    }
-   as->host_bytes = info->size;
-   as->host_role = role;
+   struct kk_as_storage *storage = &as->storage;
+   storage->bytes = info->size;
+   storage->role = role;
 
    if (use_v2) {
       uint32_t status = 0;
-      as->host = kosm_create_as2(bridge, role, info->size, &as->resource,
-                                 &as->token, &status);
-      if (!as->host || !as->resource || !as->token) {
-         mtl_release(as->host);
-         simple_mtx_destroy(&as->lock);
+      storage->host = kosm_create_as2(bridge, role, info->size,
+                                      &storage->resource, &storage->token,
+                                      &status);
+      if (!storage->host || !storage->resource || !storage->token) {
+         mtl_release(storage->host);
          vk_object_free(&dev->vk, allocator, as);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
    } else {
       uint32_t slot = kosm_new_id(bridge, true);
       uint32_t as_id = slot ? kosm_new_id(bridge, true) : 0;
-      as->host = as_id ? kosm_as_new(bridge, as_id) : NULL;
-      if (!as->host && as_id)
+      storage->host = as_id ? kosm_as_new(bridge, as_id) : NULL;
+      if (!storage->host && as_id)
          kosm_release_value_id(bridge, as_id);
-      if (as->host) {
+      if (storage->host) {
          struct kosm_create_as_storage r = {
             .hdr = KOSM_HDR(KOSM_OP_CREATE_AS, KOSM_WORDS(r), 0),
-            .id = as->host->h.id,
+            .id = storage->host->h.id,
             .serial = kosm_next_serial(bridge),
             .bytes = (uint32_t)info->size,
             .token_slot = slot,
          };
          kosm_ring_write(bridge, &r, sizeof(r), true);
-         as->resource = kosm_value_wait(bridge, r.id, r.serial);
-         as->token = kosm_value_wait(bridge, slot, r.serial);
+         storage->resource = kosm_value_wait(bridge, r.id, r.serial);
+         storage->token = kosm_value_wait(bridge, slot, r.serial);
       }
       if (slot)
          kosm_release_value_id(bridge, slot);
-      if (!as->resource || !as->token) {
-         mtl_release(as->host);
-         simple_mtx_destroy(&as->lock);
+      if (!storage->resource || !storage->token) {
+         mtl_release(storage->host);
          vk_object_free(&dev->vk, allocator, as);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
@@ -1825,12 +2425,8 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
             : 65536u;
       uint32_t init_cap =
          MAX2((uint32_t)MIN2(info->size / 64u, cap_limit), 256u);
-      simple_mtx_lock(&as->lock);
-      bool sbt_ok = kk_as_ensure_sbt_bo_locked(dev, as, init_cap);
-      simple_mtx_unlock(&as->lock);
-      if (!sbt_ok) {
-         mtl_release(as->host);
-         simple_mtx_destroy(&as->lock);
+      if (!kk_as_ensure_sbt_bo(dev, storage, init_cap)) {
+         mtl_release(storage->host);
          vk_object_free(&dev->vk, allocator, as);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
@@ -1857,33 +2453,9 @@ kk_DestroyAccelerationStructureKHR(VkDevice device,
    if (!handle)
       return;
    struct kk_as *as = get_as(handle);
-   if (as->sbt_bo) {
-      kk_as_sbt_remove(dev, as->resource);
-      mtl_release(as->sbt_bo);
-      as->sbt_bo = NULL;
-   }
-   if (as->blas_addrs_bo) {
-      mtl_release(as->blas_addrs_bo);
-      as->blas_addrs_bo = NULL;
-   }
-   util_dynarray_foreach(&as->outgrown, struct kk_as_outgrown, old) {
-      kk_as_sbt_remove(dev, old->resource);
-      mtl_release(old->host);
-   }
-   util_dynarray_fini(&as->outgrown);
-   if (util_dynarray_num_elements(&as->size_slots, uint32_t)) {
-      struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
-      if (st) {
-         pthread_mutex_lock(&st->lock);
-         util_dynarray_append_dynarray(&st->sizes_free, &as->size_slots);
-         pthread_mutex_unlock(&st->lock);
-         kk_as_dev_state_unref(st);
-      }
-   }
-   util_dynarray_fini(&as->size_slots);
-   free(as->converted_geoms);
-   mtl_release(as->host);
-   simple_mtx_destroy(&as->lock);
+   kk_as_drop_storage(dev, NULL, &as->storage);
+   kk_as_drop_storage(dev, NULL, &as->other_storage);
+   kk_as_contents_finish(&as->has);
    vk_object_free(&dev->vk, allocator, as);
 }
 
@@ -2232,11 +2804,11 @@ struct kk_as_build_plan {
    uint64_t metal_scratch_addr;
    uint64_t metal_scratch_bytes;
    uint64_t update_scratch_bytes;
+   uint64_t as_bytes;
+   uint64_t shape;
    /* TOP only */
    uint64_t inst_scratch_addr;
    uint64_t inst_input_addr;
-   uint64_t sbt_gpu;
-   uint64_t blas_addrs_gpu;
    bool inst_pointers;
    /* BOTTOM only */
    struct kosm_as_geometry *geoms;
@@ -2244,6 +2816,24 @@ struct kk_as_build_plan {
    uint32_t conv_words;
    struct util_dynarray unpacks; /* struct kk_as_unpack_job */
 };
+
+/* What the helper compares of an update with the build before it. Geometries
+ * without their addresses, a top structure has none. */
+static uint64_t
+kk_as_shape(uint32_t type, uint32_t flags, uint32_t count,
+            const struct kosm_as_geometry *geoms)
+{
+   const uint32_t head[3] = {type, flags, count};
+   uint64_t hash = XXH64(head, sizeof(head), 0);
+   for (uint32_t i = 0; geoms && i < count; i++) {
+      const struct kosm_as_geometry *g = &geoms[i];
+      const uint32_t words[5] = {
+         g->type, g->flags, g->primitives,
+         g->vertex_format | (uint32_t)g->index_type << 16, g->data_bytes};
+      hash = XXH64(words, sizeof(words), hash);
+   }
+   return hash;
+}
 
 static void
 kk_as_build_plan_fini(struct kk_as_build_plan *plan)
@@ -2278,21 +2868,23 @@ kk_cmd_build_as_v1(struct kk_cmd_buffer *cmd, uint32_t count,
       mtl_compute_encoder *enc = cs_get_compute(cmd);
       kk_as_begin_compute_barriers(cmd, enc, MTL_STAGE_DISPATCH);
       libkk_as_write_header(
-         cmd, kk_grid_1d(1u), false, header, as->token, as->resource,
+         cmd, kk_grid_1d(1u), false, header, as->storage.token, as->storage.resource,
          as->vk.size,
          shape == KOSM_AS_INSTANCES ? KOSM_AS2_TOP : KOSM_AS2_BOTTOM,
          KOSM_AS_HEADER_VERSION, 0ull);
       if (shape == KOSM_AS_INSTANCES) {
-         simple_mtx_lock(&as->lock);
-         bool sbt_ok = kk_as_ensure_sbt_bo_locked(dev, as, n);
+         struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
          uint64_t sbt_gpu = 0;
-         if (sbt_ok) {
-            kosm_cmdbuf_retain(cmd->metal.cmd_buf, as->sbt_bo);
-            sbt_gpu = as->sbt_bo->bo->gpu;
-            as->sbt_count = n;
+         if (st) {
+            pthread_mutex_lock(&st->order);
+            if (kk_as_ensure_sbt_bo(dev, &as->storage, n)) {
+               kosm_cmdbuf_retain(cmd->metal.cmd_buf, as->storage.sbt_bo);
+               sbt_gpu = as->storage.sbt_bo->bo->gpu;
+            }
+            pthread_mutex_unlock(&st->order);
+            kk_as_dev_state_unref(st);
          }
-         simple_mtx_unlock(&as->lock);
-         if (!sbt_ok) {
+         if (!sbt_gpu) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
             return;
          }
@@ -2323,7 +2915,7 @@ kk_cmd_build_as_v1(struct kk_cmd_buffer *cmd, uint32_t count,
          }
          libkk_as_geometry(cmd, grid, false, scratch, input, indices,
                            index_bytes, stride, range->firstVertex, matrix,
-                           shape == KOSM_AS_BOXES, n, header, as->token);
+                           shape == KOSM_AS_BOXES, n, header, as->storage.token);
       }
       if (cmd->metal.compute) {
          mtl_barrier_after_stages(
@@ -2333,7 +2925,7 @@ kk_cmd_build_as_v1(struct kk_cmd_buffer *cmd, uint32_t count,
             MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       }
       cs_end(cmd);
-      kosm_build_geometry(cmd->metal.cmd_buf, as->host, shape, n,
+      kosm_build_geometry(cmd->metal.cmd_buf, as->storage.host, shape, n,
                           (g->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) != 0, scratch,
                           scratch + v1_input_bytes(n, shape));
       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
@@ -2405,17 +2997,8 @@ kk_CmdBuildAccelerationStructuresKHR(
          err = VK_ERROR_FEATURE_NOT_PRESENT;
          break;
       }
-      simple_mtx_lock(&dst->lock);
-      uint32_t dst_role = dst->role;
-      simple_mtx_unlock(&dst->lock);
-      uint32_t src_role = KOSM_AS2_GENERIC;
-      if (update) {
-         simple_mtx_lock(&src->lock);
-         src_role = src->role;
-         simple_mtx_unlock(&src->lock);
-      }
-      if ((!dst->placed && dst_role != KOSM_AS2_GENERIC && dst_role != type) ||
-          (update && src_role != KOSM_AS2_GENERIC && src_role != type)) {
+      if ((dst->type != KOSM_AS2_GENERIC && dst->type != type) ||
+          (update && src->type != KOSM_AS2_GENERIC && src->type != type)) {
          err = VK_ERROR_FEATURE_NOT_PRESENT;
          break;
       }
@@ -2462,26 +3045,8 @@ kk_CmdBuildAccelerationStructuresKHR(
             err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
             break;
          }
-         if (update)
-            as_sz = MAX2(as_sz, src->host_bytes);
-         simple_mtx_lock(&dst->lock);
-         bool sbt_ok =
-            (!dst->placed || kk_as_ensure_host_locked(dev, dst, type, as_sz)) &&
-            kk_as_ensure_sbt_bo_locked(dev, dst, n);
-         bool addrs_ok =
-            sbt_ok && kk_as_ensure_blas_addrs_bo_locked(dev, dst, n);
-         if (addrs_ok) {
-            kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst->sbt_bo);
-            kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst->blas_addrs_bo);
-            plan->sbt_gpu = dst->sbt_bo->bo->gpu;
-            plan->blas_addrs_gpu = dst->blas_addrs_bo->bo->gpu;
-         }
-         simple_mtx_unlock(&dst->lock);
-         if (!addrs_ok) {
-            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            break;
-         }
-
+         plan->as_bytes = as_sz;
+         plan->shape = kk_as_shape(type, build_flags, n, NULL);
          const uint64_t metal_sc = update ? update_sc : build_sc;
          plan->as_count = n;
          plan->metal_scratch_addr =
@@ -2512,28 +3077,9 @@ kk_CmdBuildAccelerationStructuresKHR(
          }
       }
 
-      uint32_t *src_conv_snap = NULL;
-      uint32_t src_conv_words = 0;
-      bool src_reuse_update = false;
-      uint64_t src_update_sc = 0;
-      if (update) {
-         simple_mtx_lock(&src->lock);
-         if (src->converted_geoms && src->converted_words) {
-            src_conv_snap =
-               malloc((size_t)src->converted_words * sizeof(uint32_t));
-            if (src_conv_snap) {
-               memcpy(src_conv_snap, src->converted_geoms,
-                      (size_t)src->converted_words * sizeof(uint32_t));
-               src_conv_words = src->converted_words;
-            }
-         }
-         if (src->built && src->role == KOSM_AS2_BOTTOM &&
-             src->geom_count == geom_count && src->build_flags == build_flags) {
-            src_reuse_update = true;
-            src_update_sc = src->update_scratch_bytes;
-         }
-         simple_mtx_unlock(&src->lock);
-      }
+      struct kk_as_contents before = {0};
+      if (update)
+         kk_as_peek(cmd, src, &before);
 
       uint64_t total_prims = 0;
       uint32_t common_type = UINT32_MAX;
@@ -2581,8 +3127,8 @@ kk_CmdBuildAccelerationStructuresKHR(
                (tri->vertexStride > UINT32_MAX);
             const bool bad_addr = (vert_base & 3u) != 0;
             const bool src_was_conv =
-               src_conv_snap && (g_idx >> 5) < src_conv_words &&
-               (src_conv_snap[g_idx >> 5] & (1u << (g_idx & 31u))) != 0;
+               before.converted_geoms && (g_idx >> 5) < before.converted_words &&
+               (before.converted_geoms[g_idx >> 5] & (1u << (g_idx & 31u))) != 0;
             const bool force_conv =
                (allow_update && fmt->comp_align < 4) ||
                (update && src_was_conv);
@@ -2625,15 +3171,20 @@ kk_CmdBuildAccelerationStructuresKHR(
             break;
          }
       }
-      free(src_conv_snap);
+      plan->shape = err == VK_SUCCESS
+                       ? kk_as_shape(type, build_flags, geom_count, plan->geoms)
+                       : 0;
+      const bool same_shape = before.built && before.shape == plan->shape;
+      const uint64_t same_scratch = before.update_scratch_bytes;
+      kk_as_contents_finish(&before);
       if (err != VK_SUCCESS)
          break;
 
       /* Query exact Metal scratch size (reuse cached update scratch on refits). */
       uint64_t metal_sc = 0, update_sc = 0, as_sz = 0;
-      if (src_reuse_update) {
-         metal_sc = src_update_sc;
-         update_sc = src_update_sc;
+      if (same_shape) {
+         metal_sc = same_scratch;
+         update_sc = same_scratch;
       } else {
          uint64_t build_sc = 0;
          uint32_t status = 0;
@@ -2645,17 +3196,7 @@ kk_CmdBuildAccelerationStructuresKHR(
          }
          metal_sc = update ? update_sc : build_sc;
       }
-      if (dst->placed) {
-         if (update)
-            as_sz = MAX2(as_sz, src->host_bytes);
-         simple_mtx_lock(&dst->lock);
-         const bool host_ok = kk_as_ensure_host_locked(dev, dst, type, as_sz);
-         simple_mtx_unlock(&dst->lock);
-         if (!host_ok) {
-            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            break;
-         }
-      }
+      plan->as_bytes = as_sz;
 
       plan->metal_scratch_addr = metal_sc ? info->scratchData.deviceAddress : 0;
       plan->metal_scratch_bytes = metal_sc;
@@ -2810,19 +3351,42 @@ kk_CmdBuildAccelerationStructuresKHR(
    kk_as_begin_compute_barriers(cmd, enc, MTL_STAGE_DISPATCH);
 
    /* Phase 1: write 64-byte kosm_as_headers, prepare TLAS instances + SBT
-    * offsets, and unpack converted geometries / position-fetch primitive_data. */
+    * offsets, and unpack converted geometries / position-fetch primitive_data.
+    * What depends on the structures' storage is filled in when submitted. */
+   const uint32_t first_op =
+      util_dynarray_num_elements(&cmd->as_ops, struct kk_as_op);
    for (uint32_t i = 0; i < count; i++) {
       struct kk_as_build_plan *plan = &plans[i];
-      struct kk_as *dst = plan->dst;
-      const uint64_t header_va = vk_acceleration_structure_get_va(&dst->vk);
-      libkk_as_write_header(cmd, kk_grid_1d(1u), false, header_va, dst->token,
-                            dst->resource, dst->host_bytes, plan->type,
-                            KOSM_AS_HEADER_VERSION, plan->sbt_gpu);
+      struct kk_as_op *op =
+         kk_as_new_op(cmd, KK_AS_OP_BUILD, plan->src, plan->dst);
+      if (!op)
+         goto out;
+      const bool top = plan->type == KOSM_AS2_TOP;
+      op->build.update = plan->update;
+      op->build.bytes = plan->as_bytes;
+      op->build.contents = (struct kk_as_contents){
+         .built = true,
+         .role = plan->type,
+         .build_flags = plan->build_flags,
+         .geom_count = top ? 0 : plan->as_count,
+         .instance_count = top ? plan->as_count : 0,
+         .update_scratch_bytes = plan->update_scratch_bytes,
+         .shape = plan->shape,
+      };
+      if (!top && (plan->build_flags & KOSM_AS2_ALLOW_UPDATE)) {
+         op->build.contents.converted_geoms = plan->conv_bits;
+         op->build.contents.converted_words = plan->conv_words;
+         plan->conv_bits = NULL;
+      }
+      kk_as_note_build(cmd, plan->dst, first_op + i);
+
+      kk_as_record_header(cmd, op);
       if (plan->type == KOSM_AS2_TOP && plan->as_count > 0) {
          libkk_as_instances(cmd, kk_grid_1d(plan->as_count), false,
                             plan->inst_scratch_addr, plan->inst_input_addr,
                             plan->inst_pointers ? 1u : 0u, plan->as_count, 0ull,
-                            0ull, plan->sbt_gpu, plan->blas_addrs_gpu);
+                            0ull, 0ull, 0ull);
+         op->instances = cmd->precomp_args;
       } else if (plan->type == KOSM_AS2_BOTTOM) {
          util_dynarray_foreach(&plan->unpacks, struct kk_as_unpack_job, job) {
             if (job->is_aabb) {
@@ -2852,50 +3416,18 @@ kk_CmdBuildAccelerationStructuresKHR(
     * so independent builds execute side-by-side. */
    for (uint32_t i = 0; i < count; i++) {
       struct kk_as_build_plan *plan = &plans[i];
-      struct kk_as *dst = plan->dst;
-      kosm_s_build_as2(enc, dst->host, plan->update ? plan->src->host : NULL,
-                       plan->update, plan->type, plan->build_flags,
-                       plan->as_count, plan->geoms, plan->inst_scratch_addr,
-                       plan->metal_scratch_addr, plan->metal_scratch_bytes);
-      struct kk_as_bo_ref *drop_sbt = NULL;
-      struct kk_as_bo_ref *drop_addrs = NULL;
-      simple_mtx_lock(&dst->lock);
-      dst->built = true;
-      dst->role = plan->type;
-      dst->size_slot = 0;
-      dst->build_flags = plan->build_flags;
-      dst->update_scratch_bytes = plan->update_scratch_bytes;
-      if (plan->type == KOSM_AS2_BOTTOM) {
-         if (dst->sbt_bo) {
-            drop_sbt = dst->sbt_bo;
-            dst->sbt_bo = NULL;
-            dst->sbt_cap = 0;
-            dst->sbt_count = 0;
-         }
-         if (dst->blas_addrs_bo) {
-            drop_addrs = dst->blas_addrs_bo;
-            dst->blas_addrs_bo = NULL;
-            dst->blas_addrs_cap = 0;
-         }
-         dst->geom_count = plan->as_count;
-         if (plan->build_flags & KOSM_AS2_ALLOW_UPDATE)
-            kk_as_set_converted_geoms(dst, plan->conv_bits, plan->conv_words);
-         else
-            kk_as_set_converted_geoms(dst, NULL, 0);
-      } else {
-         dst->geom_count = 0;
-         dst->sbt_count = plan->as_count;
-      }
-      simple_mtx_unlock(&dst->lock);
-      if (drop_sbt) {
-         kk_as_sbt_remove(dev, dst->resource);
-         mtl_release(drop_sbt);
-      }
-      if (drop_addrs)
-         mtl_release(drop_addrs);
-      kk_as_build_plan_fini(plan);
+      uint32_t *record = kosm_s_build_as2(
+         enc, NULL, NULL, plan->update, plan->type, plan->build_flags,
+         plan->as_count, plan->geoms, plan->inst_scratch_addr,
+         plan->metal_scratch_addr, plan->metal_scratch_bytes);
+      kk_as_op_record(util_dynarray_element(&cmd->as_ops, struct kk_as_op,
+                                            first_op + i),
+                      record, KOSM_WORDS(struct kosm_s_build_as2));
    }
 
+out:
+   for (uint32_t i = 0; i < count; i++)
+      kk_as_build_plan_fini(&plans[i]);
    if (plans != stack_plans)
       free(plans);
 
@@ -2932,129 +3464,24 @@ kk_CmdCopyAccelerationStructureKHR(
       return;
    }
 
-   kk_as_lock_pair(src, dst);
-   const uint32_t role =
-      src->role != KOSM_AS2_GENERIC ? src->role : dst->role;
-   if (!src->host) {
-      /* Nothing was ever built there. */
-      kk_as_unlock_pair(src, dst);
+   struct kk_as_op *op = kk_as_new_op(cmd, KK_AS_OP_COPY, src, dst);
+   if (!op)
       return;
-   }
-   if (dst->placed) {
-      uint64_t bytes = src->host_bytes;
-      if (pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR) {
-         const uint64_t compact = kk_as_known_compact_size_locked(dev, src);
-         bytes = compact ? MIN2(compact, bytes) : bytes;
-      }
-      if (!kk_as_ensure_host_locked(dev, dst, role, bytes)) {
-         kk_as_unlock_pair(src, dst);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-   }
-   struct kk_as_bo_ref *src_sbt = NULL;
-   struct kk_as_bo_ref *dst_sbt = NULL;
-   uint32_t copy_elems = 0;
-   struct kk_as_bo_ref *src_addrs = NULL;
-   struct kk_as_bo_ref *dst_addrs = NULL;
-   uint32_t addrs_copy_elems = 0;
-   if (role != KOSM_AS2_BOTTOM && src->sbt_bo) {
-      copy_elems = MAX2(src->sbt_cap, MAX2(src->sbt_count, 1u));
-      if (!kk_as_ensure_sbt_bo_locked(dev, dst, copy_elems)) {
-         kk_as_unlock_pair(src, dst);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-      src_sbt = mtl_retain(src->sbt_bo);
-      dst_sbt = mtl_retain(dst->sbt_bo);
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, src_sbt);
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst_sbt);
-   }
-   if (role != KOSM_AS2_BOTTOM && src->blas_addrs_bo && src->sbt_count > 0) {
-      addrs_copy_elems = src->sbt_count;
-      if (!kk_as_ensure_blas_addrs_bo_locked(dev, dst, addrs_copy_elems)) {
-         kk_as_unlock_pair(src, dst);
-         if (src_sbt)
-            mtl_release(src_sbt);
-         if (dst_sbt)
-            mtl_release(dst_sbt);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-      src_addrs = mtl_retain(src->blas_addrs_bo);
-      dst_addrs = mtl_retain(dst->blas_addrs_bo);
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, src_addrs);
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst_addrs);
-   }
-   struct kk_as_bo_ref *drop_sbt = NULL;
-   struct kk_as_bo_ref *drop_addrs = NULL;
-   dst->built = src->built;
-   dst->role = role;
-   dst->size_slot = 0;
-   if (role == KOSM_AS2_BOTTOM) {
-      if (dst->sbt_bo) {
-         drop_sbt = dst->sbt_bo;
-         dst->sbt_bo = NULL;
-         dst->sbt_cap = 0;
-         dst->sbt_count = 0;
-      }
-      if (dst->blas_addrs_bo) {
-         drop_addrs = dst->blas_addrs_bo;
-         dst->blas_addrs_bo = NULL;
-         dst->blas_addrs_cap = 0;
-      }
-   }
-   dst->build_flags = src->build_flags;
-   dst->update_scratch_bytes = src->update_scratch_bytes;
-   dst->geom_count = src->geom_count;
-   dst->sbt_count = src->sbt_count;
-   kk_as_set_converted_geoms(dst, src->converted_geoms, src->converted_words);
-   kk_as_unlock_pair(src, dst);
+   op->copy.compact = pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
 
-   if (drop_sbt) {
-      kk_as_sbt_remove(dev, dst->resource);
-      mtl_release(drop_sbt);
-   }
-   if (drop_addrs)
-      mtl_release(drop_addrs);
-
-   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
    mtl_compute_encoder *enc = cs_get_compute(cmd);
    kk_as_begin_compute_barriers(
-      cmd, enc,
-      (MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_DISPATCH | MTL_STAGE_BLIT) &
-         enabled_stages);
+      cmd, enc, MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_DISPATCH);
 
-   const uint64_t dst_va = vk_acceleration_structure_get_va(&dst->vk);
-   libkk_as_write_header(cmd, kk_grid_1d(1u), false, dst_va, dst->token,
-                         dst->resource, dst->host_bytes, role,
-                         KOSM_AS_HEADER_VERSION, dst_sbt ? dst_sbt->bo->gpu : 0);
-
-   enc = cs_get_compute(cmd);
-   if (src_sbt && dst_sbt && copy_elems > 0) {
-      mtl_copy_from_buffer_to_buffer(
-         enc, src_sbt->bo->map, 0, dst_sbt->bo->map, 0,
-         (size_t)copy_elems * sizeof(uint32_t));
-   }
-   if (src_addrs && dst_addrs && addrs_copy_elems > 0) {
-      mtl_copy_from_buffer_to_buffer(
-         enc, src_addrs->bo->map, 0, dst_addrs->bo->map, 0,
-         (size_t)addrs_copy_elems * sizeof(uint64_t));
-   }
-   if (src_sbt)
-      mtl_release(src_sbt);
-   if (dst_sbt)
-      mtl_release(dst_sbt);
-   if (src_addrs)
-      mtl_release(src_addrs);
-   if (dst_addrs)
-      mtl_release(dst_addrs);
-
-   const uint32_t copy_mode =
-      pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
-         ? KOSM_AS2_COMPACT
-         : KOSM_AS2_CLONE;
-   kosm_s_copy_as(enc, copy_mode, src->host, dst->host);
+   kk_as_record_header(cmd, op);
+   if (!kk_as_record_tables(cmd, op))
+      return;
+   kk_as_op_record(op,
+                   kosm_s_copy_as(cs_get_compute(cmd),
+                                  op->copy.compact ? KOSM_AS2_COMPACT
+                                                   : KOSM_AS2_CLONE,
+                                  NULL, NULL),
+                   KOSM_WORDS(struct kosm_s_copy_as));
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
 }
@@ -3081,176 +3508,19 @@ kk_CmdCopyAccelerationStructureToMemoryKHR(
       return;
    }
 
-   simple_mtx_lock(&src->lock);
-   const bool built = src->built;
-   const uint32_t role = src->role;
-   const uint32_t build_flags = src->build_flags;
-   const uint64_t update_sc = src->update_scratch_bytes;
-   const uint32_t geom_count = src->geom_count;
-   const uint32_t handles = (role == KOSM_AS2_TOP) ? src->sbt_count : 0u;
-   const uint32_t sbt_copy_elems =
-      (role == KOSM_AS2_TOP && src->sbt_bo)
-         ? MAX2(src->sbt_cap, MAX2(src->sbt_count, 1u))
-         : 0u;
-   struct kk_as_bo_ref *src_sbt =
-      (sbt_copy_elems > 0 && src->sbt_bo) ? mtl_retain(src->sbt_bo) : NULL;
-   struct kk_as_bo_ref *src_addrs =
-      (handles > 0 && src->blas_addrs_bo) ? mtl_retain(src->blas_addrs_bo)
-                                          : NULL;
-   uint32_t *conv_copy = NULL;
-   uint32_t conv_words = 0;
-   bool conv_oom = false;
-   if (src->converted_geoms && src->converted_words) {
-      conv_copy = malloc((size_t)src->converted_words * sizeof(uint32_t));
-      if (!conv_copy) {
-         conv_oom = true;
-      } else {
-         memcpy(conv_copy, src->converted_geoms,
-                (size_t)src->converted_words * sizeof(uint32_t));
-         conv_words = src->converted_words;
-      }
-   }
-   simple_mtx_unlock(&src->lock);
-
-   if (conv_oom) {
-      if (src_sbt)
-         mtl_release(src_sbt);
-      if (src_addrs)
-         mtl_release(src_addrs);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      return;
-   }
-
-   if (!built || (role != KOSM_AS2_BOTTOM && role != KOSM_AS2_TOP)) {
-      if (src_sbt)
-         mtl_release(src_sbt);
-      if (src_addrs)
-         mtl_release(src_addrs);
-      free(conv_copy);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
-
    struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
-   if (!st) {
-      if (src_sbt)
-         mtl_release(src_sbt);
-      if (src_addrs)
-         mtl_release(src_addrs);
-      free(conv_copy);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      return;
-   }
-
-   const uint64_t snap_size =
-      MAX2(src->host_bytes, (uint64_t)sizeof(struct kosm_as_header));
-   uint64_t snap_res = 0, snap_tok = 0;
-   uint32_t status = 0;
-   struct kosm_named *snap_host =
-      kosm_create_as2(bridge, role, snap_size, &snap_res, &snap_tok, &status);
-   if (!snap_host) {
-      if (src_sbt)
-         mtl_release(src_sbt);
-      if (src_addrs)
-         mtl_release(src_addrs);
-      free(conv_copy);
-      kk_as_dev_state_unref(st);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-   struct kk_as_bo_ref *snap_sbt = NULL;
-   if (src_sbt && sbt_copy_elems > 0) {
-      kk_as_drain_dead_bos(st);
-      snap_sbt = kk_as_bo_ref_new(
-         st, (uint64_t)sbt_copy_elems * sizeof(uint32_t), 4);
-      if (!snap_sbt) {
-         mtl_release(snap_host);
-         mtl_release(src_sbt);
-         if (src_addrs)
-            mtl_release(src_addrs);
-         free(conv_copy);
+   struct kk_ptr groups =
+      kk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 4u);
+   struct kk_as_op *op = kk_as_new_op(cmd, KK_AS_OP_SERIALIZE, src, NULL);
+   if (!st || !groups.gpu || !op) {
+      if (st)
          kk_as_dev_state_unref(st);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-   }
-
-   struct kk_as_snapshot *snap = calloc(1, sizeof(*snap));
-   if (!snap) {
-      if (snap_sbt)
-         mtl_release(snap_sbt);
-      mtl_release(snap_host);
-      if (src_sbt)
-         mtl_release(src_sbt);
-      if (src_addrs)
-         mtl_release(src_addrs);
-      free(conv_copy);
-      kk_as_dev_state_unref(st);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
-
-   snap->refs = 1;
-   snap->host = snap_host;
-   snap->sbt_bo = snap_sbt;
-   snap->sbt_copy_elems = sbt_copy_elems;
-   snap->size = snap_size;
-   snap->accounted_bytes = snap_size +
-                           (uint64_t)sbt_copy_elems * sizeof(uint32_t) +
-                           (uint64_t)conv_words * sizeof(uint32_t);
-   snap->role = role;
-   snap->build_flags = build_flags;
-   snap->update_scratch_bytes = update_sc;
-   snap->geom_count = geom_count;
-   snap->instance_count = handles;
-   snap->converted_geoms = conv_copy;
-   snap->converted_words = conv_words;
-
-   /* Reserve the pending entry before registering so allocation failure leaves
-    * device state untouched (important under 32-bit / WoW64 pressure). */
-   struct kk_as_serial_pending *pend_slot = util_dynarray_grow(
-      &cmd->as_serial_pending, struct kk_as_serial_pending, 1);
-   if (!pend_slot) {
-      kk_as_snapshot_unref(snap);
-      if (src_sbt)
-         mtl_release(src_sbt);
-      if (src_addrs)
-         mtl_release(src_addrs);
-      kk_as_dev_state_unref(st);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      return;
-   }
-
-   const uint64_t dst_va = pInfo->dst.deviceAddress;
-   VkResult reg_err = VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (!kk_as_snapshot_register(st, snap, dst_va, &reg_err)) {
-      (void)util_dynarray_pop(&cmd->as_serial_pending,
-                              struct kk_as_serial_pending);
-      kk_as_snapshot_unref(snap);
-      if (src_sbt)
-         mtl_release(src_sbt);
-      if (src_addrs)
-         mtl_release(src_addrs);
-      kk_as_dev_state_unref(st);
-      vk_command_buffer_set_error(&cmd->vk, reg_err);
-      return;
-   }
-
-   uint8_t driver_uuid[VK_UUID_SIZE];
-   uint8_t compat_uuid[VK_UUID_SIZE];
-   kk_as_serial_uuids(dev, st, driver_uuid, compat_uuid);
+   uint64_t uuids[4];
+   kk_as_serial_uuids(dev, st, (uint8_t *)&uuids[0], (uint8_t *)&uuids[2]);
    kk_as_dev_state_unref(st);
-
-   pend_slot->dst_va = dst_va;
-   pend_slot->snapshot_id = snap->id;
-
-   if (src_sbt)
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, src_sbt);
-   if (snap->sbt_bo)
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, snap->sbt_bo);
-   if (src_addrs)
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, src_addrs);
 
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
    enum mtl_stages as_all =
@@ -3259,41 +3529,26 @@ kk_CmdCopyAccelerationStructureToMemoryKHR(
    mtl_compute_encoder *enc = cs_get_compute(cmd);
    kk_as_begin_compute_barriers(cmd, enc, as_all);
 
-   if (src_sbt && snap->sbt_bo && sbt_copy_elems > 0) {
-      mtl_copy_from_buffer_to_buffer(
-         enc, src_sbt->bo->map, 0, snap->sbt_bo->bo->map, 0,
-         (size_t)sbt_copy_elems * sizeof(uint32_t));
-   }
+   op->blob_at.dst = pInfo->dst.deviceAddress;
+   if (!kk_as_record_tables(cmd, op))
+      return;
+   kk_as_op_record(
+      op, kosm_s_copy_as(cs_get_compute(cmd), KOSM_AS2_CLONE, NULL, NULL),
+      KOSM_WORDS(struct kosm_s_copy_as));
 
-   kosm_s_copy_as(enc, KOSM_AS2_CLONE, src->host, snap->host);
-
-   uint64_t uuid0 = 0, uuid1 = 0, uuid2 = 0, uuid3 = 0;
-   memcpy(&uuid0, driver_uuid + 0, 8);
-   memcpy(&uuid1, driver_uuid + 8, 8);
-   memcpy(&uuid2, compat_uuid + 0, 8);
-   memcpy(&uuid3, compat_uuid + 8, 8);
-
-   const uint64_t serialized_size = kk_as_serialized_size_for(handles);
-   const uint64_t checksum =
-      kk_as_serial_checksum(snap->id, snap_size, role, handles);
-   const uint64_t blas_addrs_gpu = src_addrs ? src_addrs->bo->gpu : 0ull;
-
-   libkk_as_serialize(cmd, kk_grid_1d(MAX2(handles, 1u)), false, dst_va,
-                      blas_addrs_gpu, uuid0, uuid1, uuid2, uuid3,
-                      serialized_size, snap_size, snap->id, checksum, role,
-                      handles, KK_AS_SERIAL_MAGIC, KK_AS_SERIAL_VERSION);
+   op->blob_groups = groups.cpu;
+   *op->blob_groups = (VkDispatchIndirectCommand){0, 1, 1};
+   libkk_as_serialize(cmd, kk_grid_indirect(groups.gpu), false,
+                      pInfo->dst.deviceAddress, 0ull, uuids[0], uuids[1],
+                      uuids[2], uuids[3], 0ull, 0ull, 0ull, 0ull, 0u, 0u,
+                      KK_AS_SERIAL_MAGIC, KK_AS_SERIAL_VERSION);
+   op->blob = cmd->precomp_args;
 
    enc = cs_get_compute(cmd);
    mtl_barrier_after_encoder_stages(enc, as_all, as_all,
                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
-
-   if (src_sbt)
-      mtl_release(src_sbt);
-   if (src_addrs)
-      mtl_release(src_addrs);
-   kk_as_snapshot_unref(snap);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3318,153 +3573,10 @@ kk_CmdCopyMemoryToAccelerationStructureKHR(
       return;
    }
 
-   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
-   if (!st) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   struct kk_as_op *op = kk_as_new_op(cmd, KK_AS_OP_DESERIALIZE, NULL, dst);
+   if (!op)
       return;
-   }
-
-   const uint64_t src_va = pInfo->src.deviceAddress;
-   uint64_t snapshot_id = 0;
-   struct kk_as_serial_payload cpu_payload = {0};
-   bool have_cpu_payload = false;
-
-   /* Tier 1: same-command-buffer pending Serialize/Copy -> Barrier -> Deserialize. */
-   const uint32_t pend_count = util_dynarray_num_elements(
-      &cmd->as_serial_pending, struct kk_as_serial_pending);
-   if (pend_count > 0) {
-      const struct kk_as_serial_pending *pends =
-         util_dynarray_begin(&cmd->as_serial_pending);
-      for (uint32_t i = pend_count; i > 0; i--) {
-         if (pends[i - 1].dst_va == src_va) {
-            snapshot_id = pends[i - 1].snapshot_id;
-            break;
-         }
-      }
-   }
-
-   /* Tier 2 & 3: CPU-mapped guest region vs device-wide VA map; pick the newer
-    * monotonic snapshot_id when both match so pipelined overwrites win over
-    * older executed bytes while host-copied buffers resolve from CPU bytes. */
-   if (!snapshot_id) {
-      const bool cpu_ok =
-         kk_as_read_serial_payload_from_regions(dev, st, src_va, &cpu_payload);
-      const uint64_t va_id = kk_as_va_map_lookup(st, src_va);
-      if (cpu_ok && cpu_payload.snapshot_id >= va_id) {
-         snapshot_id = cpu_payload.snapshot_id;
-         have_cpu_payload = true;
-      } else if (va_id) {
-         snapshot_id = va_id;
-      }
-   }
-
-   struct kk_as_snapshot *snap = kk_as_snapshot_find(st, snapshot_id);
-   kk_as_dev_state_unref(st);
-   if (!snap) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
-
-   if (have_cpu_payload &&
-       (snap->role != cpu_payload.role ||
-        snap->size != cpu_payload.deserialized_size ||
-        snap->instance_count != cpu_payload.instance_count)) {
-      kk_as_snapshot_unref(snap);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
-
-   /* Pre-allocate converted_geoms copy outside dst->lock so OOM never leaves
-    * dst with partial metadata. */
-   uint32_t *new_conv = NULL;
-   if (snap->converted_geoms && snap->converted_words) {
-      new_conv = malloc((size_t)snap->converted_words * sizeof(uint32_t));
-      if (!new_conv) {
-         kk_as_snapshot_unref(snap);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return;
-      }
-      memcpy(new_conv, snap->converted_geoms,
-             (size_t)snap->converted_words * sizeof(uint32_t));
-   }
-
-   struct kk_as_bo_ref *dst_sbt = NULL;
-   struct kk_as_bo_ref *dst_addrs = NULL;
-   struct kk_as_bo_ref *drop_sbt = NULL;
-   struct kk_as_bo_ref *drop_addrs = NULL;
-   VkResult err = VK_SUCCESS;
-
-   simple_mtx_lock(&dst->lock);
-   if (dst->placed) {
-      if (!kk_as_ensure_host_locked(dev, dst, snap->role, snap->size))
-         err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   } else if (dst->vk.size < snap->size ||
-              (dst->role != KOSM_AS2_GENERIC && dst->role != snap->role)) {
-      err = VK_ERROR_FEATURE_NOT_PRESENT;
-   }
-   if (err == VK_SUCCESS) {
-      if (snap->role == KOSM_AS2_TOP) {
-         const uint32_t need_sbt =
-            MAX2(snap->sbt_copy_elems, MAX2(snap->instance_count, 1u));
-         if (!kk_as_ensure_sbt_bo_locked(dev, dst, need_sbt) ||
-             !kk_as_ensure_blas_addrs_bo_locked(dev, dst,
-                                                MAX2(snap->instance_count, 1u))) {
-            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-         } else {
-            dst_sbt = mtl_retain(dst->sbt_bo);
-            dst_addrs = mtl_retain(dst->blas_addrs_bo);
-            kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst_sbt);
-            kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst_addrs);
-         }
-      } else {
-         if (dst->sbt_bo) {
-            drop_sbt = dst->sbt_bo;
-            dst->sbt_bo = NULL;
-            dst->sbt_cap = 0;
-            dst->sbt_count = 0;
-         }
-         if (dst->blas_addrs_bo) {
-            drop_addrs = dst->blas_addrs_bo;
-            dst->blas_addrs_bo = NULL;
-            dst->blas_addrs_cap = 0;
-         }
-      }
-      if (err == VK_SUCCESS) {
-         dst->built = true;
-         dst->role = snap->role;
-         dst->size_slot = 0;
-         dst->build_flags = snap->build_flags;
-         dst->update_scratch_bytes = snap->update_scratch_bytes;
-         dst->geom_count = snap->geom_count;
-         dst->sbt_count = snap->instance_count;
-         free(dst->converted_geoms);
-         dst->converted_geoms = new_conv;
-         dst->converted_words = new_conv ? snap->converted_words : 0;
-         new_conv = NULL;
-      }
-   }
-   simple_mtx_unlock(&dst->lock);
-   free(new_conv);
-
-   if (drop_sbt) {
-      kk_as_sbt_remove(dev, dst->resource);
-      mtl_release(drop_sbt);
-   }
-   if (drop_addrs)
-      mtl_release(drop_addrs);
-
-   if (err != VK_SUCCESS) {
-      if (dst_sbt)
-         mtl_release(dst_sbt);
-      if (dst_addrs)
-         mtl_release(dst_addrs);
-      kk_as_snapshot_unref(snap);
-      vk_command_buffer_set_error(&cmd->vk, err);
-      return;
-   }
-
-   if (snap->sbt_bo)
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, snap->sbt_bo);
+   op->blob_at.src = pInfo->src.deviceAddress;
 
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
    enum mtl_stages as_all =
@@ -3473,39 +3585,35 @@ kk_CmdCopyMemoryToAccelerationStructureKHR(
    mtl_compute_encoder *enc = cs_get_compute(cmd);
    kk_as_begin_compute_barriers(cmd, enc, as_all);
 
-   const uint64_t dst_va = vk_acceleration_structure_get_va(&dst->vk);
-   libkk_as_write_header(cmd, kk_grid_1d(1u), false, dst_va, dst->token,
-                         dst->resource, dst->host_bytes, snap->role,
-                         KOSM_AS_HEADER_VERSION, dst_sbt ? dst_sbt->bo->gpu : 0);
-
-   if (snap->role == KOSM_AS2_TOP && dst_addrs && snap->instance_count > 0) {
-      /* Copy BLAS addresses from serialized header (+56) so host-patched
-       * bottom-level handles round-trip on subsequent re-serialization. */
-      libkk_as_copy_u64(cmd, kk_grid_1d(snap->instance_count), false,
-                        dst_addrs->bo->gpu,
-                        src_va + sizeof(struct kk_as_serial_header),
-                        snap->instance_count);
-   }
-
+   kk_as_record_header(cmd, op);
+   if (!kk_as_record_tables(cmd, op))
+      return;
    enc = cs_get_compute(cmd);
-   if (snap->sbt_bo && dst_sbt && snap->sbt_copy_elems > 0) {
-      mtl_copy_from_buffer_to_buffer(
-         enc, snap->sbt_bo->bo->map, 0, dst_sbt->bo->map, 0,
-         (size_t)snap->sbt_copy_elems * sizeof(uint32_t));
-   }
-
-   kosm_s_copy_as(enc, KOSM_AS2_CLONE, snap->host, dst->host);
+   kk_as_op_record(op, kosm_s_copy_as(enc, KOSM_AS2_CLONE, NULL, NULL),
+                   KOSM_WORDS(struct kosm_s_copy_as));
 
    mtl_barrier_after_encoder_stages(enc, as_all, as_all,
                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
+}
 
-   if (dst_sbt)
-      mtl_release(dst_sbt);
-   if (dst_addrs)
-      mtl_release(dst_addrs);
-   kk_as_snapshot_unref(snap);
+/* Part of a blob's way from where the GPU wrote it to where it is read */
+void
+kk_as_track_buffer_copy(struct kk_cmd_buffer *cmd, uint64_t src_va,
+                        uint64_t dst_va, uint64_t size)
+{
+   /* The commands that write a blob may be recorded later, so only a copy that
+    * cannot be of one is left out: a blob starts at a multiple of 256. */
+   if (!kk_cmd_buffer_device(cmd)->vk.enabled_features.accelerationStructure ||
+       (src_va & 255u) || size < kk_as_serialized_size_for(0))
+      return;
+   struct kk_as_op *op = kk_as_new_op(cmd, KK_AS_OP_BUFFER_COPY, NULL, NULL);
+   if (!op)
+      return;
+   op->blob_at.src = src_va;
+   op->blob_at.dst = dst_va;
+   op->blob_at.bytes = size;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3575,16 +3683,15 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
          }
          const uint64_t report_addr =
             reports_base + (uint64_t)(firstQuery + i) * pool->query_stride;
-         /* Never built: the kernel below writes the least size. */
-         if (!as->host)
-            continue;
-         kosm_s_write_as_size(enc, as->host, report_addr);
-
-         simple_mtx_lock(&as->lock);
-         const uint64_t slot_addr = kk_as_new_size_slot_locked(dev, as);
-         simple_mtx_unlock(&as->lock);
-         if (slot_addr)
-            kosm_s_write_as_size(enc, as->host, slot_addr);
+         for (unsigned own = 0; own < 2; own++) {
+            struct kk_as_op *op =
+               kk_as_new_op(cmd, KK_AS_OP_COMPACTED_SIZE, as, NULL);
+            if (!op)
+               return;
+            op->size.own = own;
+            kk_as_op_record(op, kosm_s_write_as_size(enc, NULL, report_addr),
+                            KOSM_WORDS(struct kosm_s_write_as_size));
+         }
       }
 
       /* Order S_WRITE_AS_SIZE (AS + BLIT copy) before the finalize dispatch
@@ -3613,46 +3720,26 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
          return;
       }
 
-      uint64_t stack_sizes[16];
-      uint64_t *sizes = stack_sizes;
-      if (accelerationStructureCount > ARRAY_SIZE(stack_sizes)) {
-         sizes = malloc((size_t)accelerationStructureCount * sizeof(uint64_t));
-         if (!sizes) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-            return;
-         }
-      }
-
+      struct kk_ptr sizes = kk_pool_alloc(
+         cmd, accelerationStructureCount * (uint32_t)sizeof(uint64_t), 8u);
+      if (unlikely(!sizes.gpu))
+         return;
+      memset(sizes.cpu, 0, accelerationStructureCount * sizeof(uint64_t));
       for (uint32_t i = 0; i < accelerationStructureCount; i++) {
          struct kk_as *as = get_as(pAccelerationStructures[i]);
          if (!as || !as->v2) {
-            if (sizes != stack_sizes)
-               free(sizes);
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
-         simple_mtx_lock(&as->lock);
-         const uint32_t handles =
-            (as->role == KOSM_AS2_TOP) ? as->sbt_count : 0u;
-         simple_mtx_unlock(&as->lock);
-         if (queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR)
-            sizes[i] = as->host_bytes;
-         else if (queryType ==
-                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)
-            sizes[i] = kk_as_serialized_size_for(handles);
-         else
-            sizes[i] = handles;
+         struct kk_as_op *op = kk_as_new_op(cmd, KK_AS_OP_NUMBER, as, NULL);
+         if (!op)
+            return;
+         op->number.value = (uint64_t *)sizes.cpu + i;
+         op->number.type = queryType;
       }
 
-      struct kk_ptr sizes_ptr = kk_pool_upload(
-         cmd, sizes, (uint32_t)((size_t)accelerationStructureCount * sizeof(uint64_t)), 8u);
-      if (sizes != stack_sizes)
-         free(sizes);
-      if (unlikely(!sizes_ptr.gpu))
-         return;
-
       libkk_as_write_query_sizes(cmd, kk_grid_1d(accelerationStructureCount),
-                                 false, reports_base, avail_base, sizes_ptr.gpu,
+                                 false, reports_base, avail_base, sizes.gpu,
                                  firstQuery, accelerationStructureCount);
    } else {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

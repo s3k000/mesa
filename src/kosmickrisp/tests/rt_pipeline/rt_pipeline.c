@@ -3766,6 +3766,226 @@ case_watertightness(const struct ctx *c)
 }
 
 /* ============================================================================
+ * Case 13: limits (a stack deeper than usual, a launch that tiles would pad
+ *          beyond 2^31, and two surfaces closer than an edge's rounding)
+ * ============================================================================ */
+struct small_pipe {
+   VkDescriptorSetLayout dsl;
+   VkPipelineLayout layout;
+   VkPipeline pipe;
+   VkDescriptorPool dpool;
+   VkDescriptorSet ds;
+   struct buf sbt, rays, out;
+   VkStridedDeviceAddressRegionKHR rgen, miss, hit;
+};
+
+/* Raygen, miss and any-hit shaders; the last two may be left out. */
+static struct small_pipe
+small_pipe_create(const struct ctx *c, const struct accel *tlas,
+                  const char *rgen, const char *rmiss, const char *rahit,
+                  uint32_t depth)
+{
+   struct small_pipe p = {0};
+   const VkShaderStageFlags all =
+      VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
+      VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+   const VkDescriptorSetLayoutBinding bindings[3] = {
+      {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, all, NULL},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, NULL},
+      {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, NULL},
+   };
+   VK_CHECK(vkCreateDescriptorSetLayout(
+      c->dev,
+      &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 3,
+         .pBindings = bindings,
+      },
+      NULL, &p.dsl));
+   VK_CHECK(vkCreatePipelineLayout(
+      c->dev,
+      &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &p.dsl,
+      },
+      NULL, &p.layout));
+
+   VkShaderModule modules[3] = {load_shader(c, rgen)};
+   VkPipelineShaderStageCreateInfo stages[3] = {
+      stage_ci(VK_SHADER_STAGE_RAYGEN_BIT_KHR, modules[0])};
+   VkRayTracingShaderGroupCreateInfoKHR groups[3] = {group_general(0)};
+   uint32_t count = 1;
+   if (rmiss) {
+      modules[count] = load_shader(c, rmiss);
+      stages[count] = stage_ci(VK_SHADER_STAGE_MISS_BIT_KHR, modules[count]);
+      groups[count] = group_general(count);
+      count++;
+   }
+   if (rahit) {
+      modules[count] = load_shader(c, rahit);
+      stages[count] = stage_ci(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, modules[count]);
+      groups[count] = group_tri_hit(VK_SHADER_UNUSED_KHR, count);
+      count++;
+   }
+   VK_CHECK(c->create_rt_pipelines(
+      c->dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1,
+      &(VkRayTracingPipelineCreateInfoKHR){
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+         .stageCount = count,
+         .pStages = stages,
+         .groupCount = count,
+         .pGroups = groups,
+         .maxPipelineRayRecursionDepth = depth,
+         .layout = p.layout,
+      },
+      NULL, &p.pipe));
+   for (uint32_t i = 0; i < count; i++)
+      vkDestroyShaderModule(c->dev, modules[i], NULL);
+
+   const uint32_t hsz = c->rt_props.shaderGroupHandleSize;
+   const uint32_t step = c->rt_props.shaderGroupBaseAlignment;
+   uint8_t handles[3 * 64] = {0};
+   VK_CHECK(c->get_rt_handles(c->dev, p.pipe, 0, count, count * hsz, handles));
+   p.sbt = sbt_alloc(c, step * 3);
+   const uint64_t at = align_up(p.sbt.addr, step);
+   for (uint32_t i = 0; i < count; i++)
+      memcpy((uint8_t *)p.sbt.map + (at - p.sbt.addr) + i * step,
+             handles + i * hsz, hsz);
+   p.rgen = (VkStridedDeviceAddressRegionKHR){at, step, step};
+   if (rmiss)
+      p.miss = (VkStridedDeviceAddressRegionKHR){at + step, step, step};
+   if (rahit)
+      p.hit = (VkStridedDeviceAddressRegionKHR){at + (count - 1) * step, step,
+                                                step};
+
+   p.rays = buf_create(c, 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+   p.out = buf_create(c, 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+   memset(p.rays.map, 0, 4096);
+   memset(p.out.map, 0, 4096);
+   const VkDescriptorPoolSize sizes[2] = {
+      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
+   };
+   VK_CHECK(vkCreateDescriptorPool(
+      c->dev,
+      &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1,
+         .poolSizeCount = 2,
+         .pPoolSizes = sizes,
+      },
+      NULL, &p.dpool));
+   VK_CHECK(vkAllocateDescriptorSets(
+      c->dev,
+      &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = p.dpool,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &p.dsl,
+      },
+      &p.ds));
+   const VkWriteDescriptorSetAccelerationStructureKHR as_w = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+      .accelerationStructureCount = 1,
+      .pAccelerationStructures = &tlas->handle,
+   };
+   const VkDescriptorBufferInfo infos[2] = {{p.rays.handle, 0, VK_WHOLE_SIZE},
+                                            {p.out.handle, 0, VK_WHOLE_SIZE}};
+   VkWriteDescriptorSet writes[3];
+   for (uint32_t i = 0; i < 3; i++)
+      writes[i] = (VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .pNext = i ? NULL : &as_w,
+         .dstSet = p.ds,
+         .dstBinding = i,
+         .descriptorCount = 1,
+         .descriptorType = bindings[i].descriptorType,
+         .pBufferInfo = i ? &infos[i - 1] : NULL,
+      };
+   vkUpdateDescriptorSets(c->dev, 3, writes, 0, NULL);
+   return p;
+}
+
+static const uint32_t *
+small_pipe_run(const struct ctx *c, const struct small_pipe *p, uint32_t w,
+               uint32_t h, uint32_t d)
+{
+   const VkStridedDeviceAddressRegionKHR none = {0};
+   VkCommandBuffer cmd = cmd_begin(c);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->pipe);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                           p->layout, 0, 1, &p->ds, 0, NULL);
+   c->cmd_trace_rays(cmd, &p->rgen, &p->miss, &p->hit, &none, w, h, d);
+   cmd_submit_wait(c, cmd);
+   return p->out.map;
+}
+
+static void
+small_pipe_destroy(const struct ctx *c, struct small_pipe *p)
+{
+   vkDestroyDescriptorPool(c->dev, p->dpool, NULL);
+   vkDestroyPipeline(c->dev, p->pipe, NULL);
+   vkDestroyPipelineLayout(c->dev, p->layout, NULL);
+   vkDestroyDescriptorSetLayout(c->dev, p->dsl, NULL);
+   buf_destroy(c, &p->out);
+   buf_destroy(c, &p->rays);
+   buf_destroy(c, &p->sbt);
+}
+
+/* `only`: "near", "deep" or "narrow", or NULL for all */
+static void
+case_limits(const struct ctx *c, const char *only)
+{
+   struct accel empty = build_tlas(c, 0, NULL);
+   const uint32_t *out;
+
+   if (!only || !strcmp(only, "near")) {
+      /* The same triangle twice, two units in the last place apart. A ray near
+       * its edge meets both, whatever the shader does with the first. */
+      const float tri[9] = {0, 0, -1, 1, 0, -1, 0, 1, -1};
+      struct accel blas = build_tri_blas_2geom(c, tri, 1, NULL, 0, 0);
+      const VkAccelerationStructureInstanceKHR insts[2] = {
+         make_inst(mat_scale_translate(1, 1, 1, 0, 0, 0), 0, 0, blas.addr),
+         make_inst(mat_scale_translate(1, 1, 1, 0, 0, -0x1p-22f), 1, 0, blas.addr),
+      };
+      struct accel tlas = build_tlas(c, 2, insts);
+      struct small_pipe near =
+         small_pipe_create(c, &tlas, "watertight.rgen.spv", "watertight.rmiss.spv",
+                           "ignore_all.rahit.spv", 1);
+      float *ray = near.rays.map;
+      ray[0] = 0x1p-18f;
+      ray[1] = 0.25f;
+      out = small_pipe_run(c, &near, 1, 1, 1);
+      CHECK(out[0] == 10002u, "two surfaces: %u, expected 2 any-hits and a miss",
+            out[0]);
+      small_pipe_destroy(c, &near);
+      as_destroy(c, &tlas);
+      as_destroy(c, &blas);
+   }
+
+   if (c->rt_props.maxRayRecursionDepth >= 31u &&
+       (!only || !strcmp(only, "deep"))) {
+      struct small_pipe deep = small_pipe_create(
+         c, &empty, "limit_deep.rgen.spv", "limit_deep.rmiss.spv", NULL, 31);
+      out = small_pipe_run(c, &deep, 100, 1, 1);
+      for (uint32_t i = 0; i < 100; i++)
+         CHECK(out[i] == 62u, "deep: launch %u got %u, expected 62", i, out[i]);
+      small_pipe_destroy(c, &deep);
+   }
+
+   if (!only || !strcmp(only, "narrow")) {
+      struct small_pipe narrow =
+         small_pipe_create(c, &empty, "limit_narrow.rgen.spv", NULL, NULL, 1);
+      out = small_pipe_run(c, &narrow, 1, 32768, 8193);
+      CHECK(out[0] == 32768u, "narrow: %u launches in the last layer of 32768",
+            out[0]);
+      small_pipe_destroy(c, &narrow);
+   }
+   as_destroy(c, &empty);
+}
+
+/* ============================================================================
  * Case 12: incoming-flags (gl_IncomingRayFlagsEXT with pipeline SKIP_AABBS /
  *          SKIP_TRIANGLES via flags and maintenance5 flags2 + repeated traces)
  * ============================================================================ */
@@ -4041,11 +4261,11 @@ case_incoming_flags(const struct ctx *c)
 int
 main(int argc, char **argv)
 {
-   if (argc != 2) {
+   if (argc < 2) {
       fprintf(stderr,
               "Usage: %s <raygen-miss|triangle-hit|sbt-records|anyhit|"
               "procedural-aabb|callable|recursion|indirect|"
-              "shaders-from-lib|as-serialize|watertightness|incoming-flags|"
+              "shaders-from-lib|as-serialize|watertightness|incoming-flags|limits|"
               "--check-kill-switch|--check-default-on>\n",
               argv[0]);
       return 2;
@@ -4085,6 +4305,8 @@ main(int argc, char **argv)
       case_as_serialize(&c);
    else if (strcmp(argv[1], "watertightness") == 0)
       case_watertightness(&c);
+   else if (strcmp(argv[1], "limits") == 0)
+      case_limits(&c, argc > 2 ? argv[2] : NULL);
    else if (strcmp(argv[1], "incoming-flags") == 0)
       case_incoming_flags(&c);
    else {

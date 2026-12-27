@@ -775,9 +775,10 @@ kk_get_device_properties(
       .maxImageDimension3D = kk_image_max_dimension(pdev, VK_IMAGE_TYPE_3D),
       .maxImageDimensionCube = kk_image_max_dimension(pdev, VK_IMAGE_TYPE_2D),
       .maxImageArrayLayers = 2048,
-      /* Less the texels before a view's first, kk_CreateBufferView. */
+      /* One limit for all formats: an element may take three of Metal's
+       * texels, after those before a view's first (kk_CreateBufferView). */
       .maxTexelBufferElements =
-         KK_MAX_TEXEL_BUFFER_WIDTH - KK_MIN_TEXEL_BUFFER_ALIGNMENT,
+         (KK_MAX_TEXEL_BUFFER_WIDTH - (KK_MIN_TEXEL_BUFFER_ALIGNMENT - 1)) / 3,
       .maxUniformBufferRange = 65536,
       .maxStorageBufferRange = UINT32_MAX,
       .maxPushConstantsSize = KK_MAX_PUSH_SIZE,
