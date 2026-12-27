@@ -527,8 +527,8 @@ emit_transfer(nir_builder *b, const struct kk_rt_uber_vars *v)
    }
    nir_pop_if(b, NULL);
 
-   /* A stack pointer that no call made ends the invocation, and nobody reads or
-    * writes there. */
+   /* A stack pointer outside of the worker's stack ends the invocation, and
+    * nobody reads or writes there. */
    nir_push_if(b, nir_inot(b, frame_in_stack(b, v, nir_load_var(b, v->stack_ptr))));
    nir_store_var(b, v->shader_id, nir_imm_int(b, KK_RT_SHADER_ID_NONE), 0x1);
    nir_pop_if(b, NULL);

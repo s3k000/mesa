@@ -33,5 +33,7 @@ int main(int c,char**v){
  VkPipeline p; OK(mk(dev,0,0,1,&(VkRayTracingPipelineCreateInfoKHR){VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,.stageCount=ns,.pStages=st,.groupCount=ng,.pGroups=gr,.maxPipelineRayRecursionDepth=atoi(v[1]),.layout=pl},NULL,&p));
  uint32_t h[64*8]; OK(gh(dev,p,0,ng,sizeof h,h));
  for(int i=0;i<ng;i++){VkShaderStageFlagBits s=gr[i].generalShader==~0u?0:st[gr[i].generalShader].stage;printf("group %c",!s?'h':s==VK_SHADER_STAGE_RAYGEN_BIT_KHR?'r':s==VK_SHADER_STAGE_MISS_BIT_KHR?'m':'c');for(int k=0;k<8;k++)printf(" %08x",h[i*8+k]);puts("");}
- if(more){puts("another pipeline");fflush(stdout);at=more;more=0;goto again;}
- fflush(stdout);_exit(0);}
+ if(more){((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);puts("another pipeline");fflush(stdout);at=more;more=0;goto again;}
+ ((PFN_vkDestroyPipeline)g(dev,"vkDestroyPipeline"))(dev,p,NULL);((PFN_vkDestroyPipelineLayout)g(dev,"vkDestroyPipelineLayout"))(dev,pl,NULL);((PFN_vkDestroyDescriptorSetLayout)g(dev,"vkDestroyDescriptorSetLayout"))(dev,sl,NULL);
+ ((PFN_vkDestroyDevice)g(dev,"vkDestroyDevice"))(dev,NULL);
+ puts("device destroyed");fflush(stdout);_exit(0);}

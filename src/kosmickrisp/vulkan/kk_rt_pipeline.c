@@ -23,7 +23,6 @@
 #include "util/hash_table.h"
 #include "util/log.h"
 #include "util/mesa-blake3.h"
-#include "util/set.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 
@@ -56,7 +55,8 @@ kk_rt_device_finish(struct kk_device *dev)
    }
    dev->rt.indirect_prep_tried = false;
    _mesa_hash_table_destroy(dev->rt.shaders, NULL); /* and its contents */
-   _mesa_set_destroy(dev->rt.shader_ids, NULL);
+   if (dev->rt.shader_ids)
+      _mesa_hash_table_u64_destroy(dev->rt.shader_ids);
    if (dev->rt.report) {
       kk_rt_report_bound(dev);
       kk_destroy_bo(dev, dev->rt.report);
@@ -94,6 +94,14 @@ kk_rt_make_report(struct kk_device *dev)
    simple_mtx_unlock(&dev->rt.lock);
 }
 
+/* Another thread may just be making it. */
+static uint64_t
+report_address(struct kk_device *dev)
+{
+   const struct kk_bo *bo = p_atomic_read(&dev->rt.report);
+   return bo ? bo->gpu : 0;
+}
+
 void
 kk_rt_report_bound(struct kk_device *dev)
 {
@@ -110,38 +118,52 @@ kk_rt_report_bound(struct kk_device *dev)
                 kk_rt_max_steps());
 }
 
-static void *
-shader_id_key(uint32_t id)
-{
-   return (void *)(uintptr_t)id;
-}
+/* All 32 bits but for the IDs with a meaning of their own at both ends */
+#define KK_RT_SHADER_ID_END 0xfffffff0u
+/* A range that is free is found at the first look, but for one in thousands. */
+#define KK_RT_SHADER_ID_LOOKS 4096u
 
-/* Gives out `count` IDs in a row and returns the first, or 0 without memory.
- * They come from the shader's key and not from a counter: IDs are constants in
- * the pipelines' code, and an engine that makes its shaders in many threads
- * makes them in another order each time. The host's store of compiled pipelines
- * would never know a pipeline again. */
+/* Gives out `count` IDs in a row and returns the first, or 0 without memory or
+ * when none are free. They come from the shader's key and not from a counter:
+ * IDs are constants in the pipelines' code, and an engine that makes its
+ * shaders in many threads makes them in another order each time. The host's
+ * store of compiled pipelines would never know a pipeline again. That is still
+ * so for two shaders that want the same ID, where the first one gets it. */
 static uint32_t
 take_shader_ids(struct kk_device *dev, uint32_t start, uint32_t count)
 {
    simple_mtx_assert_locked(&dev->rt.lock);
+   if (!count || count > KK_RT_SHADER_ID_END / 2)
+      return 0;
    if (!dev->rt.shader_ids)
-      dev->rt.shader_ids = _mesa_pointer_set_create(NULL);
-   if (!dev->rt.shader_ids)
+      dev->rt.shader_ids = _mesa_hash_table_u64_create(NULL);
+   struct hash_table_u64 *ids = dev->rt.shader_ids;
+   if (!ids)
       return 0;
 
-   /* Below 2^31, clear of the IDs with a meaning of their own */
-   for (;; start = start * 0x9e3779b1u + 1u) {
-      const uint32_t first = (start & 0x3fffffffu) + KK_RT_SHADER_ID_FIRST;
-      bool taken = false;
-      for (uint32_t i = 0; i < count && !taken; i++)
-         taken = _mesa_set_search(dev->rt.shader_ids, shader_id_key(first + i));
-      if (taken)
+   const uint32_t places =
+      KK_RT_SHADER_ID_END - KK_RT_SHADER_ID_FIRST - count + 1u;
+   for (uint32_t look = 0; look < KK_RT_SHADER_ID_LOOKS;
+        look++, start = start * 0x9e3779b1u + 1u) {
+      const uint32_t first = KK_RT_SHADER_ID_FIRST + start % places;
+      uint32_t i = 0;
+      while (i < count && !_mesa_hash_table_u64_search(ids, first + i))
+         i++;
+      if (i < count)
          continue;
-      for (uint32_t i = 0; i < count; i++)
-         _mesa_set_add(dev->rt.shader_ids, shader_id_key(first + i));
-      return first;
+      for (i = 0; i < count; i++) {
+         _mesa_hash_table_u64_insert(ids, first + i, ids);
+         /* It does not say when it has no memory. */
+         if (!_mesa_hash_table_u64_search(ids, first + i))
+            break;
+      }
+      if (i == count)
+         return first;
+      while (i-- > 0)
+         _mesa_hash_table_u64_remove(ids, first + i);
+      return 0;
    }
+   return 0;
 }
 
 /* Finds the shader by what it does, or gives it an ID. */
@@ -955,7 +977,7 @@ kk_CmdTraceRaysKHR(
       .max_recursion_depth = pipeline->max_recursion_depth,
       .indirect_dims_addr = 0,
       .max_steps = kk_rt_max_steps(),
-      .report_addr = dev->rt.report ? dev->rt.report->gpu : 0,
+      .report_addr = report_address(dev),
       .found_addr = kk_rt_tables_note_launch(
          cmd, pipeline,
          pRaygenShaderBindingTable ? pRaygenShaderBindingTable->deviceAddress
@@ -1063,7 +1085,7 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .max_recursion_depth = pipeline->max_recursion_depth,
       .indirect_dims_addr = dims_addr,
       .max_steps = kk_rt_max_steps(),
-      .report_addr = dev->rt.report ? dev->rt.report->gpu : 0,
+      .report_addr = report_address(dev),
    };
    struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
    if (unlikely(!params_ptr.gpu))
