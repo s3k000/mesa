@@ -7,12 +7,14 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "kosm_host_pipeline.h"
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <unistd.h>
 
 extern _Atomic uint32_t kosm_host_pipeline_test_crashes;
 extern _Atomic uint32_t kosm_host_pipeline_test_hold_ms;
+extern _Atomic uint32_t kosm_host_pipeline_test_large_ms;
 
 static struct kosm_host_pipelines *P;
 static int bad;
@@ -46,6 +48,17 @@ ask(bool large, unsigned length)
    return kosm_host_pipeline_compute(P, &cp, (__bridge void *)fn);
 }
 
+static void *
+waiter(void *arg)
+{
+   @autoreleasepool {
+      NSArray *a = (__bridge_transfer NSArray *)arg;
+      kosm_host_pipeline_get([a[0] pointerValue]);
+      dispatch_group_leave(a[1]);
+   }
+   return NULL;
+}
+
 static void
 check(const char *what, bool built, uint64_t raised)
 {
@@ -57,6 +70,42 @@ check(const char *what, bool built, uint64_t raised)
           (unsigned long long)(st.raised - before), (unsigned long long)raised);
    before = st.raised;
    bad += !ok;
+}
+
+/* So many large kernels at once, asked for and waited for, that a thread for each would be all
+ * that macOS gives a process for its queues (64). Others must get on meanwhile. */
+static bool
+crowd(id<MTLDevice> device)
+{
+   enum { MANY = 40 };
+   P = kosm_host_pipelines_create((__bridge void *)device, "");
+   struct kosm_host_pipeline *pl[2 * MANY];
+   dispatch_group_t g = dispatch_group_create();
+   kosm_host_pipeline_test_large_ms = 1500;
+   for (unsigned i = 0; i < 2 * MANY; i++)
+      pl[i] = ask(true, 2);
+   for (unsigned i = MANY; i < 2 * MANY; i++) {
+      struct kosm_host_pipeline *one = pl[i];
+      pthread_t t;
+      dispatch_group_enter(g);
+      pthread_create(&t, NULL, waiter, (__bridge_retained void *)@[ [NSValue valueWithPointer:one], g ]);
+      pthread_detach(t);
+   }
+   usleep(200000);
+   dispatch_semaphore_t ran = dispatch_semaphore_create(0);
+   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ dispatch_semaphore_signal(ran); });
+   const bool queues = !dispatch_semaphore_wait(ran, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+   kosm_host_pipeline_test_large_ms = 0;
+   dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+   bool built = true;
+   for (unsigned i = 0; i < 2 * MANY; i++) {
+      built = kosm_host_pipeline_get(pl[i]) && built;
+      kosm_host_pipeline_release(pl[i]);
+   }
+   kosm_host_pipelines_destroy(P);
+   printf("%s: %u large ones at once, %s\n", queues && built ? "PASS" : "FAIL", 2 * MANY,
+          !built ? "not all are built" : queues ? "and the queues go on" : "and no thread is left for others");
+   return queues && built;
 }
 
 /* A program waits for a kernel that takes long, and meanwhile four small ones and two large ones
@@ -166,6 +215,6 @@ main(int argc, char **argv)
       kosm_host_pipelines_stats(P, &st);
       printf("%s: waits at any moment\n", all && !st.refused ? "PASS" : "FAIL");
       kosm_host_pipelines_destroy(P);
-      return !store(device, argv[1]) || bad || !all || st.refused;
+      return !crowd(device) || !store(device, argv[1]) || bad || !all || st.refused;
    }
 }

@@ -42,7 +42,8 @@ timeouts bound failures if the helper hangs.
 
 `waits.m` checks that a wait raises the build of a large kernel, once, and
 nothing else does: with several who wait, one who gives up, a build done
-again after a crash of the compiler, and waits at any moment. Then it
+again after a crash of the compiler, and waits at any moment. Eighty large
+kernels at once must leave threads for the rest of the process. Then it
 checks that the store's work waits as long as a program does, and that a
 full queue for the store still takes large kernels. It only compiles. The command line tools are enough, no Xcode is needed. Run it
 with `-fsanitize=thread`, too:

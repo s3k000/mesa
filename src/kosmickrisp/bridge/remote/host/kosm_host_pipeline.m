@@ -101,6 +101,8 @@ id (*kosm_host_pipeline_test_vertex_descriptor)(mtl_function_descriptor *vertex)
 /* Set only by the fuzz harness: every build first sleeps this long (a
  * compile that takes its time). */
 _Atomic uint32_t kosm_host_pipeline_test_hold_ms;
+/* Set only by tests/waits.m: a large kernel takes so much longer in the compiler. */
+_Atomic uint32_t kosm_host_pipeline_test_large_ms;
 
 enum { PL_QUEUED = 0, PL_BUILT = 1, PL_REFUSED = 2 };
 
@@ -158,7 +160,11 @@ struct kosm_host_pipelines {
    dispatch_group_t opened;      /* left once the store is open */
    dispatch_queue_t queue;       /* builds, GUESTHOUSE_KOSM_BG_QOS */
    dispatch_queue_t urgent;      /* builds a waiter started, QoS user-initiated */
-   dispatch_queue_t large;       /* large builds, a thread each, GUESTHOUSE_KOSM_BG_QOS */
+   /* large kernels nobody waits for yet (kosm_host_pipeline_raise.h) */
+   dispatch_queue_t large;       /* a thread each, GUESTHOUSE_KOSM_BG_QOS */
+   os_unfair_lock large_lock;
+   uint32_t large_most, large_in; /* places, and those taken */
+   NSMutableArray<NSValue *> *large_held; /* pipelines that wait for a place */
    dispatch_semaphore_t slots;   /* builds of the queue in Metal's compiler */
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
    dispatch_block_t delayed_save; /* owned and cancelled on save_queue */
@@ -210,7 +216,9 @@ struct kosm_host_pipeline {
    bool large;                    /* built by build_large() */
    bool renamed;                  /* its functions have names of the moment: not for the archive */
    bool test_lost;                /* the harness: as if there were none */
-   os_unfair_lock raise_lock;     /* the next four */
+   bool placed;                   /* it has one of the places of large kernels */
+   /* under the owner's large_lock */
+   dispatch_block_t held;         /* starts it, while it waits for a place */
    bool wanted;                   /* a program waits for it */
    bool building;                 /* `builder` is in Metal's compiler with it */
    pthread_t builder;
@@ -922,6 +930,9 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       else if (pcores >= 8 && in_flight < 48)
          in_flight = 48;
       p->slots = dispatch_semaphore_create(in_flight);
+      p->large_lock = OS_UNFAIR_LOCK_INIT;
+      p->large_most = MIN(MAX(pcores, 4u), 16u);
+      p->large_held = [NSMutableArray array];
       p->large = dispatch_queue_create("kosm.pipelines.large",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, pipeline_bg_qos(), 0));
       p->gate.lock = OS_UNFAIR_LOCK_INIT;
@@ -1261,6 +1272,7 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
       object = nil;
    if (pl->slot)
       dispatch_semaphore_signal(p->slots);
+   large_ended(p, pl);
    uint64_t took = now_ns() - pl->start_ns;
    atomic_fetch_add(&p->st.build_ns, took);
    max_store(&p->st.build_max_ns, took);
@@ -1318,7 +1330,6 @@ pipeline_new(struct kosm_host_pipelines *p)
     * the caller let go before the turn comes, which then looks at pl */
    pl->refs = 3;
    pl->owner = p;
-   pl->raise_lock = OS_UNFAIR_LOCK_INIT;
    pl->done = dispatch_group_create();
    dispatch_group_enter(pl->done);
    dispatch_group_enter(p->inflight);
@@ -1817,19 +1828,21 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          if (max_threads)
             d.maxTotalThreadsPerThreadgroup = max_threads;
          pl->large = library_large(fn);
-         compile(p, pl, ^{
+         dispatch_block_t build = ^{
             d.computeFunctionDescriptor = again_as(pl, d.computeFunctionDescriptor);
-            if (pl->large) {
-               build_large(p, pl, d);
+            if (pl->large && build_large(p, pl, d))
                return;
-            }
             [p->compiler newComputePipelineStateWithDescriptor:d
                                            compilerTaskOptions:copy_options(p)
                                              completionHandler:^(id<MTLComputePipelineState> s, NSError *e) {
                                                 if (!compiled(p, pl, s != nil, e, false))
                                                    pipeline_ended(pl, s, e, "compute", d);
                                              }];
-         });
+         };
+         if (pl->large)
+            large_start(p, pl, ^{ compile(p, pl, build); });
+         else
+            compile(p, pl, build);
       }
    };
    if (slot) {
@@ -2039,7 +2052,7 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       if (p->work)
          [[NSFileManager defaultManager] removeItemAtURL:p->work error:nil];
       p->work = nil;
-      p->queue = nil; p->urgent = nil; p->large = nil; p->slots = nil;
+      p->queue = nil; p->urgent = nil; p->large = nil; p->large_held = nil; p->slots = nil;
       p->gate.again = nil; p->gate.held = nil;
       p->save_queue = nil; p->inflight = nil; p->libraries = nil;
       p->libraries_lru = nil;

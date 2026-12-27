@@ -9,9 +9,15 @@
  * compiler's thread). A synchronous one can, by a QoS override of the thread that
  * stands in it (priority 31; a request made at user-initiated has 37).
  *
- * So a large kernel, which takes from half a second to minutes, gets a thread of its
- * own, which whoever waits for the kernel raises. The others stay asynchronous.
- * Included by kosm_host_pipeline.m.
+ * So a large kernel that nobody waits for yet, and that takes from half a second to
+ * minutes, gets a thread of its own, which whoever waits for the kernel raises. One
+ * that is waited for before it starts is asked for at user-initiated and needs no
+ * thread, like all others.
+ *
+ * macOS gives a process 64 threads for its queues, and with all of them in the compiler
+ * nothing else would get on. So only large_most large kernels are built that way at
+ * once. The rest are held here, where a waiter can still start them, and hold no slot of
+ * the queue either. Included by kosm_host_pipeline.m.
  */
 
 static bool
@@ -21,7 +27,7 @@ library_large(MTL4FunctionDescriptor *f)
           objc_getAssociatedObject(((MTL4LibraryFunctionDescriptor *)f).library, &large_tag);
 }
 
-/* With raise_lock held. The builder leaves the compiler only under that lock, so its
+/* With large_lock held. The builder leaves the compiler only under that lock, so its
  * thread is there. */
 static void
 lend(struct kosm_host_pipeline *pl)
@@ -35,43 +41,103 @@ lend(struct kosm_host_pipeline *pl)
 static void
 raise_build(struct kosm_host_pipeline *pl)
 {
-   os_unfair_lock_lock(&pl->raise_lock);
+   struct kosm_host_pipelines *p = pl->owner;
+   dispatch_block_t go = nil;
+   os_unfair_lock_lock(&p->large_lock);
    if (!pl->wanted && pl->building)
       lend(pl);
    pl->wanted = true;
-   os_unfair_lock_unlock(&pl->raise_lock);
+   if (pl->held) {
+      go = pl->held;
+      pl->held = nil;
+      [p->large_held removeObject:[NSValue valueWithPointer:pl]];
+   }
+   os_unfair_lock_unlock(&p->large_lock);
+   if (go)
+      dispatch_async(p->urgent, go);
+}
+
+/* Runs `go`, which builds a large kernel, now or when there is a place for it. */
+static void
+large_start(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, dispatch_block_t go)
+{
+   if (pl->slot)
+      dispatch_semaphore_signal(p->slots);
+   pl->slot = false;
+   os_unfair_lock_lock(&p->large_lock);
+   const bool place = !pl->wanted && p->large_in < p->large_most;
+   const bool now = place || pl->wanted;
+   if (place) {
+      p->large_in++;
+      pl->placed = true;
+   } else if (!now) {
+      pl->held = go;
+      [p->large_held addObject:[NSValue valueWithPointer:pl]];
+   }
+   os_unfair_lock_unlock(&p->large_lock);
+   if (now)
+      go();
+}
+
+/* The build of pl has ended: its place goes to the next, which keeps p. */
+static void
+large_ended(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl)
+{
+   if (!pl->placed)
+      return;
+   pl->placed = false;
+   dispatch_block_t go = nil;
+   os_unfair_lock_lock(&p->large_lock);
+   if (p->large_held.count) {
+      struct kosm_host_pipeline *next = p->large_held.firstObject.pointerValue;
+      [p->large_held removeObjectAtIndex:0];
+      go = next->held;
+      next->held = nil;
+      next->placed = true;
+   } else {
+      p->large_in--;
+   }
+   os_unfair_lock_unlock(&p->large_lock);
+   if (go)
+      dispatch_async(p->urgent, go);
 }
 
 static void pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const char *what,
                            MTL4PipelineDescriptor *d);
 
-/* What compile() runs for a large kernel. */
-static void
+/* A large kernel's build on a thread that can be raised. False: somebody waits already,
+ * so it is to be built like any other, at user-initiated. */
+static bool
 build_large(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, MTL4ComputePipelineDescriptor *d)
 {
-   os_unfair_lock_lock(&pl->raise_lock);
-   dispatch_queue_t queue = pl->wanted ? p->urgent : p->large;
-   os_unfair_lock_unlock(&pl->raise_lock);
-   dispatch_async(queue, ^{
+   os_unfair_lock_lock(&p->large_lock);
+   const bool wanted = pl->wanted;
+   os_unfair_lock_unlock(&p->large_lock);
+   if (wanted)
+      return false;
+   dispatch_async(p->large, ^{
       @autoreleasepool {
-         os_unfair_lock_lock(&pl->raise_lock);
+         os_unfair_lock_lock(&p->large_lock);
          pl->builder = pthread_self();
          pl->building = true;
-         if (pl->wanted && qos_class_self() < QOS_CLASS_USER_INITIATED)
+         if (pl->wanted)
             lend(pl);
-         os_unfair_lock_unlock(&pl->raise_lock);
+         os_unfair_lock_unlock(&p->large_lock);
+         if (kosm_host_pipeline_test_large_ms)
+            usleep(kosm_host_pipeline_test_large_ms * 1000u);
          NSError *e = nil;
          id<MTLComputePipelineState> s = [p->compiler newComputePipelineStateWithDescriptor:d
                                                                         compilerTaskOptions:copy_options(p)
                                                                                       error:&e];
-         os_unfair_lock_lock(&pl->raise_lock);
+         os_unfair_lock_lock(&p->large_lock);
          pl->building = false;
          if (pl->raised)
             pthread_override_qos_class_end_np(pl->raised);
          pl->raised = NULL;
-         os_unfair_lock_unlock(&pl->raise_lock);
+         os_unfair_lock_unlock(&p->large_lock);
          if (!compiled(p, pl, s != nil, e, false))
             pipeline_ended(pl, s, e, "compute", d);
       }
    });
+   return true;
 }
