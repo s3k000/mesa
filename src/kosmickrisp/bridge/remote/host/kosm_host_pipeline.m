@@ -1899,6 +1899,17 @@ kosm_host_pipeline_ready(const struct kosm_host_pipeline *pl)
    return atomic_load_explicit(&pl->state, memory_order_acquire) != PL_QUEUED;
 }
 
+void
+kosm_host_pipeline_when_ended(struct kosm_host_pipeline *pl, void (*ended)(void *user, bool built),
+                              void *user)
+{
+   kosm_host_pipeline_retain(pl);
+   dispatch_group_notify(pl->done, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      ended(user, atomic_load_explicit(&pl->state, memory_order_acquire) == PL_BUILT);
+      kosm_host_pipeline_release(pl);
+   });
+}
+
 void *
 kosm_host_pipeline_get(struct kosm_host_pipeline *pl)
 {

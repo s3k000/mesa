@@ -239,6 +239,7 @@ struct kh_obj {
    _Atomic uint32_t async_refs;       /* 0 for sync objects; >= 1 for library/fn/pipeline */
    void *mtl;                         /* retained Metal object, or NULL */
    struct kosm_host_pipeline *pl;      /* pipelines */
+   struct kh_tell *tell;              /* compute pipelines with KOSM_CP_TELL, set before anyone sees them */
    uint32_t fn_type;                  /* functions: KH_FN_*, 0 with no library */
    /* textures */
    uint32_t width, height, depth, layers;
@@ -834,7 +835,7 @@ void kh_pipe_async_stop(struct kosm_host *h);
 void kh_ctx_compile_wake(struct kh_ctx *c);
 uint64_t kh_pipe_job_pos(const struct kh_pipe_job *j);
 bool kh_obj_wait_slow(struct kh_ctx *c, struct kh_obj *o);
-extern uint32_t kh_pipe_async_test_hold_ms;
+extern _Atomic uint32_t kh_pipe_async_test_hold_ms;
 /* The bytes of libraries that wait for the pipeline workers, each a copy of up
  * to 256 MiB: at most this many over all contexts, and always one library. A
  * guest writes the few words of a CREATE_LIBRARY far faster than Metal takes

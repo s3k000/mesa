@@ -1610,6 +1610,17 @@ value slot is written only after its object exists).
   its build; it holds that command buffer and the queue's later commits, never the ring thread,
   never another context. There is no watchdog on the hold itself (the PVG path's 10 s limit does not
   apply); only an exported fence that the hold keeps unsignalled for 30 s ends the context (§7).
+- **Told when built** (`KOSM_FEATURE2_PIPELINE_READY`, bit 3 of `caps.features2`; bit 2 is reserved). A
+  command stream that names an unfinished pipeline stands still, so a guest that can do without
+  it for a while wants to know. `CREATE_COMPUTE_PIPELINE` with `arg` 1 (`KOSM_CP_TELL`) is
+  `kosm_create_compute_pipeline_tell`: two words longer, a `serial` that is not 0 and a `pad` that is.
+  When the build has ended, found in the archive or not, the helper writes the value slot at the
+  pipeline's id: `value` 1 and `status` 0, or if Metal refused it `value` 0 and `status`
+  `KOSM_ERR_METAL`; then `serial`, with release, and bumps `values_seq`. From then on an encode
+  thread that takes the pipeline does not wait. After the `DESTROY` of the id nothing is written:
+  the id may be a texture's by then, whose resource id lies in that slot. With `arg` 0 the record is
+  the short one and nothing is written. `arg` 2 is reserved for a build that nobody waits for soon;
+  the helper refuses it.
 - **Failed:** a pipeline or library Metal refuses is logged, its draws are skipped, `refusals` is
   counted; the context stays `OK` (Vulkan has no way back to a create call that returned).
   When one shader crashes Metal's compiler service, the builds beside it fail too and Metal keeps

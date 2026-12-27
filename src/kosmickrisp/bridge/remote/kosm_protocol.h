@@ -411,6 +411,8 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * functions may run ray queries. Without it only kernels may. Only together
  * with KOSM_FEATURE_RAY_QUERY or KOSM_FEATURE2_RT_V2. */
 #define KOSM_FEATURE2_RT_RENDER        (1u << 1)
+/* CREATE_COMPUTE_PIPELINE with KOSM_CP_TELL */
+#define KOSM_FEATURE2_PIPELINE_READY   (1u << 3)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */

@@ -48,6 +48,8 @@
  *        kosm_host_fuzz heaps                         buffers in a heap with every option
  *        kosm_host_fuzz waits                         a commit is complete before a later wait is over
  *        kosm_host_fuzz crashes                       pipelines beside one that crashes Metal's compiler
+ *        kosm_host_fuzz ready                         the word that a pipeline's build has ended, also
+ *                                                     when its id is another object's by then (no GPU work)
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
  *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
@@ -2751,6 +2753,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 
 #include "kosm_host_multi_tests.h"
 #include "kosm_host_crash_tests.h"
+#include "kosm_host_ready_tests.h"
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
@@ -3790,6 +3793,8 @@ main(int argc, char **argv)
       return test_pipeline_quit();
    if (!strcmp(argv[1], "pipeline-formats"))
       return test_pipeline_formats();
+   if (!strcmp(argv[1], "ready"))
+      return test_ready();
    if (!strcmp(argv[1], "crashes"))
       return test_crashes();
    if (!strcmp(argv[1], "pipe-async"))
