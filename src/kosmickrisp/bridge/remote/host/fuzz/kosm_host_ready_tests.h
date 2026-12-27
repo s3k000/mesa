@@ -96,6 +96,29 @@ ry_refused(const char *what, uint32_t words, uint32_t arg, uint32_t id, uint32_t
    ctx_close_at(RY_CTX, ry_serial);
 }
 
+/* A function that makes the context be refused, found out only after the pipeline was asked for. */
+static void
+ry_bad_function(const char *what, const char *name)
+{
+   const uint32_t open = ++ry_serial;
+   struct kh_ctx *c = ctx_open_at(RY_CTX, RY_GPA, open, 256u << 10);
+   char text[200];
+   snprintf(text, sizeof(text), "#include <metal_stdlib>\nusing namespace metal;\n"
+            "vertex float4 vs(uint i [[vertex_id]]) { return float4(i, %u, 0, 1); }\n", open);
+   kh_pipe_async_test_hold_ms = 100;
+   pipe_submit_msl(RY_CTX, 4096, 100, 101, name, text);
+   ry_ask(270, 101);
+   WAIT("the refusal", ctx_dead(c));
+   WAIT("the end of its jobs", !atomic_load(&c->pending_compiles));
+   kh_pipe_async_test_hold_ms = 0;
+   usleep(50000);
+   const struct kosm_value_slot *s = ry_slot(c, 270);
+   if (s->serial || s->value || s->status)
+      fail("ready: a refused context got an answer");
+   printf("ready: %s: refused, and no answer\n", what);
+   ctx_close_at(RY_CTX, open);
+}
+
 /* All ways there are for ids to change hands while builds end. */
 static void
 ry_storm(struct kh_ctx *c, uint32_t rounds)
@@ -238,6 +261,9 @@ test_ready(void)
    ry_refused("the short record", words - 2, KOSM_CP_TELL, 250, 1, 0);
    ry_refused("the long record without the asking", words, 0, 250, 1, 0);
    ry_refused("another arg", words - 2, 2, 250, 1, 0);
+
+   ry_bad_function("a function that is not there", "nothing");
+   ry_bad_function("a function that is no kernel", "vs");
 
    /* the helper ends while one is built */
    c = ctx_open_at(RY_CTX, RY_GPA, ++ry_serial, 256u << 10);

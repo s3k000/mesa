@@ -416,12 +416,11 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
       kh_x_pool_drain(&pool);
       atomic_fetch_add_explicit(&h->pipe_async->pso_jobs, 1, memory_order_relaxed);
       pipe_finish_obj(c, o, KH_OBJ_READY);
+      tell_when_ended(o); /* a job that FAILED has a context that ended, which gets no answer */
       break;
    }
    }
 
-   if (j->kind == KH_PIPE_JOB_COMPUTE_PIPELINE)
-      tell_when_ended(o);
    pipe_job_unlink_consume(c, j);
 
    void *pool = kh_x_pool_push();

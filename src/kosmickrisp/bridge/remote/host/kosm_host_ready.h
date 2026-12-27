@@ -77,15 +77,12 @@ tell_ended(void *user, bool built)
    tell_unref(t);
 }
 
-/* The caller holds o, which has its pipeline and is READY, or will never have one. */
+/* The caller holds o, which has its pipeline and is READY. */
 static void
 tell_when_ended(struct kh_obj *o)
 {
    if (!o->tell)
       return;
    atomic_fetch_add_explicit(&o->tell->refs, 1, memory_order_relaxed);
-   if (o->pl)
-      kosm_host_pipeline_when_ended(o->pl, tell_ended, o->tell);
-   else
-      tell_ended(o->tell, false);
+   kosm_host_pipeline_when_ended(o->pl, tell_ended, o->tell);
 }
