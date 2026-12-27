@@ -2775,42 +2775,23 @@ small_draw_indices(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    return true;
 }
 
-static bool
-unroll_and_profile(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
-                   enum kk_unroll_reason reason)
+/* Why a draw ended the render pass. That happens before its first compute work,
+ * while data is still as the program gave it. */
+static void
+profile_draw_cut(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
+                 enum kk_unroll_reason reason, uint64_t cuts)
 {
    const bool indexed = data->indexed;
    const bool direct = !indexed && !data->indirect;
-   if (!cmd->profile && (!cmd->small_draw_limit || !direct))
-      return kk_unroll_geometry(cmd, data);
-
    const bool multi = direct && data->draw_count > 1;
-   const unsigned limit = multi && !cmd->multi_draws ? 0 : cmd->small_draw_limit;
-
-   /* Only the profiler needs the exact size of a rejected single draw. */
-   const unsigned scan_limit = cmd->profile && !multi ? UINT32_MAX : limit;
-   const unsigned longest =
-      scan_limit ? direct_triangle_vertices(data, reason, scan_limit) : 0;
-   if (longest && longest <= limit) {
-      bool ok = small_draw_indices(cmd, data, longest);
-      if (ok && cmd->profile)
-         cmd->profile->counts.fast_draws += data->draw_count;
-      return ok;
-   }
-   if (!cmd->profile)
-      return kk_unroll_geometry(cmd, data);
-
-   /* Snapshot the input flags before unrolling mutates the draw. */
    const bool u8 = data->index_buffer_el_size_B == sizeof(uint8_t);
    const bool line = direct && (data->prim == MESA_PRIM_LINES ||
                                 data->prim == MESA_PRIM_LINE_STRIP);
-   const unsigned n = multi ? 0 : longest;
+   const unsigned n =
+      multi ? 0 : direct_triangle_vertices(data, reason, UINT32_MAX);
    const bool small = n && n <= 16;
    const bool strip4 = n == 4 && data->prim == MESA_PRIM_TRIANGLE_STRIP;
    struct kk_pass_counts *c = &cmd->profile->counts;
-   const uint64_t before = c->split_compute;
-   bool ok = kk_unroll_geometry(cmd, data);
-   const uint64_t cuts = c->split_compute - before;
    switch (reason) {
    case KK_UNROLL_FAN:
       c->fan += cuts;
@@ -2838,7 +2819,15 @@ unroll_and_profile(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
       else
          c->promote_u16 += cuts;
       break;
-   case KK_UNROLL_ROBUST: c->robust += cuts; break;
+   case KK_UNROLL_ROBUST:
+      c->robust += cuts;
+      if (data->index_buffer.addr == 0u || data->index_buffer.range == 0u)
+         c->robust_null += cuts;
+      else if (data->indirect)
+         c->robust_indirect += cuts;
+      else
+         c->robust_over += cuts;
+      break;
    case KK_UNROLL_RESTART: c->restart += cuts; break;
    case KK_UNROLL_FLAT:
       c->flat += cuts;
@@ -2864,9 +2853,33 @@ unroll_and_profile(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
          c->flat_strip4 += cuts;
       break;
    case KK_UNROLL_NONE:
-      assert(!"expected an unroll reason");
+      if (cmd->state.shaders[MESA_SHADER_TESS_EVAL])
+         c->tess += cuts;
+      else if (kk_gs_info(cmd))
+         c->gs_prerast += cuts;
+      else
+         c->adjacency += cuts;
       break;
    }
+}
+
+static bool
+unroll_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+            enum kk_unroll_reason reason)
+{
+   const bool direct = !data->indexed && !data->indirect;
+   if (!cmd->small_draw_limit || !direct ||
+       (data->draw_count > 1 && !cmd->multi_draws))
+      return kk_unroll_geometry(cmd, data);
+
+   const unsigned longest =
+      direct_triangle_vertices(data, reason, cmd->small_draw_limit);
+   if (!longest)
+      return kk_unroll_geometry(cmd, data);
+
+   bool ok = small_draw_indices(cmd, data, longest);
+   if (ok && cmd->profile)
+      cmd->profile->counts.fast_draws += data->draw_count;
    return ok;
 }
 
@@ -3454,6 +3467,8 @@ kk_try_kosm_multi_indirect(struct kk_cmd_buffer *cmd,
                                  data->draw_count)) {
       if (!kosm_multi_draw_needs_split(enc, data->draw_count))
          return false;
+      if (cmd->profile)
+         cmd->profile->counts.long_multi++;
       cs_suspend_render(cmd);
       kk_flush_gfx_state(cmd);
       enc = cs_get_render(cmd);
@@ -3496,8 +3511,12 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
 
    /* Convert to indirect and process predicates. Skip draw if we fail. */
    bool draw_was_predicated = data->predicate_count > 0;
+   uint64_t cuts = cmd->profile ? cmd->profile->counts.split_compute : 0;
    if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
       return;
+   if (cmd->profile)
+      cmd->profile->counts.predicate +=
+         cmd->profile->counts.split_compute - cuts;
    /* Any predicate that ran here ended the render encoder. One still open
     * means Kosmodrom ran them all before the pass, in a block that makes
     * their output visible to it: no barrier and no cut for them below. */
@@ -3523,7 +3542,11 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
        * the emulated dependency chains here. */
 
       /* Make sure we have interrupted the render pass. */
+      cuts = cmd->profile ? cmd->profile->counts.split_compute : 0;
       struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+      if (cmd->profile)
+         profile_draw_cut(cmd, data, reason,
+                          cmd->profile->counts.split_compute - cuts);
 
       enum mtl_stages stages =
          MTL_STAGE_VERTEX |
@@ -3542,7 +3565,7 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    }
 
    /* Unroll geometry. Skip draw if we fail. */
-   if (draw_requires_unroll && !unroll_and_profile(cmd, data, reason))
+   if (draw_requires_unroll && !unroll_draw(cmd, data, reason))
       return;
 
    /* A GS reads primitives with adjacency itself. The one made to capture
@@ -3551,7 +3574,7 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    bool adjacency = (!geom || kk_gs_is_passthrough(cmd)) && !tess &&
                     mesa_prim_has_adjacency(data->prim);
    if (adjacency && geom && requires_unroll_restart(cmd, data) &&
-       !unroll_and_profile(cmd, data, KK_UNROLL_RESTART))
+       !unroll_draw(cmd, data, KK_UNROLL_RESTART))
       return;
 
    if (adjacency && !kk_unroll_adjacency(cmd, data))

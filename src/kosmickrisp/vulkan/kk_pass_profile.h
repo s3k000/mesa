@@ -16,7 +16,9 @@
    X(fan_32) X(fan_64) X(fan_128) X(fan_256) X(fan_over)                       \
    X(flat_32) X(flat_64) X(flat_128) X(flat_256) X(flat_over)                  \
    X(tess) X(gs_prerast)                                                       \
-   X(flat_line) X(flat_indexed) X(fast_draws) X(table_bytes)
+   X(flat_line) X(flat_indexed) X(fast_draws) X(table_bytes)                   \
+   X(robust_null) X(robust_indirect) X(robust_over) X(adjacency) X(predicate)  \
+   X(long_multi) X(split_texels)
 
 #define KK_PASS_BOUNDARIES(X)                                                  \
    X(possible) X(cut_barrier) X(cut_compute) X(cut_other) X(cut_target)        \

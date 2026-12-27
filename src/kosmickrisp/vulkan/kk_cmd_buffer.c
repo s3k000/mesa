@@ -711,6 +711,23 @@ cs_get_render(struct kk_cmd_buffer *cmd)
    return cmd->metal.render;
 }
 
+/* A pass is cut in two. split_texels: how many texels of its attachments are
+ * stored for that and loaded again, each at most once for every sample. */
+static void
+profile_split(struct kk_cmd_buffer *cmd)
+{
+   const struct kk_rendering_state *r = &cmd->state.gfx.render;
+   struct kk_pass_counts *c = &cmd->profile->counts;
+   uint64_t attachments = r->depth_att.iview || r->stencil_att.iview;
+   for (uint32_t i = 0; i < r->color_att_count; i++)
+      attachments += r->color_att[i].iview != NULL;
+   const uint64_t layers =
+      r->view_mask ? util_bitcount(r->view_mask) : MAX2(r->layer_count, 1u);
+   c->split_compute++;
+   c->split_texels += attachments * layers * MAX2(r->samples, 1u) *
+                      r->area.extent.width * r->area.extent.height;
+}
+
 void
 cs_suspend_render(struct kk_cmd_buffer *cmd)
 {
@@ -721,7 +738,7 @@ cs_suspend_render(struct kk_cmd_buffer *cmd)
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
       if (cmd->profile)
-         cmd->profile->counts.split_compute++;
+         profile_split(cmd);
       kk_apply_attachment_store_ops(cmd, true);
       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
                                MTL_STAGE_FRAGMENT,
