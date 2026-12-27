@@ -246,3 +246,41 @@ test_ready(void)
    puts("PASS ready");
    return 0;
 }
+
+/* The word of a finished build is on its way, up to the interrupt, when the host stops and a commit
+ * never ends: such a context is kept as it is, but nothing of it may use the host any more. */
+static _Atomic int ry_in_irq;          /* 1 inside, 2 left */
+static _Atomic bool ry_stopped, ry_late;
+
+static void
+ry_slow_irq(void *user)
+{
+   int before = 0;
+   if (!atomic_compare_exchange_strong(&ry_in_irq, &before, 1))
+      return;
+   for (uint32_t i = 0; i < 50 && !atomic_load(&ry_stopped); i++)
+      usleep(100000);
+   atomic_store(&ry_late, atomic_load(&ry_stopped));
+   atomic_store(&ry_in_irq, 2);
+}
+
+static int
+test_ready_stop(void)
+{
+   start_helper(false);
+   struct kh_ctx *c = ctx_open_at(RY_CTX, RY_GPA, ++ry_serial, 256u << 10);
+   ry_slow(c, 280, 150, 200);
+   c->q[0].handed++; /* the commit that never ends */
+   H->cfg.raise_irq = ry_slow_irq;
+   atomic_store((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED);
+   atomic_store((_Atomic uint32_t *)&kb->ctx_wait[RY_CTX], KOSM_WAIT_VALUE);
+   WAIT("the word's interrupt", atomic_load(&ry_in_irq));
+   kosm_host_stop(H);
+   atomic_store(&ry_stopped, true);
+   while (atomic_load(&ry_in_irq) != 2)
+      usleep(1000);
+   if (atomic_load(&ry_late))
+      fail("ready-stop: the host was gone while a pipeline's word still used it");
+   puts("PASS ready-stop");
+   return 0;
+}

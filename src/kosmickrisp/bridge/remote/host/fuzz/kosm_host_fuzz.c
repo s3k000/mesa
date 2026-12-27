@@ -50,6 +50,7 @@
  *        kosm_host_fuzz crashes                       pipelines beside one that crashes Metal's compiler
  *        kosm_host_fuzz ready                         the word that a pipeline's build has ended, also
  *                                                     when its id is another object's by then (no GPU work)
+ *        kosm_host_fuzz ready-stop                    the same when the host stops meanwhile
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
  *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
@@ -3795,6 +3796,8 @@ main(int argc, char **argv)
       return test_pipeline_formats();
    if (!strcmp(argv[1], "ready"))
       return test_ready();
+   if (!strcmp(argv[1], "ready-stop"))
+      return test_ready_stop();
    if (!strcmp(argv[1], "crashes"))
       return test_crashes();
    if (!strcmp(argv[1], "pipe-async"))

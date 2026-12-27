@@ -454,7 +454,7 @@ kh_obj_release(struct kh_obj *o)
    if (o->listener_ctx)
       kh_x_unlisten(o->listener_ctx);
    if (o->tell) {
-      tell_cut(o->tell);
+      kh_tell_cut(o->tell);
       tell_unref(o->tell);
    }
    if (o->pl)
@@ -2516,7 +2516,7 @@ destroy(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg)
       if (o->kind == KH_AS2)
          as2_destroy(c, o);
       if (o->tell)
-         tell_cut(o->tell);
+         kh_tell_cut(o->tell);
       kh_bury(c, o, NULL, 0);
    }
    return KOSM_ERR_NONE;
@@ -6868,8 +6868,12 @@ kh_ctx_release_all(struct kh_ctx *c)
    for (uint32_t p = 0; p < KH_PAGES; p++) {
       if (!c->pages[p])
          continue;
-      for (uint32_t i = 0; i < (1u << KH_PAGE_BITS); i++)
-         kh_obj_release(atomic_load(&c->pages[p][i]));
+      for (uint32_t i = 0; i < (1u << KH_PAGE_BITS); i++) {
+         struct kh_obj *o = atomic_load(&c->pages[p][i]);
+         if (o && o->tell) /* a job that hangs may hold the object for longer */
+            kh_tell_cut(o->tell);
+         kh_obj_release(o);
+      }
       free(c->pages[p]);
       c->pages[p] = NULL;
    }

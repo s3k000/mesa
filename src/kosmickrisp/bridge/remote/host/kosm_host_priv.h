@@ -855,6 +855,8 @@ kh_obj_wait(struct kh_ctx *c, struct kh_obj *o)
    return kh_obj_wait_slow(c, o);
 }
 void kh_obj_release(struct kh_obj *o);
+struct kh_tell;
+void kh_tell_cut(struct kh_tell *t); /* kosm_host_ready.h */
 void kh_region_release(struct kh_ctx *c, struct kh_region *r);
 void kh_ctx_release_all(struct kh_ctx *c);
 /* the fuzz harness's: encode commits, never commit them (default false) */

@@ -133,6 +133,8 @@ ctx_keep_all(struct kosm_host *h, struct kh_ctx *c)
             kh_x_unlisten(o->listener_ctx);
             o->listener_ctx = NULL;
          }
+         if (o && o->tell) /* a grave's was cut at its DESTROY */
+            kh_tell_cut(o->tell);
       }
    for (struct kh_grave *g = c->graves; g; g = g->next)
       if (g->obj && g->obj->listener_ctx) {

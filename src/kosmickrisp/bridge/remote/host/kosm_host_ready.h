@@ -41,9 +41,10 @@ tell_unref(struct kh_tell *t)
    free(t);
 }
 
-/* From now on nothing is written: the id is free, or the context goes. */
-static void
-tell_cut(struct kh_tell *t)
+/* From now on nothing is written: the id is free, or the context goes. Waits for a word that is
+ * on its way, up to its interrupt: after this neither the context nor the host is used. */
+void
+kh_tell_cut(struct kh_tell *t)
 {
    pthread_mutex_lock(&t->lock);
    t->c = NULL;
