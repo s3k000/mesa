@@ -15,6 +15,7 @@
 
 #include "util/hash_table.h"
 #include "util/log.h"
+#include "util/os_time.h"
 #include "util/rb_tree.h"
 #include "util/set.h"
 #include "util/simple_mtx.h"
@@ -71,6 +72,15 @@ struct kk_rt_tables {
    struct hash_table_u64 *records;  /* IDs by the address a copy wrote them to */
    struct util_dynarray gone;       /* uint64_t, for follow_copy */
    uint32_t launches, by_record, by_submit, by_copy, by_none;
+   struct hash_table_u64 *pipelines; /* struct kk_rt_noted, by their cookies */
+   uint32_t new_parts; /* since the last pipeline, and when the first came */
+   int64_t first_part;
+};
+
+struct kk_rt_noted {
+   uint32_t cookie, stages;
+   int64_t made;
+   bool launched;
 };
 
 void
@@ -86,13 +96,16 @@ kk_rt_tables_init(struct kk_device *dev)
    t->shaders = _mesa_pointer_set_create(NULL);
    t->raygens = _mesa_pointer_set_create(NULL);
    t->records = _mesa_hash_table_u64_create(NULL);
-   if (!t->shaders || !t->raygens || !t->records || kk_alloc_bo(dev, &dev->vk.base,
+   t->pipelines = _mesa_hash_table_u64_create(NULL);
+   if (!t->shaders || !t->raygens || !t->records || !t->pipelines || kk_alloc_bo(dev, &dev->vk.base,
                                   KK_RT_LAUNCH_SLOTS * sizeof(uint32_t), 256,
                                   &t->found) != VK_SUCCESS) {
       _mesa_set_destroy(t->shaders, NULL);
       _mesa_set_destroy(t->raygens, NULL);
       if (t->records)
          _mesa_hash_table_u64_destroy(t->records);
+      if (t->pipelines)
+         _mesa_hash_table_u64_destroy(t->pipelines);
       free(t);
       return;
    }
@@ -122,6 +135,14 @@ kk_rt_tables_finish(struct kk_device *dev)
    kk_rt_tables_report(dev);
    if (t->launches)
       print_totals(t);
+   hash_table_u64_foreach(t->pipelines, e) {
+      struct kk_rt_noted *noted = e.data;
+      if (!noted->launched)
+         mesa_logi("kk: ray tracing pipeline %u of %u stages was never launched",
+                   noted->cookie, noted->stages);
+      free(noted);
+   }
+   _mesa_hash_table_u64_destroy(t->pipelines);
    dev->rt.tables = NULL;
    kk_destroy_bo(dev, t->found);
    _mesa_set_destroy(t->shaders, NULL);
@@ -239,6 +260,41 @@ kk_rt_tables_note_copy(struct kk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
    util_dynarray_append(&cmd->rt_copies, copy);
 }
 
+static uint32_t
+ms(int64_t ns)
+{
+   return ns > 0 ? (uint32_t)(ns / 1000000) : 0;
+}
+
+void
+kk_rt_tables_note_pipeline(struct kk_device *dev,
+                           const struct kk_rt_pipeline *pipeline, int64_t began)
+{
+   struct kk_rt_tables *t = dev->rt.tables;
+   if (!t)
+      return;
+   const int64_t now = os_time_get_nano();
+   simple_mtx_lock(&t->lock);
+   if (pipeline->is_library) {
+      if (!t->new_parts++)
+         t->first_part = began;
+      simple_mtx_unlock(&t->lock);
+      return;
+   }
+   struct kk_rt_noted *noted = calloc(1, sizeof(*noted));
+   if (noted) {
+      *noted = (struct kk_rt_noted){pipeline->pipeline_cookie,
+                                    pipeline->stage_count, now, false};
+      _mesa_hash_table_u64_insert(t->pipelines, noted->cookie, noted);
+   }
+   mesa_logi("kk: ray tracing pipeline %u of %u stages made in %u ms, %u new "
+             "parts since the last one, the first %u ms before it",
+             pipeline->pipeline_cookie, pipeline->stage_count, ms(now - began),
+             t->new_parts, t->new_parts ? ms(began - t->first_part) : 0);
+   t->new_parts = 0;
+   simple_mtx_unlock(&t->lock);
+}
+
 uint64_t
 kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
                          const struct kk_rt_pipeline *pipeline, uint64_t record)
@@ -253,6 +309,15 @@ kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
       .copies = util_dynarray_num_elements(&cmd->rt_copies, struct kk_rt_copy),
    };
    simple_mtx_lock(&t->lock);
+   struct kk_rt_noted *noted =
+      _mesa_hash_table_u64_search(t->pipelines, pipeline->pipeline_cookie);
+   if (noted && !noted->launched) {
+      noted->launched = true;
+      mesa_logi("kk: ray tracing pipeline %u of %u stages: first launch "
+                "recorded %u ms after it was made",
+                noted->cookie, noted->stages,
+                ms(os_time_get_nano() - noted->made));
+   }
    launch.serial = t->next++;
    launch.recorded = look_at(t, record);
    simple_mtx_unlock(&t->lock);

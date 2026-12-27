@@ -26,6 +26,7 @@
 #include "util/hash_table.h"
 #include "util/log.h"
 #include "util/mesa-blake3.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 
@@ -562,6 +563,7 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
       return VK_PIPELINE_COMPILE_REQUIRED;
    }
 
+   const int64_t began = os_time_get_nano();
    struct kk_rt_pipeline *pipeline = vk_pipeline_zalloc(
       &dev->vk, &kk_rt_pipeline_ops, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
       flags, pAllocator, sizeof(*pipeline));
@@ -676,6 +678,7 @@ made:
       }
    }
 
+   kk_rt_tables_note_pipeline(dev, pipeline, began);
    *out_pipeline = kk_rt_pipeline_to_handle(pipeline);
    return VK_SUCCESS;
 

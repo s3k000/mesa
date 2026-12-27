@@ -15,6 +15,8 @@
 
 #include "kk_private.h"
 
+#include <stdint.h>
+
 struct kk_buffer;
 struct kk_cmd_buffer;
 struct kk_device;
@@ -28,6 +30,12 @@ void kk_rt_tables_finish(struct kk_device *dev);
 void kk_rt_tables_note_buffer(struct kk_device *dev, struct kk_buffer *buffer);
 void kk_rt_tables_forget_buffer(struct kk_device *dev, struct kk_buffer *buffer);
 
+/* A pipeline, or a part of later ones, that has been made since `began` (in ns).
+ * Says when each pipeline was made and when its first launch is recorded: an
+ * engine may hand over the parts long before, and never launch a pipeline. */
+void kk_rt_tables_note_pipeline(struct kk_device *dev,
+                                const struct kk_rt_pipeline *pipeline,
+                                int64_t began);
 /* The ID of a ray generation shader in some pipeline */
 void kk_rt_tables_note_raygen(struct kk_device *dev, uint32_t id);
 void kk_rt_tables_note_copy(struct kk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
