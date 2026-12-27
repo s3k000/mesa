@@ -28,7 +28,7 @@ kk_tiled_offer(struct kk_physical_device *pdev, struct vk_features *features,
    features->sparseResidencyBuffer = true;
    features->sparseResidencyImage2D = true;
    features->sparseResidencyAliased = true;
-   features->shaderResourceResidency = true;
+   features->shaderResourceResidency = KK_AIR; /* nir_to_msl.c has no residency codes */
    properties->sparseAddressSpaceSize = (uint64_t)KOSM_MAX_CONTEXT_TILES * KK_TILE_B;
    /* The helper offers tiles only in these shapes (kh_x_tiles_supported). */
    properties->sparseResidencyStandard2DBlockShape = true;
