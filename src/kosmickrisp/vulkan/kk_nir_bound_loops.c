@@ -9,8 +9,9 @@
 #include "compiler/nir/nir_loop_analyze.h"
 #include "util/u_dynarray.h"
 
-/* A loop that is known to run at most so often, and has none in it, is counted
- * as a whole in front of it. */
+/* A loop that is known to run exactly so often, or less than that when it is left
+ * early, and has none in it, is counted as a whole in front of it. Where only a
+ * limit is known, as in min(count, 1000), the rounds may be none at all. */
 #define COUNTED_AT_ONCE 1024u
 
 struct found_loop {
@@ -48,7 +49,8 @@ kk_nir_bound_loops(nir_function_impl *impl, nir_variable *steps,
       if (!loop)
          continue;
       const nir_loop_info *info = loop->info;
-      const bool known = info && !info->complex_loop && info->max_trip_count &&
+      const bool known = info && !info->complex_loop &&
+                         info->exact_trip_count_known && info->max_trip_count &&
                          info->max_trip_count <= COUNTED_AT_ONCE &&
                          !holds_a_loop(loop);
       struct found_loop found = {loop, known ? info->max_trip_count : 0u};
