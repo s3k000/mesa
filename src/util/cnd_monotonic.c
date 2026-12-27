@@ -118,9 +118,15 @@ u_cnd_monotonic_timedwait(struct u_cnd_monotonic *cond, mtx_t *mtx,
 #ifdef _WIN32
    const uint64_t future = (abs_time->tv_sec * 1000) + (abs_time->tv_nsec / 1000000);
    const uint64_t now = os_time_get_nano() / 1000000;
-   const DWORD timeout = (future > now) ? (DWORD)(future - now) : 0;
+   const uint64_t left = future > now ? future - now : 0;
+   /* Windows counts in 32 bits. What does not fit ends as one of the wakeups
+    * without a cause that callers have to expect anyway. */
+   const DWORD longest = INFINITE / 2;
+   const DWORD timeout = left < longest ? (DWORD)left : longest;
    if (SleepConditionVariableCS((PCONDITION_VARIABLE)cond,
                                 (PCRITICAL_SECTION)mtx, timeout))
+      return thrd_success;
+   if (left > longest && GetLastError() == ERROR_TIMEOUT)
       return thrd_success;
    return (GetLastError() == ERROR_TIMEOUT) ? thrd_timedout : thrd_error;
 #else
