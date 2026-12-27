@@ -622,12 +622,13 @@ get_storage_image_view_desc(
       if (kk_image_view_is_2d_slice(view))
          desc.slice_plus_one = view->vk.storage.z_slice_offset + 1;
 #if KK_SPARSE_R64
-      if (view->vk.image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
+      const struct kk_image *image = container_of(view->vk.image, struct kk_image, vk);
+      /* A sparse image on tiled resources has no buffer behind it. */
+      if (image->sparse_buffer) {
          VkExtent3D e = view->vk.extent;
          desc.slice_plus_one = view->vk.image->image_type == VK_IMAGE_TYPE_3D
             ? view->vk.storage.z_slice_count : view->vk.layer_count;
          desc.sparse_extent = e.width | (e.height << 16);
-         const struct kk_image *image = container_of(view->vk.image, struct kk_image, vk);
          desc.sparse.page_map = kosm_sparse_page_map(image->sparse_buffer);
          desc.sparse.resource_base = image->planes[0].addr;
          if (view->vk.base_mip_level < image->sparse_tail_lod)
