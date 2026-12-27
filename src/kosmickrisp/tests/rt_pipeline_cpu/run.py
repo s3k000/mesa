@@ -69,7 +69,7 @@ def endless(form, what, stages):
     """A program that never ends: every thread is cut off at the bound and says so, and no shader goes on behind it."""
     try:
         o, inl = build(stages, form, drv, 'new')
-        if inl != ('inlined' in form): raise RuntimeError('not the form that was asked for')
+        if inl != (form in ('default', 'split inlined')): raise RuntimeError('not the form that was asked for')
         r = run([o + '/run', o + '/handles', '8', '4', AHEAD, '1000000'], env=dict(os.environ, STEPS='4096'), timeout=50); t = r.stdout
         ok = r.returncode == 0 and 'report 1' in t and len(re.findall(r'\b(?:[12]?\d|3[01]):00000005', t)) == 32 and '00000006' not in t
         t0 = time.time(); r = run([o + '/run', o + '/handles', '1', '1', AHEAD, '1000000000'], env=dict(os.environ, STEPS=str(bound)), timeout=50); full = r.returncode == 0 and 'report 1' in r.stdout
@@ -77,7 +77,8 @@ def endless(form, what, stages):
     except Exception as e: return 1, f'FAIL {what} that never ends, {form}: ' + str(e)[-400:]
 ENDLESS = [x for x in [('stack', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit'), ('split stack', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit'),
  ('split inlined', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit'), ('split inlined', 'a loop without a trace', 'spin.rgen sky.rmiss hit.rchit'),
- ('split inlined', 'a loop in a hit shader', 'once.rgen sky.rmiss spin.rchit')] if x[0] in FORMS]
+ ('split inlined', 'a loop in a hit shader', 'once.rgen sky.rmiss spin.rchit'), ('default', 'a loop of traces', 'endless.rgen sky.rmiss hit.rchit'),
+ ('default', 'a loop without a trace', 'spin.rgen sky.rmiss hit.rchit'), ('default', 'a loop in a hit shader', 'once.rgen sky.rmiss spin.rchit')] if x[0] in FORMS]
 def order(driver, name):
     st = 'plain.rgen sky.rmiss sky2.rmiss hit.rchit +skip.rahit hit2.rchit more.rchit +stop.rahit leaf.rcall nest.rcall'.split(); units = []
     for s in st:

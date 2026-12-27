@@ -84,7 +84,7 @@ known_shader_equal(const void *a, const void *b)
 }
 
 /* The word that a launch sets when it reaches its bound, made with the first
- * pipeline on the stack. Without memory there is none, and no report. */
+ * pipeline. Without memory there is none, and no report. */
 void
 kk_rt_make_report(struct kk_device *dev)
 {
@@ -660,8 +660,7 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
       if (result != VK_SUCCESS)
          goto fail;
 
-      if (!pipeline->inline_calls)
-         kk_rt_make_report(dev);
+      kk_rt_make_report(dev);
       result = kk_compile_nir_compute_pso(dev, uber, true, false,
                                           &pipeline->uber_pso);
       if (result != VK_SUCCESS)

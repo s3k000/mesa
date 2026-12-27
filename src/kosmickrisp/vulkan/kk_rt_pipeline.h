@@ -137,9 +137,9 @@ static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
  * program's work on real hardware. An invocation that reaches the bound ends
  * where it is, and so does its thread, with what it had left of the launch.
  *
- * An inlined kernel of a split pipeline counts the rounds of all loops of its
- * shaders instead (kk_nir_bound_loops). It has no others but the traversal's,
- * which ends with the ray's candidates. */
+ * An inlined kernel counts the rounds of all loops of its shaders instead
+ * (kk_nir_bound_loops). It has no others but the traversal's, which ends with
+ * the ray's candidates. */
 #define KK_RT_MAX_STEPS (1u << 24)
 
 /* What a shader may lead to */
@@ -282,7 +282,7 @@ void kk_rt_device_finish(struct kk_device *dev);
 /* The words at report_addr: a launch reached its bound, that is logged */
 #define KK_RT_REPORT_BOUND  0u
 #define KK_RT_REPORT_LOGGED 1u
-/* Makes them, for pipelines with a stack */
+/* Makes them, with the first pipeline */
 void kk_rt_make_report(struct kk_device *dev);
 
 /* Logs once when a launch has reached its bound. For the program's threads: when
