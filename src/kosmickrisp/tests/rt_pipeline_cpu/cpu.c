@@ -3,6 +3,8 @@
 //
 // runs one launch of a kernel from tocpu.py on the CPU, thread after thread, with a small made-up scene for the ray query.
 // cpu HANDLES W H SCENE [LIMIT]    prints every output word, whether the kernel reported its bound, and OK or ENDLESS
+// GROUPS=N: so many threadgroups. The stack memory stays what one of them needs by the launch's stride: no thread may write behind it, and no two to
+// the same place.
 #include <math.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -87,9 +89,15 @@ int main(int c, char **v) {
    for (char *s = strtok(v[4], "/"); s && *s != '-'; s = strtok(NULL, "/")) { struct prim *r = &scene[nprims]; r->prim = nprims++; sscanf(s, "%f,%f,%f,%d,%d,%d,%d", &r->x0, &r->x1, &r->z, &r->box, &r->opaque, &r->geom, &r->inst); }
    if (getenv("DIRT")) noise = atoi(getenv("DIRT")); dirt(stack, sizeof stack);
    if (P->stride > 65536) { puts("stack"); return 2; }
-   for (uint32_t t = 0; t < P->workers; t++) { ticks = 0; memset(&q, 0, sizeof q);
+   const uint32_t groups = getenv("GROUPS") ? atoi(getenv("GROUPS")) : 1, bytes = 64 * P->stride;
+   static uint8_t was[sizeof stack]; static uint32_t owner[sizeof stack], users; memcpy(was, stack, sizeof stack);
+   for (uint32_t t = 0; t < 64 * groups; t++) { ticks = 0; memset(&q, 0, sizeof q);
       if (setjmp(end)) { bad++; if (bad < 4) printf("thread %u ENDLESS after %ld steps\n", t, ticks); }
-      else main_entrypoint((v3){t, 0, 0}, (v3){1, 1, 1}, root); }
+      else main_entrypoint((v3){t, 0, 0}, (v3){groups, 1, 1}, root);
+      if (!getenv("GROUPS")) continue;
+      int wrote = 0; for (uint32_t i = 0; i < sizeof stack; i++) if (stack[i] != was[i]) { was[i] = stack[i]; wrote = 1;
+         if (i >= bytes || (owner[i] && owner[i] != t + 1)) { printf("BAD stack: thread %u at %u, %u was there\n", t, i, owner[i]); return 3; } owner[i] = t + 1; }
+      users += wrote; }
    for (int i = 0; i < 4096; i++) if (out[i]) printf("%d:%08x%c", i, out[i], i % 8 == 7 ? '\n' : ' ');
    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) if (img[y][x][3]) printf("p%d,%d:%08x,%08x,%08x ", x, y, img[y][x][0], img[y][x][1], img[y][x][2]);
-   printf("\nreport %u\n%s\n", report[0], bad ? "ENDLESS" : "OK"); fprintf(stderr, "%ld ticks\n", total); return bad != 0; }
+   printf("\nreport %u\n%s\n", report[0], bad ? "ENDLESS" : "OK"); fprintf(stderr, "%ld ticks\n%u threads with a stack\n", total, users); return bad != 0; }

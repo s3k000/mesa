@@ -330,7 +330,7 @@ build_kernel(const struct kk_rt_split *split, uint32_t raygen,
       .max_recursion_depth = split->max_recursion_depth,
       .pipeline_cookie = split->cookie,
       .only_raygen = raygen,
-      .never_inline = true,
+      .never_inline = !raygen,
    };
    mtl_compute_pipeline_state *pso = NULL;
    uint32_t *now = malloc(sizeof(uint32_t) * MAX2(split->stage_count, 1u));

@@ -136,7 +136,10 @@ static_assert(sizeof(struct kk_rt_dispatch_params) == 192,
  * of a microsecond each, are the two seconds after which Windows ends a
  * program's work on real hardware. An invocation that reaches the bound ends
  * where it is, and so does its thread, with what it had left of the launch.
- * Pipelines without a stack have no such loop. */
+ *
+ * An inlined kernel of a split pipeline counts the rounds of all loops of its
+ * shaders instead (kk_nir_bound_loops). It has no others but the traversal's,
+ * which ends with the ray's candidates. */
 #define KK_RT_MAX_STEPS (1u << 24)
 
 /* What a shader may lead to */
@@ -156,6 +159,10 @@ bool kk_rt_stats(void);
 bool kk_rt_stats_gpu(void);
 /* KK_RT_MAX_STEPS or less */
 uint32_t kk_rt_max_steps(void);
+struct nir_function_impl;
+struct nir_variable;
+bool kk_nir_bound_loops(struct nir_function_impl *impl, struct nir_variable *steps,
+                        struct nir_variable *max_steps);
 
 /* How many kernels for one ray generation shader a launch may choose from. Only
  * those that are there cost it something. */
