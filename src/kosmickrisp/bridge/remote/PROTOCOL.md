@@ -1620,7 +1620,8 @@ value slot is written only after its object exists).
   pipeline's id: `value` 1 and `status` 0, or if Metal refused it `value` 0 and `status`
   `KOSM_ERR_METAL`; then `serial`, with release, and bumps `values_seq`. From then on an encode
   thread that takes the pipeline does not wait. After the `DESTROY` of the id nothing is written:
-  the id may be a texture's by then, whose resource id lies in that slot. With `arg` 0 the record is
+  the id may be a texture's by then, whose resource id lies in that slot. Until then the slot is the
+  pipeline's: a guest that names it for a size or a token as well gets one of the two or a mix. With `arg` 0 the record is
   the short one and nothing is written. `arg` 2 is reserved for a build that nobody waits for soon;
   the helper refuses it.
 - **Failed:** a pipeline or library Metal refuses is logged, its draws are skipped, `refusals` is

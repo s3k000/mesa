@@ -676,8 +676,9 @@ value_write(struct kh_ctx *c, uint32_t id, uint32_t serial, uint64_t value,
    /* id < values_count was checked by the caller */
    struct kosm_value_slot *s =
       (struct kosm_value_slot *)(c->block + c->values_offset) + id;
-   s->value = value;
-   s->status = status;
+   /* atomic, as a guest can have a pipeline's word written here at the same time (kosm_host_ready.h) */
+   atomic_store_explicit((_Atomic uint64_t *)&s->value, value, memory_order_relaxed);
+   atomic_store_explicit((_Atomic uint32_t *)&s->status, status, memory_order_relaxed);
    atomic_store_explicit((_Atomic uint32_t *)&s->serial, serial,
                          memory_order_release);
    atomic_fetch_add_explicit((_Atomic uint64_t *)&c->hdr->values_seq, 1,

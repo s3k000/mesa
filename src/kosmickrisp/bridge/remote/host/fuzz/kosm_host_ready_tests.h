@@ -79,6 +79,26 @@ ry_slow(struct kh_ctx *c, uint32_t id, uint32_t kernel, uint32_t ms)
    WAIT("a build", ctx_dead(c) || (kosm_host_pipelines_stats(H->pipelines, &s), s.queued > queued));
 }
 
+/* A guest that has two values written into one slot gets one of them or a mix, and harms nobody.
+ * For the thread sanitizer. */
+static void
+ry_one_slot(struct kh_ctx *c)
+{
+   for (uint32_t i = 0; i < 20; i++) {
+      ry_ask(300 + i, 101);
+      for (const uint64_t end = now_ns() + 4000000; now_ns() < end;) {
+         const struct kosm_query_geometry_sizes r = {
+            .hdr = KOSM_HDR(KOSM_OP_QUERY_AS_SIZES, KOSM_WORDS(r), KOSM_AS_TRIANGLES),
+            .slot = 300 + i, .serial = ++ry_serial, .count = 1};
+         rput(RY_CTX, &r, sizeof(r));
+         ctx_read(RY_CTX);
+      }
+   }
+   if (ctx_dead(c))
+      fail("ready: refused for a slot used twice");
+   puts("ready: one slot for two");
+}
+
 /* A record the helper must not take. */
 static void
 ry_refused(const char *what, uint32_t words, uint32_t arg, uint32_t id, uint32_t serial, uint32_t pad)
@@ -238,6 +258,7 @@ test_ready(void)
    }
    puts("ready: a late build leaves the id's next owner alone");
 
+   ry_one_slot(c);
    for (uint32_t k = 500; k < 516; k += 2)
       ry_kernel(k, "void");
    ry_storm(c, 1500);

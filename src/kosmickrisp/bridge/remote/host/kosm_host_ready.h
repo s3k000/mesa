@@ -63,8 +63,9 @@ tell_ended(void *user, bool built)
       const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
       if (!gone) {
          struct kosm_value_slot *s = (struct kosm_value_slot *)(c->block + c->values_offset) + t->id;
-         s->value = built;
-         s->status = built ? KOSM_ERR_NONE : KOSM_ERR_METAL;
+         atomic_store_explicit((_Atomic uint64_t *)&s->value, built, memory_order_relaxed);
+         atomic_store_explicit((_Atomic uint32_t *)&s->status, built ? KOSM_ERR_NONE : KOSM_ERR_METAL,
+                               memory_order_relaxed);
          atomic_store_explicit((_Atomic uint32_t *)&s->serial, t->serial, memory_order_release);
          atomic_fetch_add_explicit((_Atomic uint64_t *)&c->hdr->values_seq, 1, memory_order_release);
          atomic_fetch_add_explicit((_Atomic uint64_t *)&c->kctx->values_seq, 1, memory_order_release);
