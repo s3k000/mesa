@@ -58,7 +58,14 @@ DEBUG_GET_ONCE_BOOL_OPTION(rt_whole_early, "KK_KOSM_RT_WHOLE_EARLY", false)
 int
 kk_rt_split_mode(void)
 {
-   return (int)debug_get_option_rt_split();
+   const int mode = (int)debug_get_option_rt_split();
+   return mode == 5 ? KK_RT_SPLIT_RULE : mode;
+}
+
+bool
+kk_rt_split_rule_for_all(void)
+{
+   return debug_get_option_rt_split() == 5;
 }
 
 static uint32_t
@@ -170,7 +177,8 @@ kk_rt_split_wanted(struct kk_device *dev, const struct kk_rt_pipeline *pipeline)
          raygens++;
       }
    }
-   if ((kk_rt_split_mode() == 1 || kk_rt_split_mode() == KK_RT_SPLIT_RULE) &&
+   if ((kk_rt_split_mode() == 1 ||
+        (kk_rt_split_mode() == KK_RT_SPLIT_RULE && !kk_rt_split_rule_for_all())) &&
        (raygens < 2 || bytes < KK_RT_SPLIT_MIN_BYTES))
       return false;
    return raygens && !kk_rt_plans_inline(pipeline);

@@ -121,7 +121,7 @@ kk_rt_cut_place(struct kk_device *dev, mtl_command_queue *queue,
    } else if (!kk_rt_is_ready(split, pso)) {
 #if KK_REMOTE
       /* The GPU cannot be asked before somebody signals, maybe this thread. */
-      if (!kosm_queue_is_open(queue))
+      if (!kosm_queue_is_open(queue) && !kk_rt_split_rule_for_all())
          return tally(k, &k->unready, false);
 #endif
       const char *why;

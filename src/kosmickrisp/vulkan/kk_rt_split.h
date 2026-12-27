@@ -49,9 +49,13 @@ struct vk_pipeline_layout;
  * pipelines with a stack: 2 makes the first KK_RT_TRIES kernels and the one of
  * all at once, 3 never makes the one of all and cuts before every launch.
  * 4, for large pipelines: the rule above, also with a helper that does not say
- * when a kernel is ready. Work that names one waits for it there. */
+ * when a kernel is ready. Work that names one waits for it there.
+ * 5, for tests: 4 for all pipelines with a stack, and where the driver knows the
+ * shader it waits for its kernel and does not ask, so that each such launch goes
+ * the new way. kk_rt_split_mode says 4 then. */
 #define KK_RT_SPLIT_RULE 4
 int kk_rt_split_mode(void);
+bool kk_rt_split_rule_for_all(void);
 
 void kk_rt_split_init(struct kk_device *dev);
 /* Before the shaders of kk_rt_know_shader go: kernels may still be made */
