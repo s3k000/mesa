@@ -144,6 +144,8 @@ VkResult kk_rt_measure_stacks(struct kk_rt_pipeline *pipeline);
 
 /* KK_KOSM_RT_STATS=1 */
 bool kk_rt_stats(void);
+/* And KK_KOSM_RT_STATS_GPU=1, which changes the kernels */
+bool kk_rt_stats_gpu(void);
 /* KK_RT_MAX_STEPS or less */
 uint32_t kk_rt_max_steps(void);
 

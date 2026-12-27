@@ -126,6 +126,23 @@ def grow():
         n = (len(one_), len(chit) - len(one_), len(same) - len(one_), len(any_) - len(one_), len(used) - len(lone)); ok = n == (5, 3, 0, 4, 3)
         return not ok, f'{"PASS" if ok else "FAIL"} a grown pipeline: {n[0]} kernels at first; made anew for one more closest-hit shader {n[1]}, for nothing new {n[2]}, for one with an any-hit shader {n[3]}, for a shader that a group uses only now {n[4]} (the whole one is among them)'
     except Exception as e: return 1, 'FAIL a grown pipeline: ' + str(e)[-500:]
+def switches():
+    """The switches for statistics must not change a kernel: the host's store of compiled ones goes by their bytes."""
+    try:
+        o = work + '/switches'; os.makedirs(o, exist_ok=True); st = 'plain.rgen two.rgen sky.rmiss sky2.rmiss hit.rchit +skip.rahit more.rchit'.split(); n = 0; same = True; differ = True
+        def kernels(**env):
+            for f in os.listdir(o):
+                if f.endswith('.metallib'): os.unlink(f'{o}/{f}')
+            clean = {k: v for k, v in os.environ.items() if not k.startswith('KK_KOSM_')}
+            must(run([work + '/shape', '2'] + [re.sub(r'(\.r\w+)', r'\1.spv', s) for s in st], env=clean | dict(KOSM_HOST=host, KK_DRIVER=drv, GUESTHOUSE_KOSM_ARCHIVE='', KK_KOSM_RT_DUMP=o, RECORD='1', **env), cwd=work))
+            return {f: open(f'{o}/{f}', 'rb').read() for f in sorted(os.listdir(o)) if f.endswith('.metallib')}
+        for form in {}, {'KK_KOSM_RT_INLINE': '0'}, {'KK_KOSM_RT_INLINE': '0', 'KK_KOSM_RT_SPLIT': '2'}:
+            a = kernels(**form); n += len(a); s = {'KK_KOSM_RT_STATS': '1'}; p = {'KK_KOSM_PASS_PROFILE': '1'}
+            for env in s, p, s | p: same &= bool(a) and kernels(**form, **env) == a
+            differ &= kernels(**form, **s, KK_KOSM_RT_STATS_GPU='1') != a # the comparison sees a change
+        ok = same and differ
+        return not ok, f'{"PASS" if ok else "FAIL"} KK_KOSM_RT_STATS and KK_KOSM_PASS_PROFILE leave {n} kernels as they are: {same}, KK_KOSM_RT_STATS_GPU changes them: {differ}'
+    except Exception as e: return 1, 'FAIL the switches for statistics: ' + str(e)[-500:]
 def step():
     try:
         o = work + '/step'; os.makedirs(o, exist_ok=True)
@@ -142,7 +159,7 @@ for f in sorted(os.listdir(here)):
 must(run(['cc', '-std=c11', '-O1', '-w', '-I' + vkh, '-I' + here + '/..', here + '/shape.c', '-o', work + '/shape'])); sdk = must(run(['xcrun', '--show-sdk-path'])).stdout.strip()
 with ThreadPoolExecutor(4) as pool:
     e = pool.submit(endless); a = pool.submit(order, drv, 'new'); b = pool.submit(order, ref, 'ref') if ref else None; res = list(pool.map(one, SHAPES)); res.append(e.result()); a = a.result()
-    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + [grow(), step()]
+    if b'KK_KOSM_RT_SPLIT' in open(drv, 'rb').read(): res += list(pool.map(split, SPLITS)) + [grow(), step(), switches()]
     res.append((a != [1, 1], f'{"PASS" if a == [1, 1] else "FAIL"} the same bytes in six orders of the shaders: {a[0]} different kernels on the stack, {a[1]} by default' + (f' (reference: {b.result()})' if b else '')))
 for _, t in res: print(t)
 n = sum(1 for x, _ in res if x); print(f'{len(res) - n} of {len(res)} pass'); sys.exit(n != 0)

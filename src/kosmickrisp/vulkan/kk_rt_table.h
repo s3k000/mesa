@@ -5,9 +5,12 @@
  * What the CPU can know of a launch's ray generation shader. The program names
  * it by a record in a buffer, which may be written until the launch runs. With
  * KK_KOSM_RT_STATS=1 the driver looks at the record when the launch is recorded
- * and when it is submitted, follows the copies that make it, also those of
- * earlier work, and compares with what the GPU found. Each shader that is launched for the
- * first time gets a line in the log.
+ * and when it is submitted, and follows the copies that make it, also those of
+ * earlier work. Each shader that is launched for the first time gets a line in
+ * the log. With KK_KOSM_RT_STATS_GPU=1 beside it the kernels write down what
+ * they found, and the lines say whether the CPU was right. That changes every
+ * kernel, so the host's store of compiled ones serves such runs only for others
+ * like them.
  */
 
 #ifndef KK_RT_TABLE_H

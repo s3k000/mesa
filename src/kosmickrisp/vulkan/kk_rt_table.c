@@ -334,7 +334,8 @@ kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
    simple_mtx_unlock(&t->lock);
    launch.slot = launch.serial % KK_RT_LAUNCH_SLOTS;
    util_dynarray_append(&cmd->rt_launches, launch);
-   return t->found->gpu + launch.slot * sizeof(uint32_t);
+   return kk_rt_stats_gpu() ? t->found->gpu + launch.slot * sizeof(uint32_t)
+                            : 0;
 }
 
 /* What a copy brings to where it writes: the records of ray generation shaders
@@ -391,6 +392,58 @@ follow_copy(struct kk_rt_tables *t, const struct kk_rt_copy *copy)
    util_dynarray_fini(&moved);
 }
 
+static const char *
+say(const struct kk_rt_seen *seen, uint32_t id)
+{
+   switch (seen->look) {
+   case LOOK_NO_BUFFER:
+      return "no buffer";
+   case LOOK_NO_MEMORY:
+      return "memory the CPU cannot read";
+   case LOOK_NO_HANDLE:
+      return "not there yet";
+   default:
+      /* "right" is a word of the GPU's. */
+      return seen->id != id ? "another shader"
+             : kk_rt_stats_gpu() ? "right" : "there";
+   }
+}
+
+/* A launch and its shader: what the GPU found, or without that what the CPU
+ * knows, 0 for nothing. Under the lock. */
+static void
+count_launch(struct kk_rt_tables *t, const struct kk_rt_launch *launch,
+             uint32_t id)
+{
+   /* A game may be ended before the end */
+   if (++t->launches % 1024 == 0)
+      print_pipelines(t, false);
+   const bool recorded =
+      launch->recorded.look == LOOK_HANDLE && launch->recorded.id == id;
+   const bool submitted =
+      launch->submitted.look == LOOK_HANDLE && launch->submitted.id == id;
+   const bool copied =
+      launch->copied.look == LOOK_HANDLE && launch->copied.id == id;
+   t->by_record += recorded;
+   t->by_submit += submitted;
+   t->by_copy += copied;
+   t->by_none += !recorded && !submitted && !copied;
+   bool known = !id; /* only the GPU knows then */
+   if (id)
+      _mesa_set_search_or_add(t->shaders, (void *)(uintptr_t)id, &known);
+   if (!known) {
+      mesa_logi("kk: ray generation shader %08x launched for the first "
+                "time, number %u, pipeline %u of %u stages. Its record "
+                "when recorded: %s, when submitted: %s, from the copies up "
+                "to it: %s",
+                id, t->shaders->entries, launch->pipeline, launch->stages,
+                say(&launch->recorded, id), say(&launch->submitted, id),
+                say(&launch->copied, id));
+   }
+   if (!known || t->launches % 4096 == 0)
+      print_totals(t);
+}
+
 /* Before the command buffer is handed over: what the copies read is there now,
  * what they write is not. */
 void
@@ -413,8 +466,14 @@ kk_rt_tables_submit(struct kk_cmd_buffer *cmd)
       void *id = _mesa_hash_table_u64_search(t->records, launch->record);
       launch->copied = (struct kk_rt_seen){id ? LOOK_HANDLE : LOOK_NO_HANDLE,
                                            (uint32_t)(uintptr_t)id};
-      p_atomic_set((uint32_t *)t->found->cpu + launch->slot, 0u);
-      t->pending[launch->slot] = *launch;
+      if (kk_rt_stats_gpu()) {
+         p_atomic_set((uint32_t *)t->found->cpu + launch->slot, 0u);
+         t->pending[launch->slot] = *launch;
+      } else {
+         /* What a copy brought is newer than what stands there now. */
+         count_launch(t, launch,
+                      id ? launch->copied.id : launch->submitted.id);
+      }
    }
    while (done < count)
       follow_copy(t, &copies[done++]);
@@ -443,26 +502,11 @@ kk_rt_tables_forget_cmd(struct kk_cmd_buffer *cmd, bool finish)
    }
 }
 
-static const char *
-say(const struct kk_rt_seen *seen, uint32_t id)
-{
-   switch (seen->look) {
-   case LOOK_NO_BUFFER:
-      return "no buffer";
-   case LOOK_NO_MEMORY:
-      return "memory the CPU cannot read";
-   case LOOK_NO_HANDLE:
-      return "not there yet";
-   default:
-      return seen->id == id ? "right" : "another shader";
-   }
-}
-
 void
 kk_rt_tables_report(struct kk_device *dev)
 {
    struct kk_rt_tables *t = dev->rt.tables;
-   if (likely(!t))
+   if (likely(!t) || !kk_rt_stats_gpu())
       return;
    simple_mtx_lock(&t->lock);
    if (t->next - t->first > KK_RT_LAUNCH_SLOTS)
@@ -481,33 +525,7 @@ kk_rt_tables_report(struct kk_device *dev)
       if (all_before)
          t->first = serial + 1;
       launch->serial = 0;
-      t->launches++;
-      const bool recorded =
-         launch->recorded.look == LOOK_HANDLE && launch->recorded.id == id;
-      const bool submitted =
-         launch->submitted.look == LOOK_HANDLE && launch->submitted.id == id;
-      const bool copied =
-         launch->copied.look == LOOK_HANDLE && launch->copied.id == id;
-      t->by_record += recorded;
-      t->by_submit += submitted;
-      t->by_copy += copied;
-      t->by_none += !recorded && !submitted && !copied;
-      bool known = false;
-      _mesa_set_search_or_add(t->shaders, (void *)(uintptr_t)id, &known);
-      if (!known) {
-         mesa_logi("kk: ray generation shader %08x launched for the first "
-                   "time, number %u, pipeline %u of %u stages. Its record "
-                   "when recorded: %s, when submitted: %s, from the copies up "
-                   "to it: %s",
-                   id, t->shaders->entries, launch->pipeline, launch->stages,
-                   say(&launch->recorded, id), say(&launch->submitted, id),
-                   say(&launch->copied, id));
-      }
-      if (!known || t->launches % 4096 == 0)
-         print_totals(t);
-      /* A game may be ended before the end */
-      if (t->launches % 1024 == 0)
-         print_pipelines(t, false);
+      count_launch(t, launch, id);
    }
    simple_mtx_unlock(&t->lock);
 }

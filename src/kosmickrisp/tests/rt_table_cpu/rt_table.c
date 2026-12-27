@@ -16,6 +16,8 @@ static bool stats = true;
 static char last[1024], about[1024];
 
 bool kk_rt_stats(void) { return stats; }
+static bool gpu_says = true;
+bool kk_rt_stats_gpu(void) { return stats && gpu_says; }
 VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj, uint64_t size, uint64_t align, struct kk_bo **out) { *out = &found_bo; return VK_SUCCESS; }
 void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo) {}
 /* The test's Metal buffers are their bytes; one address stands for memory without. */
@@ -124,6 +126,15 @@ int main(void)
    CHECK(strstr(about, " launches") && !strstr(about, "first")); /* the counts come meanwhile, too */ about[0] = 0;
    kk_rt_tables_report(dev); CHECK(dev->rt.tables->launches == before + answered); CHECK(dev->rt.tables->by_none == 5);
    kk_rt_tables_finish(dev); CHECK(!dev->rt.tables); CHECK(strstr(about, " had 1 launches") || strstr(about, " had 2 launches"));
+
+   /* Without the GPU's word: the kernels are asked nothing, and the CPU names the shader if it can */
+   gpu_says = false; kk_rt_tables_init(dev); CHECK(dev->rt.tables); for (uint32_t id = 100; id < 200; id++) kk_rt_tables_note_raygen(dev, id);
+   upload.is_rt_table = gpu_only.is_rt_table = false; kk_rt_tables_note_buffer(dev, &upload); kk_rt_tables_note_buffer(dev, &gpu_only); last[0] = 0;
+   put(up + 64, 151); CHECK(!kk_rt_tables_note_launch(cmd, &pipe_, 0x10000 + 64)); CHECK(!last[0]); kk_rt_tables_submit(cmd); CHECK(strstr(last, "00000097 ") && said("there", "there", "not there yet")); next(); /* it stands there */
+   put(up + 64, 152); kk_rt_tables_note_copy(cmd, 0x10000 + 64, 0x20000, 32); CHECK(!kk_rt_tables_note_launch(cmd, &pipe_, 0x20000)); kk_rt_tables_submit(cmd); CHECK(strstr(last, "00000098 ") && strstr(last, "up to it: there")); next(); /* a copy brings it */
+   CHECK(!kk_rt_tables_note_launch(cmd, &pipe_, 0x20000 + 4096)); kk_rt_tables_submit(cmd); CHECK(!last[0]); next(); /* nobody knows */
+   kk_rt_tables_report(dev); CHECK(dev->rt.tables->launches == 3 && dev->rt.tables->by_none == 1 && dev->rt.tables->by_copy == 1);
+   kk_rt_tables_finish(dev);
 
    /* Without the switch nothing is kept */
    stats = false; kk_rt_tables_init(dev); CHECK(!dev->rt.tables); upload.is_rt_table = false; kk_rt_tables_note_buffer(dev, &upload); kk_rt_tables_note_copy(cmd, 1, 2, 64); CHECK(!cmd->rt_copies.size); CHECK(!kk_rt_tables_note_launch(cmd, &pipe_, 0x10000)); kk_rt_tables_submit(cmd); kk_rt_tables_report(dev); kk_rt_tables_finish(dev);

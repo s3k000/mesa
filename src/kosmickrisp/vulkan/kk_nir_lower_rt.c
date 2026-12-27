@@ -2144,7 +2144,11 @@ uber_ctx_finish(struct kk_rt_uber_ctx *ctx)
 /* KK_KOSM_RT_INLINE=0 keeps every pipeline to the stack and the loop. */
 DEBUG_GET_ONCE_BOOL_OPTION(rt_inline, "KK_KOSM_RT_INLINE", true)
 /* KK_KOSM_RT_STATS=1 prints a line on the size of each pipeline. */
+/* KK_KOSM_RT_STATS=1 leaves every kernel as it is: the host's store of compiled
+ * ones would not know them otherwise. KK_KOSM_RT_STATS_GPU=1 beside it has the
+ * kernels write down the shader that they found (kk_rt_table.h). */
 DEBUG_GET_ONCE_BOOL_OPTION(rt_stats, "KK_KOSM_RT_STATS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(rt_stats_gpu, "KK_KOSM_RT_STATS_GPU", false)
 
 /* What an inlined pipeline may grow to: the instructions a plan expects in
  * place of all traces and calls together, those that are really there, before
@@ -2401,6 +2405,12 @@ bool
 kk_rt_stats(void)
 {
    return debug_get_option_rt_stats();
+}
+
+bool
+kk_rt_stats_gpu(void)
+{
+   return debug_get_option_rt_stats() && debug_get_option_rt_stats_gpu();
 }
 
 uint32_t
@@ -2854,7 +2864,7 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          &ub, offsetof(struct kk_rt_dispatch_params, raygen), NULL, false);
 
       nir_def *can_run = nir_ine_imm(&ub, rg_sbt.general_or_chit_id, 0);
-      if (debug_get_option_rt_stats()) {
+      if (kk_rt_stats_gpu()) {
          /* For kk_rt_tables_report */
          nir_def *found = load_rt_param(
             &ub, 1, 64, offsetof(struct kk_rt_dispatch_params, found_addr), 8);
