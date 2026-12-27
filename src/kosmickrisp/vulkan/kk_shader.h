@@ -292,8 +292,8 @@ bool kk_nir_lower_null_images(nir_shader *nir);
 /* DenormFlushToZero of 32-bit floats, to run before any optimization. */
 bool kk_nir_lower_denorm_flush(nir_shader *nir);
 bool kk_nir_fence_interlock(nir_shader *nir);
-bool kk_nir_write_once_a_pixel(nir_shader *nir);
-bool kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic_clip,
+bool kk_nir_write_once_a_pixel(nir_shader *nir, bool reads_coverage);
+bool kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic_clip, bool dynamic_lines,
                          bool last_provokes, bool has_depth);
 
 bool kk_nir_lower_textures(nir_shader *nir);

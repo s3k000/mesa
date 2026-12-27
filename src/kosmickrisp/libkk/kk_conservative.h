@@ -24,5 +24,6 @@
 #define KK_CONSERVATIVE_CLIP         (1u << 0) /* depth clipping is on */
 #define KK_CONSERVATIVE_NEGATIVE_ONE (1u << 1) /* z from -w, not from 0 */
 #define KK_CONSERVATIVE_SAMPLES      (1u << 2) /* several a pixel */
+#define KK_CONSERVATIVE_LINES        (1u << 3) /* a wireframe: the triangles as they are */
 
 #endif

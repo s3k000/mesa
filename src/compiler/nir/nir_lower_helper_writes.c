@@ -25,6 +25,24 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 
+static int
+compare_src(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic_swap:
+      return 1;
+   case nir_intrinsic_ssbo_atomic_swap:
+      return 2;
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_heap_atomic_swap:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return 3;
+   default:
+      return -1;
+   }
+}
+
 static bool
 lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -92,8 +110,13 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
     */
    if (has_dest) {
       nir_push_else(b, NULL);
-      undef = nir_undef(b, intr->def.num_components,
-                        intr->def.bit_size);
+      /* Of a swap what it compares with: a loop that tries until the swap is
+       * done must end for helper invocations, too.
+       */
+      const int compare = compare_src(intr);
+      undef = compare >= 0 ? intr->src[compare].ssa
+                           : nir_undef(b, intr->def.num_components,
+                                       intr->def.bit_size);
    }
 
    nir_pop_if(b, NULL);

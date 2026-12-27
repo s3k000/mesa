@@ -72,22 +72,68 @@ writes(const nir_intrinsic_instr *intr)
    }
 }
 
+/* So many writes in loops are left out before an invocation takes part in all. */
+#define LEFT_OUT_MOST 1024
+
+struct once {
+   nir_def *first;
+   nir_variable *left_out; /* writes left out in loops so far; NULL without such */
+};
+
+static bool
+in_loop(const nir_instr *instr)
+{
+   for (const nir_cf_node *n = instr->block->cf_node.parent; n; n = n->parent)
+      if (n->type == nir_cf_node_loop)
+         return true;
+   return false;
+}
+
+/* What an atomic returns to an invocation it is left out of. A swap: that what it
+ * compares with was there, so that a loop which tries until it is ends at once.
+ * Others 0, a place that is there if it is used as one. */
+static nir_def *
+left_out_result(nir_builder *b, const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic_swap:
+      return intr->src[1].ssa;
+   case nir_intrinsic_ssbo_atomic_swap:
+      return intr->src[2].ssa;
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      return intr->src[3].ssa;
+   default:
+      return nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+   }
+}
+
 static bool
 once(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const struct once *o = data;
    if (!writes(intr))
       return false;
    b->cursor = nir_before_instr(&intr->instr);
-   nir_push_if(b, data);
+   nir_def *part = o->first, *count = NULL;
+   if (o->left_out) {
+      nir_def *n = nir_load_var(b, o->left_out);
+      part = nir_ior(b, part, nir_uge_imm(b, n, LEFT_OUT_MOST));
+      if (in_loop(&intr->instr))
+         count = n;
+   }
+   const bool result = nir_intrinsic_infos[intr->intrinsic].has_dest;
+   nir_push_if(b, part);
    nir_instr_remove(&intr->instr);
    nir_builder_instr_insert(b, &intr->instr);
-   if (!nir_intrinsic_infos[intr->intrinsic].has_dest) {
-      nir_pop_if(b, NULL);
-      return true;
-   }
    nir_push_else(b, NULL);
-   nir_def *none = nir_undef(b, intr->def.num_components, intr->def.bit_size);
+   nir_def *none = result ? left_out_result(b, intr) : NULL;
+   if (count)
+      nir_store_var(b, o->left_out, nir_iadd_imm(b, count, 1), 1);
    nir_pop_if(b, NULL);
+   if (!result)
+      return true;
    nir_def *phi = nir_if_phi(b, &intr->def, none);
    nir_def_rewrite_uses(&intr->def, phi);
    nir_phi_src *own = nir_phi_get_src_from_block(nir_def_as_phi(phi), intr->instr.block);
@@ -95,32 +141,95 @@ once(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* A loop that waits for memory to change and writes none itself. */
+static bool
+waits_in_loop(const nir_loop *loop)
+{
+   bool wrote = false, waits = false;
+   nir_foreach_block_in_cf_node(block, (nir_cf_node *)&loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         wrote |= writes(intr);
+         waits |= !writes(intr) && nir_intrinsic_has_access(intr) &&
+                  (nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)) &&
+                  nir_intrinsic_infos[intr->intrinsic].has_dest;
+      }
+   }
+   return waits && !wrote;
+}
+
+static bool
+any_loop_waits(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (waits_in_loop(loop) || any_loop_waits(&loop->body))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (any_loop_waits(&nif->then_list) || any_loop_waits(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
 /* Metal runs a fragment function that writes memory once for every covered
  * sample, whatever it reads. Vulkan wants once a pixel without sample shading:
  * the first sample covered is the one that writes. With early tests that is the
  * first to pass them, as Metal does not run it for the others.
  *
- * What an atomic returns is known to that sample only; the colours of the
- * others are undefined where they depend on it.
+ * What an atomic returns is known to that sample only (left_out_result() for the
+ * others), so their colours are not right where they depend on it.
+ *
+ * No loop may run for ever by this, or the GPU hangs. One without a write left out
+ * runs as it would without this pass. In one with such writes an invocation counts
+ * them, and from LEFT_OUT_MOST on it does all its writes itself, also those behind
+ * the loop: who takes a lock in a loop has to give it back. From there on it is an
+ * invocation like any other, as Metal would have run it, and ends when the program's
+ * own loop does. Left is a loop that waits for memory without a write of its own: it
+ * could wait for what was left out before it. With such a loop the shader stays as
+ * Metal runs it, once a sample.
+ *
+ * It does so too if the program reads its coverage and has early tests: the first
+ * sample is that of the coverage after the tests, the program's is that before, and
+ * Metal has one of the two.
  *
  * Still written twice (M6, a plain Metal program as well): the pixels along the
  * cut where the GPU cuts a triangle that leaves the viewport or the depths from 0
  * to 1. Each part is a triangle of its own there, with some of the samples. */
 bool
-kk_nir_write_once_a_pixel(nir_shader *nir)
+kk_nir_write_once_a_pixel(nir_shader *nir, bool reads_coverage)
 {
-   bool any = false;
-   nir_foreach_function_impl(impl, nir)
-      nir_foreach_block(block, impl)
-         nir_foreach_instr(instr, block)
-            any |= instr->type == nir_instr_type_intrinsic && writes(nir_instr_as_intrinsic(instr));
-   if (!any)
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool any = false, loops = false;
+   nir_foreach_block(block, impl)
+      nir_foreach_instr(instr, block)
+         if (instr->type == nir_instr_type_intrinsic && writes(nir_instr_as_intrinsic(instr))) {
+            any = true;
+            loops |= in_loop(instr);
+         }
+   if (!any || any_loop_waits(&impl->body))
       return false;
-   nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
-   if (nir->info.fs.early_fragment_tests)
+   if (nir->info.fs.early_fragment_tests) {
+      if (reads_coverage && !nir->info.fs.post_depth_coverage)
+         return false;
       nir->info.fs.post_depth_coverage = true;
-   nir_def *first = nir_ieq(&b, nir_load_sample_id(&b), nir_find_lsb(&b, nir_load_sample_mask_in(&b)));
+   }
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   struct once o = {
+      .first = nir_ieq(&b, nir_load_sample_id(&b), nir_find_lsb(&b, nir_load_sample_mask_in(&b)))};
+   if (loops) {
+      o.left_out = nir_local_variable_create(impl, glsl_uint_type(), "left_out");
+      nir_store_var(&b, o.left_out, nir_imm_int(&b, 0), 1);
+   }
    BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID);
    BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
-   return nir_shader_intrinsics_pass(nir, once, nir_metadata_none, first);
+   nir_shader_intrinsics_pass(nir, once, nir_metadata_none, &o);
+   if (loops)
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   return true;
 }

@@ -314,8 +314,8 @@ libkk_conservative_corners(float4 p0, float4 p1, float4 p2, float2 size, uint fl
 static float
 over_w(float16 planes, float2 corner)
 {
-   const float3 x = (float3)(corner - planes.s9a, 1);
-   return dot(planes.s012, x) + dot(planes.s345, x) + dot(planes.s678, x);
+   const float3 sum = planes.s012 + planes.s345 + planes.s678;
+   return dot(sum, (float3)(corner - planes.s9a, 1));
 }
 
 /*
@@ -323,6 +323,10 @@ over_w(float16 planes, float2 corner)
  * good as always all of it. Part 1 is the rest. Both have the line between them,
  * the very same two corners. In the order of a triangle strip that shows the
  * triangle's side.
+ *
+ * The outline is convex, so it meets a line twice at most. For a very thin triangle
+ * rounding can say otherwise, and KK_CONSERVATIVE_VERTICES would not do: after the
+ * second time a corner stays on the side of the last.
  */
 ulong16
 libkk_conservative_part(ulong16 outline, float16 planes, uint part)
@@ -334,17 +338,22 @@ libkk_conservative_part(ulong16 outline, float16 planes, uint part)
    uint count = 0;
    float2 a = (float2)(get(all_of_it.x, max(n, 1u) - 1), get(all_of_it.y, max(n, 1u) - 1));
    float over_a = over_w(planes, a) - LEAST_OVER_W;
+   bool front = over_a >= 0;
+   uint met = 0;
    for (uint i = 0; i < n; i++) {
       const float2 b = (float2)(get(all_of_it.x, i), get(all_of_it.y, i));
       const float over_b = over_w(planes, b) - LEAST_OVER_W;
-      if ((over_a >= 0) != (over_b >= 0)) {
+      const bool crosses = met < 2 && front != (over_b >= 0);
+      if (crosses) {
          const float2 c = clamp(mad(b - a, (float2)(over_a / (over_a - over_b)), a), min(a, b), max(a, b));
          const float2 cut = on_grid(c);
          own.x = put(own.x, count, cut.x);
          own.y = put(own.y, count, cut.y);
          count++;
+         met++;
+         front = !front;
       }
-      if ((over_b >= 0) == (part == 0)) {
+      if (front == (part == 0)) {
          own.x = put(own.x, count, b.x);
          own.y = put(own.y, count, b.y);
          count++;

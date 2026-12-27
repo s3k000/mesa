@@ -11,8 +11,12 @@
 
 #include <math.h>
 
+#include "cover_frag.h"
 #include "list_pixel_frag.h"
 #include "list_sample_frag.h"
+#include "loops_lock_frag.h"
+#include "loops_sum_frag.h"
+#include "loops_up_to_frag.h"
 #include "mask_frag.h"
 #include "once_early_frag.h"
 #include "once_frag.h"
@@ -30,7 +34,7 @@ static struct buf tris, mask, list;
 static VkImage shown; /* what the shaders write */
 static VkImageView shown_view;
 static VkDescriptorSet s0;
-static bool can_touch;
+static bool can_touch, can_set;
 
 static VkImage target(VkFormat f, uint32_t samples, VkImageUsageFlags use, VkImageView *v)
 {
@@ -50,6 +54,7 @@ static VkImage target(VkFormat f, uint32_t samples, VkImageUsageFlags use, VkIma
 
 /* 0, or 1 and more: 2 without depth clipping, 4 with a geometry shader */
 static unsigned conservative;
+static bool dynamic; /* polygon mode and range of z are set with commands */
 
 static VkResult pipeline(const uint32_t *frag, size_t bytes, uint32_t samples, bool write_depth, VkPipeline *p)
 {
@@ -64,6 +69,9 @@ static VkResult pipeline(const uint32_t *frag, size_t bytes, uint32_t samples, b
        .module = module(frag, bytes), .pName = "main"},
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_GEOMETRY_BIT,
        .module = conservative & 4 ? module(pass_geom, sizeof(pass_geom)) : VK_NULL_HANDLE, .pName = "main"}};
+   const VkPipelineViewportDepthClipControlCreateInfoEXT range = {
+      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
+   const VkDynamicState states[2] = {VK_DYNAMIC_STATE_POLYGON_MODE_EXT, VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT};
    const VkPipelineRasterizationDepthClipStateCreateInfoEXT clip = {
       VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT, .depthClipEnable = !(conservative & 2)};
    const VkPipelineRasterizationConservativeStateCreateInfoEXT over = {
@@ -75,7 +83,7 @@ static VkResult pipeline(const uint32_t *frag, size_t bytes, uint32_t samples, b
       .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
       .pViewportState = &(VkPipelineViewportStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-         .viewportCount = 1, .pViewports = &(VkViewport){0, 0, S, S, 0, 1},
+         dynamic ? &range : NULL, .viewportCount = 1, .pViewports = &(VkViewport){0, 0, S, S, 0, 1},
          .scissorCount = 1, .pScissors = &(VkRect2D){{0, 0}, {S, S}}},
       .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, conservative & 1 ? &over : NULL, .lineWidth = 1,
@@ -85,6 +93,8 @@ static VkResult pipeline(const uint32_t *frag, size_t bytes, uint32_t samples, b
       .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = true,
          .depthWriteEnable = write_depth, .depthCompareOp = write_depth ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS},
+      .pDynamicState = &(VkPipelineDynamicStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = dynamic ? 2 : 0, .pDynamicStates = states},
       .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
          .pAttachments = &(VkPipelineColorBlendAttachmentState){.colorWriteMask = 15}}}, NULL, p);
@@ -483,10 +493,155 @@ static void test_touch(void)
          touch(ways[i][0], ways[i][1]);
 }
 
+/* ---- loops, coverage, states set at run time ----------------------------- */
+
+/* 0: a sum with compare and swap, and what an atomic says as a bound; 1: up to a number; 2: a lock */
+static void loops(uint32_t samples, uint32_t kind)
+{
+   static const struct { const uint32_t *code; size_t bytes; } frag[3] = {
+      {loops_sum_frag, sizeof(loops_sum_frag)}, {loops_up_to_frag, sizeof(loops_up_to_frag)},
+      {loops_lock_frag, sizeof(loops_lock_frag)}};
+   const struct targets t = targets_of(samples);
+   VkPipeline p;
+   OK(pipeline(frag[kind].code, frag[kind].bytes, samples, true, &p));
+   unsigned ran = 0, open = 0, wrong[3] = {0};
+   for (uint32_t round = 0; round < 6; round++) {
+      const uint32_t draws = kind == 2 ? 4 : 1, each = kind == 2 ? 1 : 1 + round * 3;
+      random_triangles();
+      begin();
+      clear();
+      for (uint32_t i = 0; i < draws; i++) {
+         draw(&t, p, i, each, i != 0);
+         copy_image(t.resolved, i * 65536);
+      }
+      finish();
+      for (uint32_t px = 0; px < S * S; px++) {
+         const uint32_t *o = list.p + px * L, times = o[1];
+         float sum;
+         memcpy(&sum, o, 4);
+         ran += times != 0;
+         for (uint32_t i = 0; i < draws; i++)
+            open += (out.p[i * 16384 + px] & 0xffff) != 0; /* of any sample */
+         wrong[0] += kind == 0 && (sum != times || o[5] != times);
+         wrong[1] += kind == 1 && times && o[2] < 50;
+         wrong[2] += kind == 2 && (o[4] != times || o[3]);
+      }
+   }
+   CHECK(ran > 2000 && !open, "%u samples, kind %u: %u pixels, loops that did not end in %u", samples, kind, ran, open);
+   CHECK(!wrong[0] && !wrong[1] && !wrong[2], "%u samples: sums %u, numbers %u, locks %u wrong", samples, wrong[0],
+         wrong[1], wrong[2]);
+}
+
+static void test_loops(void)
+{
+   for (uint32_t samples = 1; samples <= 8; samples *= 2)
+      for (uint32_t kind = 0; kind < 3; kind++)
+         if (properties.limits.framebufferColorSampleCounts & samples)
+            loops(samples, kind);
+}
+
+static void test_coverage(void)
+{
+   for (uint32_t samples = 2; samples <= 8; samples *= 2) {
+      if (!(properties.limits.framebufferColorSampleCounts & samples))
+         continue;
+      const struct targets t = targets_of(samples);
+      VkPipeline p, plain;
+      OK(pipeline(cover_frag, sizeof(cover_frag), samples, false, &p));
+      OK(pipeline(plain_frag, sizeof(plain_frag), samples, true, &plain));
+      unsigned part = 0, wrong = 0;
+      static uint32_t whole[S * S];
+      for (uint32_t round = 0; round < 6; round++) {
+         random_triangles();
+         for (uint32_t hidden = 0; hidden < 2; hidden++) { /* 0 hides parts of 1 */
+            begin();
+            clear();
+            draw(&t, plain, 0, hidden, false);
+            draw(&t, p, 1, 1, true);
+            finish();
+            if (!hidden)
+               memcpy(whole, mask.p, sizeof(whole));
+         }
+         for (uint32_t px = 0; px < S * S; px++) {
+            part += !mask.p[px] != !whole[px];
+            wrong += mask.p[px] && mask.p[px] != whole[px];
+         }
+      }
+      CHECK(part > 20 && !wrong, "%u samples: %u pixels hidden, %u with another coverage", samples, part, wrong);
+   }
+}
+
+static void test_states(void)
+{
+   if (!can_touch || !can_set) {
+      puts("  no conservative rasterization with these states");
+      return;
+   }
+   for (uint32_t samples = 1; samples <= 4; samples *= 4) {
+      const struct targets t = targets_of(samples);
+      VkPipeline usual, over;
+      dynamic = true;
+      OK(pipeline(plain_frag, sizeof(plain_frag), samples, true, &usual));
+      conservative = 1;
+      OK(pipeline(plain_frag, sizeof(plain_frag), samples, true, &over));
+      conservative = 0;
+      dynamic = false;
+      /* 0: filled, 1: filled and over, 2: lines, 3: lines and over, 4: over, with z that only one range has, 5: the other */
+      unsigned drawn[6] = {0}, unlike = 0;
+      for (uint32_t round = 0; round < 10; round++) {
+         float (*v)[4] = (void *)tris.p;
+         for (uint32_t i = 0; i < 6; i++) {
+            v[i][0] = (rnd() % 2000) / 1000.f - 1, v[i][1] = (rnd() % 2000) / 1000.f - 1;
+            v[i][2] = i < 3 ? 0.5f : -0.5f, v[i][3] = 1;
+         }
+         begin();
+         clear();
+         const VkRenderingAttachmentInfo c = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = t.color,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .resolveMode = t.resolve ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE, .resolveImageView = t.resolve,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL};
+         const VkRenderingAttachmentInfo d = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = t.depth,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .clearValue.depthStencil.depth = 1};
+         for (uint32_t k = 0; k < 6; k++) {
+            barrier();
+            CmdBeginRendering_(cmd, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {S, S}},
+               .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &c, .pDepthAttachment = &d});
+            CmdBindDescriptorSets_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &s0, 0, NULL);
+            CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, k == 0 || k == 2 ? usual : over);
+            /* first the other of the two states, with a draw of nothing much, so that only it changes in between */
+            const bool lines = k == 2 || k == 3, range = k == 5;
+            CmdSetPolygonModeEXT_(cmd, k == 1 || k == 3 ? (lines ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE)
+                                                        : (lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL));
+            CmdSetDepthClipNegativeOneToOneEXT_(cmd, k < 4 ? false : !range);
+            CmdDraw_(cmd, 3, 1, 6, 0); /* a triangle without area */
+            CmdSetPolygonModeEXT_(cmd, lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+            CmdSetDepthClipNegativeOneToOneEXT_(cmd, range);
+            CmdDraw_(cmd, 3, 1, k < 4 ? 0 : 3, 0);
+            CmdEndRendering_(cmd);
+            barrier();
+            copy_image(t.resolved, k * S * S * 4);
+         }
+         finish();
+         for (uint32_t px = 0; px < S * S; px++) {
+            for (uint32_t k = 0; k < 6; k++)
+               drawn[k] += (out.p[k * S * S + px] & 0xff) != 0;
+            unlike += !(out.p[2 * S * S + px] & 0xff) != !(out.p[3 * S * S + px] & 0xff);
+         }
+      }
+      CHECK(drawn[1] > drawn[0] + (samples > 1 ? 100 : 500), "%u samples: %u pixels filled, %u touched", samples, drawn[0], drawn[1]);
+      CHECK(drawn[2] > 500 && unlike <= drawn[2] / 50, "%u samples: %u pixels of lines, %u unlike", samples, drawn[2], unlike);
+      CHECK(!drawn[4] && drawn[5] > 1000, "%u samples: z from -1 on: %u pixels when not in the range, %u when in it", samples,
+            drawn[4], drawn[5]);
+   }
+}
+
 static void start(void)
 {
    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT il = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
-   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &il};
+   VkPhysicalDeviceDepthClipControlFeaturesEXT range = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, &il};
+   VkPhysicalDeviceExtendedDynamicState3FeaturesEXT set3 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, &range};
+   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &set3};
    open_physical(&f13);
    printf("%s: interlock of samples %d, of pixels %d\n", properties.deviceName, il.fragmentShaderSampleInterlock,
           il.fragmentShaderPixelInterlock);
@@ -500,7 +655,10 @@ static void start(void)
    OK(EnumerateDeviceExtensionProperties(phys, NULL, &n, e));
    for (uint32_t i = 0; i < n; i++)
       can_touch |= !strcmp(e[i].extensionName, "VK_EXT_conservative_rasterization");
-   open_device(2 + can_touch, (const char *[]){"VK_EXT_fragment_shader_interlock", "VK_EXT_depth_clip_enable",
+   can_set = range.depthClipControl && set3.extendedDynamicState3PolygonMode &&
+             set3.extendedDynamicState3DepthClipNegativeOneToOne;
+   open_device(4 + can_touch, (const char *[]){"VK_EXT_fragment_shader_interlock", "VK_EXT_depth_clip_enable",
+                                              "VK_EXT_depth_clip_control", "VK_EXT_extended_dynamic_state3",
                                               "VK_EXT_conservative_rasterization"});
    out = host_buffer(1u << 20);
    tris = host_buffer(N * 48);
@@ -528,7 +686,8 @@ static void start(void)
 
 int main(int argc, char **argv)
 {
-   static const struct test tests[] = {{"order", test_order}, {"once", test_once}, {"touch", test_touch}};
+   static const struct test tests[] = {{"order", test_order}, {"once", test_once}, {"touch", test_touch},
+                                       {"loops", test_loops}, {"coverage", test_coverage}, {"states", test_states}};
    setvbuf(stdout, NULL, _IONBF, 0);
    start();
    return run_tests(argc, argv, tests, sizeof(tests) / sizeof(tests[0]));

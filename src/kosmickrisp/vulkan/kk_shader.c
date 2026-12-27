@@ -270,6 +270,12 @@ kk_provoking_vertex(const struct vk_graphics_pipeline_state *state)
              : KK_PROVOKING_FIRST;
 }
 
+static bool
+kk_pixel_interlock_msaa(void)
+{
+   return debug_get_bool_option("KK_PIXEL_INTERLOCK_MSAA", false);
+}
+
 /* Whether the pipeline's triangles are drawn wherever they touch a pixel. A
  * wireframe is not. */
 static bool
@@ -478,6 +484,8 @@ kk_hash_graphics_state(struct vk_physical_device *device,
             KK_HASH(c, (uint32_t)state->rs->polygon_mode);
             KK_HASH(c, (uint32_t)kk_provoking_vertex(state));
             KK_HASH(c, state->vp != NULL && state->vp->depth_clip_negative_one_to_one);
+            KK_HASH(c, (bool)BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE));
+            KK_HASH(c, (bool)BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE));
          }
       }
       KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
@@ -497,6 +505,7 @@ kk_hash_graphics_state(struct vk_physical_device *device,
 
    KK_HASH(c, (uint32_t)kk_make_feature_key(enabled_features, pdev));
    KK_HASH(c, pdev->write_masks);
+   KK_HASH(c, kk_pixel_interlock_msaa());
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
 }
@@ -877,6 +886,18 @@ lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
    return true;
 }
 
+static bool
+kk_fs_reads_coverage(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_sample_mask_in)
+               return true;
+   return false;
+}
+
 static void
 kk_lower_fs(struct kk_device *dev, nir_shader *nir,
             const struct vk_graphics_pipeline_state *state)
@@ -888,6 +909,7 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
 
    /* Blending in the shader sets it too, which is not the program's wish. */
    const bool per_sample = nir->info.fs.uses_sample_shading;
+   const bool reads_coverage = kk_fs_reads_coverage(nir);
 
    /* Must be lowered before blending */
    if (state->ms) {
@@ -981,7 +1003,7 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
    }
 
    if (!per_sample && state->ms && state->ms->rasterization_samples > 1)
-      NIR_PASS(_, nir, kk_nir_write_once_a_pixel);
+      NIR_PASS(_, nir, kk_nir_write_once_a_pixel, reads_coverage);
 
    /* KK_WORKAROUND_5 */
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(5)))
@@ -2035,7 +2057,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
     * pixels where triangles meet. */
    if (stage == MESA_SHADER_FRAGMENT && state && state->ms && state->ms->rasterization_samples > 1 &&
        (nir->info.fs.pixel_interlock_ordered || nir->info.fs.pixel_interlock_unordered) &&
-       !debug_get_bool_option("KK_PIXEL_INTERLOCK_MSAA", false)) {
+       !kk_pixel_interlock_msaa()) {
       mesa_loge("kk: refused: a fragment shader with pixel interlock and %u samples a pixel; Metal orders by "
                 "sample. KK_PIXEL_INTERLOCK_MSAA=1 runs it all the same.",
                 state->ms->rasterization_samples);
@@ -3113,7 +3135,7 @@ kk_add_conservative(struct kk_device *dev, const struct vk_graphics_pipeline_sta
    const uint32_t flags = (vk_rasterization_state_depth_clip_enable(state->rs) ? KK_CONSERVATIVE_CLIP : 0) |
                           (negative ? KK_CONSERVATIVE_NEGATIVE_ONE : 0) |
                           (*conservative == 2 ? KK_CONSERVATIVE_SAMPLES : 0);
-   if (!kk_nir_conservative(gs, fs, flags, dynamic, kk_provoking_vertex(state) == KK_PROVOKING_LAST,
+   if (!kk_nir_conservative(gs, fs, flags, dynamic, BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE), kk_provoking_vertex(state) == KK_PROVOKING_LAST,
                             state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED)) {
       mesa_loge("kk: refused: conservative rasterization with outputs of a geometry shader named at run time, "
                 "or with 28 varyings and more and several samples a pixel");

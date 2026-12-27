@@ -1909,7 +1909,8 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
 
    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
        IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
-       conservative != gfx->conservative) {
+       conservative != gfx->conservative ||
+       (conservative && (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) || IS_DIRTY(RS_POLYGON_MODE)))) {
       /* Mapping of Vulkan clamp/clip combinations to Metal:
        * - Clamp Off, Clip Off:
        *     Use Metal's clamp mode with the viewport depth range set to [0, 1],
@@ -1939,9 +1940,13 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
          }
          desc->root.conservative.flags =
             (clip ? KK_CONSERVATIVE_CLIP : 0) |
-            (dyn->vp.depth_clip_negative_one_to_one ? KK_CONSERVATIVE_NEGATIVE_ONE : 0);
-         clamp |= clip;
-         clip = false;
+            (dyn->vp.depth_clip_negative_one_to_one ? KK_CONSERVATIVE_NEGATIVE_ONE : 0) |
+            (dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ? KK_CONSERVATIVE_LINES : 0);
+         /* a wireframe is not clipped yet but for its depth, if the fragment shader has that */
+         if (dyn->rs.polygon_mode == VK_POLYGON_MODE_FILL || conservative == 2) {
+            clamp |= clip;
+            clip = false;
+         }
       }
 
       enum mtl_depth_clip_mode mode =

@@ -77,7 +77,7 @@ struct state {
    uint8_t slot[5]; /* what the fragment shader needs with several samples */
    nir_def *test[5];
    uint32_t flags;
-   bool dynamic_clip, last_provokes, failed;
+   bool dynamic_clip, dynamic_lines, last_provokes, failed;
    bool flat; /* the depth is the fragment shader's */
 };
 
@@ -127,11 +127,53 @@ along(nir_builder *b, nir_def *v[3], nir_def *at)
    return nir_f2fN(b, nir_ffma(b, nir_channel(b, at, 1), nir_fsub(b, nir_f2f32(b, v[2]), first), x), bits);
 }
 
+typedef nir_def *vertices[NUM_TOTAL_VARYING_SLOTS][4][3];
+
+/* The triangle itself, for a wireframe that was asked for at run time. With several
+ * samples the viewport is the wide one, and the fragment shader has the depth and
+ * finds all pixels touched. */
+static void
+as_it_is(nir_builder *b, struct state *state, vertices v, nir_def *odd, nir_def *edges, nir_def *wide)
+{
+   for (unsigned i = 0; i < 3; i++) {
+      for (unsigned s = 0; s < NUM_TOTAL_VARYING_SLOTS; s++) {
+         for (unsigned c = 0; c < 4; c++) {
+            const struct out *o = &state->out[s][c];
+            if (!o->now)
+               continue;
+            const bool flat = s != VARYING_SLOT_POS && (state->in.flat[s] >> c & 1 || s == VARYING_SLOT_VIEWPORT ||
+                                                         s == VARYING_SLOT_LAYER);
+            nir_def *value = v[s][c][i];
+            if (flat)
+               value = state->last_provokes ? nir_bcsel(b, odd, v[s][c][1], v[s][c][2]) : v[s][c][0];
+            if (s == VARYING_SLOT_POS && edges && c < 2)
+               value = nir_fmul(b, value, nir_channel(b, wide, c));
+            if (s == VARYING_SLOT_POS && edges && c == 2 && state->flat)
+               value = nir_fmul_imm(b, v[s][3][i], 0.5);
+            nir_store_output(b, value, nir_imm_int(b, o->offset), .io_semantics = o->sem, .src_type = o->type,
+                             .component = c);
+         }
+      }
+      if (edges) {
+         nir_def *all[16];
+         for (unsigned k = 0; k < 16; k++)
+            all[k] = k < 9 || k == 15 ? nir_imm_float(b, 0)
+                     : k < 11 ? nir_channel(b, edges, k) : nir_imm_float(b, k < 13 ? -1e30f : 1e30f);
+         for (unsigned k = 0; k < 5; k++)
+            nir_store_output(b, k < 4 ? nir_vec(b, all + 4 * k, 4) : state->test[4], nir_imm_int(b, 0),
+                             .src_type = nir_type_float32,
+                             .io_semantics = {.location = state->slot[k], .num_slots = 1});
+      }
+      nir_emit_vertex(b, 0);
+   }
+   nir_end_primitive(b, 0);
+}
+
 /* The triangle of three kept vertices, in the order given. */
 static void
 outline(nir_builder *b, struct state *state, nir_def *odd)
 {
-   nir_def *v[NUM_TOTAL_VARYING_SLOTS][4][3] = {0};
+   vertices v = {0};
    for (unsigned s = 0; s < NUM_TOTAL_VARYING_SLOTS; s++) {
       for (unsigned c = 0; c < 4; c++) {
          const struct out *o = &state->out[s][c];
@@ -152,17 +194,21 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
    }
    nir_def *root = nir_load_buffer_ptr_kk(b, 1, 64, .binding = 0);
    nir_def *port = v[VARYING_SLOT_VIEWPORT][0][0];
+   if (port && state->last_provokes)
+      port = nir_bcsel(b, odd, v[VARYING_SLOT_VIEWPORT][0][1], v[VARYING_SLOT_VIEWPORT][0][2]);
    port = port ? nir_umin_imm(b, nir_u2u32(b, port), KK_MAX_VIEWPORTS - 1) : nir_imm_int(b, 0);
    size = nir_load_global_constant(
       b, 2, 32,
       nir_iadd(b, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, conservative.viewport_size)),
                nir_u2u64(b, nir_imul_imm(b, port, 8))), .align_mul = 4);
    nir_def *flags = nir_imm_int(b, state->flags);
+   nir_def *now = NULL;
+   if (state->dynamic_clip || state->dynamic_lines)
+      now = nir_load_global_constant(
+         b, 1, 32, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, conservative.flags)),
+         .align_mul = 4);
    if (state->dynamic_clip)
-      flags = nir_ior_imm(
-         b, nir_load_global_constant(
-            b, 1, 32, nir_iadd_imm(b, root, offsetof(struct kk_root_descriptor_table, conservative.flags)),
-            .align_mul = 4), state->flags & KK_CONSERVATIVE_SAMPLES);
+      flags = nir_ior_imm(b, nir_iand_imm(b, now, ~KK_CONSERVATIVE_LINES), state->flags & KK_CONSERVATIVE_SAMPLES);
    nir_def *planes = libkk_conservative_planes(b, p[0], p[1], p[2], size);
    nir_def *whole = libkk_conservative_corners(b, p[0], p[1], p[2], size, flags, planes);
    nir_def *line = NULL, *place = NULL, *wide = NULL;
@@ -175,6 +221,13 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
                   nir_u2u64(b, nir_imul_imm(b, port, 16))), .align_mul = 4);
       line = libkk_conservative_line(b, whole, planes);
       state->test[4] = libkk_conservative_depth(b, p[0], p[1], p[2], planes, place, flags, port);
+   }
+
+   if (state->dynamic_lines) {
+      nir_push_if(b, nir_test_mask(b, now, KK_CONSERVATIVE_LINES));
+      as_it_is(b, state, v, odd, line ? libkk_conservative_edges(b, whole, planes, place, nir_imm_float(b, 0), nir_imm_int(b, 0)) : NULL,
+               wide);
+      nir_push_else(b, NULL);
    }
 
    nir_variable *part = nir_local_variable_create(b->impl, glsl_uint_type(), "part");
@@ -240,6 +293,8 @@ outline(nir_builder *b, struct state *state, nir_def *odd)
    nir_pop_loop(b, NULL);
    nir_end_primitive(b, 0);
    nir_pop_loop(b, NULL);
+   if (state->dynamic_lines)
+      nir_pop_if(b, NULL);
 }
 
 static void
@@ -366,12 +421,13 @@ test_pixels(nir_shader *fs, const struct state *state, bool write_depth)
 /* gs and fs with their inputs and outputs lowered and linked. False when it
  * cannot be done. */
 bool
-kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic_clip, bool last_provokes,
-                    bool has_depth)
+kk_nir_conservative(nir_shader *gs, nir_shader *fs, uint32_t flags, bool dynamic_clip, bool dynamic_lines,
+                    bool last_provokes, bool has_depth)
 {
    struct state *state = rzalloc(NULL, struct state);
    state->flags = flags;
    state->dynamic_clip = dynamic_clip;
+   state->dynamic_lines = dynamic_lines;
    state->last_provokes = last_provokes;
    state->flat = !has_depth || !fs->info.fs.early_fragment_tests;
    nir_shader_intrinsics_pass(fs, gather, nir_metadata_all, &state->in);
