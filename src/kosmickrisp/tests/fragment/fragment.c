@@ -430,7 +430,12 @@ static void touch(unsigned how, uint32_t samples)
             /* With several samples w is held still in the pixels that the line goes
              * through where the plane is behind the eye. */
             const double slope = (fabs(c[0][0] + c[1][0] + c[2][0]) + fabs(c[0][1] + c[1][1] + c[2][1])) / fabs(det) * 2 / S;
-            const bool on_line = samples > 1 && over < 0.55 * slope;
+            /* With one, 1 / w is no less than 1/16 of that of the largest w. */
+            const double largest = fmax(v[3 * i][3], fmax(v[3 * i + 1][3], v[3 * i + 2][3]));
+            const bool on_line = samples > 1 ? over < 0.55 * slope : over * largest < 1 / 16.0 + 1e-3;
+            if (bad && !on_line && getenv("TOUCH_SAY"))
+               printf("BAD kind %u round %u over %g slope %g most %g gap %g steep %g a %g/%g b %g/%g z %g/%g w %g x %g\n", i, round, over,
+                      slope, most, gap, steep, fabs(f[1] - a), ea, fabs(f[2] - b), 2 * ea, fabs(f[4] - z), e, fabs(f[5] - over), fabs(f[3] - X));
             wrong += bad && !on_line;
             horizon += bad && on_line;
          }

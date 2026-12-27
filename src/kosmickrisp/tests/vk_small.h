@@ -44,7 +44,7 @@ static void *symbol(const char *n)
    X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(ResetCommandPool) X(CmdBindPipeline) \
    X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) X(CmdPipelineBarrier) X(CmdCopyBufferToImage) \
    X(CmdCopyImageToBuffer) X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdBeginRendering) X(CmdEndRendering) X(CmdDraw) \
-   X(CmdSetViewport) X(CmdSetScissor) X(GetDeviceQueue) X(QueueSubmit) X(QueueWaitIdle) X(QueueBindSparse) \
+   X(CmdSetViewport) X(CmdSetScissor) X(CmdSetDepthTestEnable) X(GetDeviceQueue) X(QueueSubmit) X(QueueWaitIdle) X(QueueBindSparse) \
    X(CreateSemaphore) X(DeviceWaitIdle) X(DestroyDevice) X(CmdClearColorImage)
 #define X(n) static PFN_vk##n n##_;
 FNS(X)
@@ -76,9 +76,11 @@ static unsigned bad, checks;
       }                                                                       \
    } while (0)
 
-static uint32_t rnd(void)
+__attribute__((unused)) static uint32_t rnd(void)
 {
-   static uint32_t s = 7;
+   static uint32_t s;
+   if (!s) /* SEED: other random content */
+      s = getenv("SEED") && atoi(getenv("SEED")) ? (uint32_t)atoi(getenv("SEED")) : 7;
    s = s * 1664525u + 1013904223u;
    return s >> 8;
 }
@@ -242,7 +244,7 @@ static VkShaderModule module(const uint32_t *code, size_t size)
    return m;
 }
 
-static VkPipeline compute(const uint32_t *code, size_t size)
+__attribute__((unused)) static VkPipeline compute(const uint32_t *code, size_t size)
 {
    VkPipeline p;
    OK(CreateComputePipelines_(dev, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
