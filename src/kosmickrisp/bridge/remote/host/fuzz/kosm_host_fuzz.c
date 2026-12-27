@@ -3803,7 +3803,7 @@ main(int argc, char **argv)
    if (!strcmp(argv[1], "ready-stop"))
       return test_ready_stop();
    if (!strcmp(argv[1], "progress"))
-      return test_progress();
+      return test_progress(argc < 3 || strcmp(argv[2], "no-workers"));
    if (!strcmp(argv[1], "crashes"))
       return test_crashes();
    if (!strcmp(argv[1], "pipe-async"))

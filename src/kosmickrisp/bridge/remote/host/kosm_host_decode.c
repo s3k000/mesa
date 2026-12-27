@@ -778,6 +778,13 @@ region_answer(struct kh_ctx *c, const struct kosm_k_region_new *rn, uint64_t gpu
 }
 
 #include "kosm_host_map.h"
+/* kosm_device_page.builds_done, but for what Metal builds (kosm_host_pipelines_count) */
+static void
+build_done(struct kosm_host *h)
+{
+   atomic_fetch_add_explicit((_Atomic uint64_t *)&h->dp->builds_done, 1, memory_order_release);
+}
+
 #include "kosm_host_pipe_async.h"
 
 void
@@ -1753,13 +1760,13 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
    }
    struct kosm_create_library rec = *l;
    struct kh_pipe_async *pa = c->host->pipe_async;
+   /* Fast hit stays synchronous on the ring thread. */
+   o->mtl = kosm_host_library_lookup(c->host->pipelines, &rec, copy);
+   if (o->mtl) {
+      free(copy);
+      return publish(c, o);
+   }
    if (pa) {
-      /* Fast hit stays synchronous on the ring thread. */
-      o->mtl = kosm_host_library_lookup(c->host->pipelines, &rec, copy);
-      if (o->mtl) {
-         free(copy);
-         return publish(c, o);
-      }
       /* Too much waits for the workers already: this one here, which holds the
        * ring back until they have caught up a little. */
       const bool taken = pipe_blob_take(pa, l->size);
@@ -1786,6 +1793,7 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
       }
    }
    o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
+   build_done(c->host);
    free(copy);
    if (!o->mtl)
       atomic_fetch_add(&c->host->st.refusals, 1);

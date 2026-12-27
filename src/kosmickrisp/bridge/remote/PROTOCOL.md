@@ -1271,9 +1271,11 @@ numbers tell a guest whether its work gets on; both only grow, and wake nobody:
   hold it back. It is never behind `consumed` if that is read first. A commit is with the GPU once
   `encoded` has reached the end of its record, so only from then on may a guest hold the time it
   takes against the GPU. A commit that needs an unfinished build stays before it.
-- `kosm_device_page.builds_done` (offset 288): +1 for every library, function and pipeline the
-  workers are done with, built, refused by Metal or given up with its context. It counts for all
-  programs, as they share the workers: a queue of another program's builds is no standstill.
+- `kosm_device_page.builds_done` (offset 288): +1 for every library compiled and every function
+  found by a worker, for every pipeline when Metal has built or refused it, and for each of them that
+  is given up with its context. What the helper had already is no build and does not count. It counts
+  for all programs, as they share the workers: a queue of another program's builds is no standstill,
+  and neither is a command buffer that waits for several long builds, as long as one of them ends.
 
 An old helper leaves both 0 and the bit clear. An old guest reads neither.
 

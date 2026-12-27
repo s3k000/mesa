@@ -196,6 +196,7 @@ struct kosm_host_pipelines {
    uint64_t dirty_ns;            /* since when; on save_queue */
    _Atomic uint64_t generation;  /* bumps at each build end, for the save delay */
    _Atomic int pending;          /* builds and archiver builds not ended */
+   _Atomic uint64_t *builds;     /* kosm_host_pipelines_count(), or NULL */
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
@@ -1030,6 +1031,12 @@ library_key(const struct kosm_create_library *rec, const void *bytes,
 
 static void save_later(struct kosm_host_pipelines *p);
 
+void
+kosm_host_pipelines_count(struct kosm_host_pipelines *p, _Atomic uint64_t *builds)
+{
+   p->builds = builds;
+}
+
 mtl_library *
 kosm_host_library_lookup(struct kosm_host_pipelines *p, const struct kosm_create_library *rec,
                          const void *bytes)
@@ -1319,6 +1326,8 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
          fprintf(stderr, "kosm: %s pipeline refused: no function\n", what);
       atomic_store_explicit(&pl->state, PL_REFUSED, memory_order_release);
    }
+   if (p->builds)
+      atomic_fetch_add_explicit(p->builds, 1, memory_order_release);
    atomic_fetch_add(&p->generation, 1);
    atomic_fetch_sub(&p->pending, 1);
    pl->start = nil;

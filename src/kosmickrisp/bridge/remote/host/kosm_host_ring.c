@@ -2259,6 +2259,8 @@ kosm_host_start(const struct kosm_host_config *config)
       return NULL;
    }
    h->pipelines = kosm_host_pipelines_create(h->device, config->archive_path);
+   if (h->pipelines)
+      kosm_host_pipelines_count(h->pipelines, (_Atomic uint64_t *)&h->dp->builds_done);
    if (!h->pipelines) {
       kh_log(h, KOSM_HOST_LOG_ERROR, "no pipeline module");
       mtl_release(h->device);
