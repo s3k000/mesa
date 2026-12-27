@@ -51,6 +51,18 @@ VkResult kk_tiled_image_create(struct kk_device *dev, struct kk_image *image);
 uint64_t kk_tiled_image_size(const struct kk_image *image);
 VkSparseImageMemoryRequirements kk_tiled_image_requirements(const struct kk_image *image);
 
+/* Metal tells the residency code of a texture's read, not of a buffer's. So a
+ * sparse buffer that may have texel views has a texture beside it that nothing
+ * reads or writes the texels of, and every binding of the buffer binds the same
+ * memory to the texture's tiles: tile n of the buffer is the one at n %
+ * KK_RESIDENCY_COLS, n / KK_RESIDENCY_COLS % KK_RESIDENCY_ROWS of the layer
+ * n / (KK_RESIDENCY_COLS * KK_RESIDENCY_ROWS). */
+#define KK_RESIDENCY_TEXELS 64u /* a tile's side with 16 bytes a texel */
+#define KK_RESIDENCY_COLS   256u
+#define KK_RESIDENCY_ROWS   256u
+struct kk_buffer;
+VkResult kk_tiled_buffer_residency_create(struct kk_device *dev, struct kk_buffer *buffer);
+
 VkResult kk_tiled_queue_bind(struct kk_queue *queue, const struct vk_queue_submit *submit,
                              bool *bound);
 

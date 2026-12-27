@@ -27,6 +27,9 @@ struct kk_buffer_view {
     * texture before the view's first: see kk_texel_buffer_descriptor. */
    bool three_component;
    uint8_t first_texel;
+   /* Where the texture starts in the buffer, and the size of its texels. */
+   uint64_t texture_offset_B;
+   uint8_t texel_log2_B;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer_view, vk.base, VkBufferView,

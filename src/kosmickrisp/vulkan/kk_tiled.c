@@ -144,6 +144,36 @@ kk_tiled_image_requirements(const struct kk_image *image)
    return r;
 }
 
+VkResult
+kk_tiled_buffer_residency_create(struct kk_device *dev, struct kk_buffer *buffer)
+{
+   if (!(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) ||
+       !(buffer->vk.usage & (VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+                             VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT)))
+      return VK_SUCCESS;
+   const uint64_t tiles = DIV_ROUND_UP(buffer->vk.size, KK_TILE_B);
+   const uint32_t layer = KK_RESIDENCY_COLS * KK_RESIDENCY_ROWS;
+   const enum pipe_format format = PIPE_FORMAT_R32G32B32A32_UINT;
+   const struct kk_image_layout layout = {
+      .width_px = (uint32_t)MIN2(tiles, KK_RESIDENCY_COLS) * KK_RESIDENCY_TEXELS,
+      .height_px = (uint32_t)MIN2(DIV_ROUND_UP(tiles, KK_RESIDENCY_COLS), KK_RESIDENCY_ROWS) *
+                   KK_RESIDENCY_TEXELS,
+      .depth_px = 1,
+      .layers = (uint32_t)DIV_ROUND_UP(tiles, layer),
+      .type = MTL_TEXTURE_TYPE_2D_ARRAY,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .usage = MTL_TEXTURE_USAGE_SHADER_READ,
+      .format = {.pipe = format, .mtl = kk_get_va_format(format)->mtl_pixel_format},
+      .swizzle = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W},
+   };
+   buffer->residency = kosm_tiled_texture(dev->mtl_handle, &layout);
+   if (!buffer->residency)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   buffer->residency_gpu_resource_id = mtl_texture_get_gpu_resource_id(buffer->residency);
+   return VK_SUCCESS;
+}
+
 /* ---- vkQueueBindSparse -------------------------------------------------- */
 
 struct bind {
@@ -189,6 +219,31 @@ bind_numbers(struct bind *b, const struct kk_image *image, uint64_t n, uint64_t 
          .width = (uint32_t)MIN2(count, t->w[l] - x), .height = 1};
       if (x == 0 && count >= t->w[l])
          box.height = (uint32_t)MIN2(count / t->w[l], t->h[l] - y);
+      const VkResult result = bind_box(b, &box, memory, offset);
+      if (result != VK_SUCCESS)
+         return result;
+      const uint32_t done = box.width * box.height;
+      n += done;
+      count -= done;
+      offset += memory ? (uint64_t)done * KK_TILE_B : 0;
+   }
+   return VK_SUCCESS;
+}
+
+/* The same for the texture beside a buffer (kk_tiled.h). */
+static VkResult
+bind_residency(struct bind *b, const struct kk_buffer *buffer, uint64_t n, uint64_t count,
+               VkDeviceMemory memory, uint64_t offset)
+{
+   while (buffer->residency && count) {
+      const uint32_t layer = KK_RESIDENCY_COLS * KK_RESIDENCY_ROWS;
+      const uint32_t in = (uint32_t)(n % layer);
+      struct kosm_tiles_box box = {
+         .texture = buffer->residency, .slice = (uint32_t)(n / layer),
+         .x = in % KK_RESIDENCY_COLS, .y = in / KK_RESIDENCY_COLS, .height = 1};
+      box.width = (uint32_t)MIN2(count, KK_RESIDENCY_COLS - box.x);
+      if (box.width == KK_RESIDENCY_COLS)
+         box.height = (uint32_t)MIN2(count / KK_RESIDENCY_COLS, KK_RESIDENCY_ROWS - box.y);
       const VkResult result = bind_box(b, &box, memory, offset);
       if (result != VK_SUCCESS)
          return result;
@@ -252,6 +307,8 @@ kk_tiled_queue_bind(struct kk_queue *queue, const struct vk_queue_submit *submit
          const struct kosm_tiles_box box = {.buffer = buffer->metal.handle, .x = (uint32_t)first,
                                             .width = (uint32_t)count, .height = 1};
          result = bind_box(&b, &box, m->memory, m->memoryOffset);
+         if (result == VK_SUCCESS)
+            result = bind_residency(&b, buffer, first, count, m->memory, m->memoryOffset);
          *bound = true;
       }
    }

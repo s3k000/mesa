@@ -36,6 +36,10 @@ struct kk_buffer {
       uint64_t offset;
    } metal;
 
+   /* Of a sparse buffer: the texture that tells what is bound (kk_tiled.h). */
+   mtl_texture *residency;
+   uint64_t residency_gpu_resource_id;
+
    /* The pages of a buffer bound to memory without pages
     * (kk_buffer_take_pages): a range of a chunk that small buffers share,
     * or a bo of the buffer's own. Neither for any other buffer. */

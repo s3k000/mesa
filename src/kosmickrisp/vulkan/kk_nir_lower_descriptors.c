@@ -31,6 +31,10 @@
 
 #include "vulkan/vulkan_core.h"
 
+#if KK_REMOTE
+#include "kk_tiled.h"
+#endif
+
 struct lower_descriptors_ctx {
    const struct kk_descriptor_set_layout *set_layouts[KK_MAX_SETS];
    uint32_t used_tex_sets_mask;
@@ -797,6 +801,61 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    }
 }
 
+#if KK_REMOTE
+/* The residency code of texel x of a texel buffer's texture, which the
+ * descriptor at desc is of: that of its tile in the texture beside the sparse
+ * buffer (kk_tiled.h). Where there is none, there is memory. */
+static nir_def *
+texel_buffer_residency(nir_builder *b, nir_def *desc, nir_def *x, unsigned bits,
+                       struct lower_descriptors_ctx *ctx)
+{
+   nir_def *addr = nir_iadd_imm(b, desc, offsetof(struct kk_texel_buffer_descriptor, residency_gpu_resource_id));
+   nir_def *id = load_speculatable(b, 1, 64, addr, 8);
+   nir_push_if(b, nir_ine_imm(b, id, 0));
+   nir_def *where = load_speculatable(
+      b, 2, 32, nir_iadd_imm(b, desc, offsetof(struct kk_texel_buffer_descriptor, residency_tile)), 8);
+   nir_def *at = nir_channel(b, where, 1);
+   nir_def *byte = nir_iadd(b, nir_ishl(b, nir_u2u64(b, x), nir_ushr_imm(b, at, 16)),
+                            nir_u2u64(b, nir_iand_imm(b, at, 0xffff)));
+   nir_def *tile = nir_iadd(b, nir_u2u32(b, nir_ushr_imm(b, byte, 16)), nir_channel(b, where, 0));
+   nir_def *row = nir_udiv_imm(b, tile, KK_RESIDENCY_COLS);
+   nir_def *p = nir_vec3(b, nir_imul_imm(b, nir_umod_imm(b, tile, KK_RESIDENCY_COLS), KK_RESIDENCY_TEXELS),
+                         nir_imul_imm(b, nir_umod_imm(b, row, KK_RESIDENCY_ROWS), KK_RESIDENCY_TEXELS),
+                         nir_udiv_imm(b, row, KK_RESIDENCY_ROWS));
+   nir_def *handle = nir_load_texture_handle_kk(b, 1, 64, addr, .dest_type = nir_type_uint32,
+                                                .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true);
+   nir_tex_instr *txf = nir_tex_instr_create(b->shader, 3);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txf->is_array = true;
+   txf->is_sparse = true;
+   txf->coord_components = 3;
+   txf->dest_type = nir_type_uint32;
+   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, p);
+   txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&txf->instr, &txf->def, nir_tex_instr_dest_size(txf), 32);
+   nir_builder_instr_insert(b, &txf->instr);
+   nir_def *code = nir_u2uN(b, nir_channel(b, &txf->def, 4), bits);
+   nir_push_else(b, NULL);
+   nir_def *there = nir_imm_intN_t(b, 0, bits);
+   nir_pop_if(b, NULL);
+   ctx->added_control_flow = true;
+   return nir_if_phi(b, code, there);
+}
+
+/* def, a sparse read of a texel buffer, becomes value with code behind it. */
+static void
+replace_sparse(nir_builder *b, nir_def *def, nir_def *value, nir_def *code)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < value->num_components; i++)
+      c[i] = nir_channel(b, value, i);
+   c[value->num_components] = code;
+   nir_def_replace(def, nir_vec(b, c, value->num_components + 1));
+}
+#endif
+
 /* A texel buffer fetch or size. The descriptor says at run time where in the
  * texture the view starts and whether an element is three texels of it (see
  * kk_texel_buffer_descriptor). Such a fetch reads three texels and sets alpha
@@ -834,9 +893,28 @@ lower_texel_buffer_layout(nir_builder *b, nir_tex_instr *tex,
    nir_def *coord = tex->src[coord_idx].src.ssa;
    unsigned n = tex->def.num_components, bits = tex->def.bit_size;
 
+#if KK_REMOTE
+   if (tex->is_sparse) {
+      nir_def *desc = load_resource_addr(b, 1, 64, deref, 0, ctx);
+      /* Of a three component element, its first and its last byte's. */
+      nir_def *x = nir_uadd_sat(b, nir_bcsel(b, three, nir_imul_imm(b, coord, 3), coord), first_texel);
+      nir_def *end = nir_uadd_sat(b, x, nir_bcsel(b, three, nir_imm_int(b, 2), nir_imm_int(b, 0)));
+      nir_def *code = nir_ior(b, texel_buffer_residency(b, desc, x, bits, ctx),
+                              texel_buffer_residency(b, desc, end, bits, ctx));
+      nir_tex_instr *plain = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      plain->is_sparse = false;
+      plain->def.num_components = n - 1;
+      nir_builder_instr_insert(b, &plain->instr);
+      replace_sparse(b, &tex->def, &plain->def, code);
+      tex = plain;
+      b->cursor = nir_before_instr(&tex->instr);
+      n--;
+   }
+#endif
+
    ctx->added_control_flow = true;
    nir_push_if(b, three);
-   nir_def *comps[5], *missing = NULL;
+   nir_def *comps[4];
    {
       /* An index past the last element stays past it after the multiply and
        * the at most KK_MIN_TEXEL_BUFFER_ALIGNMENT + 2 added to it. */
@@ -852,16 +930,10 @@ lower_texel_buffer_layout(nir_builder *b, nir_tex_instr *tex,
          part->src[coord_idx].src = nir_src_for_ssa(index);
          nir_builder_instr_insert(b, &part->instr);
          comps[c] = nir_channel(b, &part->def, 0);
-         if (tex->is_sparse) {
-            nir_def *code = nir_channel(b, &part->def, n - 1);
-            missing = missing ? nir_ior(b, missing, code) : code;
-         }
       }
       comps[3] = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float
                     ? nir_imm_floatN_t(b, 1.0, bits)
                     : nir_imm_intN_t(b, 1, bits);
-      if (missing)
-         comps[n - 1] = missing;
    }
    nir_def *rgb = nir_vec(b, comps, n);
    nir_push_else(b, NULL);
@@ -1007,9 +1079,17 @@ static void
 lower_image_residency(nir_builder *b, nir_intrinsic_instr *intr, nir_def *resource_addr,
                       nir_alu_type type, struct lower_descriptors_ctx *ctx)
 {
-   if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
-      return;
    b->cursor = nir_before_instr(&intr->instr);
+   if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+      nir_def *x = nir_u2u32(b, nir_channel(b, intr->src[1].ssa, 0));
+      nir_def *code = texel_buffer_residency(b, resource_addr, x, intr->def.bit_size, ctx);
+      nir_intrinsic_instr *plain = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      plain->intrinsic = nir_intrinsic_bindless_image_load;
+      plain->def.num_components = --plain->num_components;
+      nir_builder_instr_insert(b, &plain->instr);
+      replace_sparse(b, &intr->def, &plain->def, code);
+      return;
+   }
    nir_intrinsic_instr *own = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
    nir_builder_instr_insert(b, &own->instr);
    nir_def *level = load_speculatable(

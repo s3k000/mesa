@@ -19,6 +19,9 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
+#if KK_REMOTE
+#include "kk_tiled.h"
+#endif
 #include "kk_image_view.h"
 #include "kk_image.h"
 #if KK_SPARSE_R64
@@ -752,6 +755,15 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
          desc.layout =
             (view->three_component ? KK_TEXEL_BUFFER_THREE_COMPONENT : 0u) |
             ((uint32_t)view->first_texel << KK_TEXEL_BUFFER_FIRST_SHIFT);
+#if KK_REMOTE
+         const struct kk_buffer *buffer = container_of(view->vk.buffer, struct kk_buffer, vk);
+         if (buffer->residency_gpu_resource_id) {
+            desc.residency_gpu_resource_id = buffer->residency_gpu_resource_id;
+            desc.residency_tile = (uint32_t)(view->texture_offset_B / KK_TILE_B);
+            desc.residency_at = (uint32_t)(view->texture_offset_B % KK_TILE_B) |
+                                (uint32_t)view->texel_log2_B << 16;
+         }
+#endif
 #if KK_PVG
          uint64_t gpu_id = pvg_get_or_place_tex_id(&view->texel_buffer_gpu_id,
                                                    view->mtl_texel_buffer_handle);

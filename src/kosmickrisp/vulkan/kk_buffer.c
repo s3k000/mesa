@@ -217,12 +217,21 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
 
 #if KK_REMOTE
    if (pdev->tiled && (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
-      buffer->metal.handle = kosm_tiled_buffer(dev->mtl_handle, buffer->vk.size);
+      /* A tile more, which stays empty: Metal rounds a texel view's offset and
+       * its size up to 16 KiB each before it compares them with the end. */
+      buffer->metal.handle =
+         kosm_tiled_buffer(dev->mtl_handle, align64(buffer->vk.size, KK_TILE_B) + KK_TILE_B);
       if (!buffer->metal.handle) {
          vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
       buffer->vk.device_address = mtl_buffer_get_gpu_address(buffer->metal.handle);
+      const VkResult result = kk_tiled_buffer_residency_create(dev, buffer);
+      if (result != VK_SUCCESS) {
+         mtl_release(buffer->metal.handle);
+         vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+         return result;
+      }
    }
 #endif
 #if KK_REMOTE && !defined(_WIN32)
@@ -261,6 +270,10 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
 #if KK_RAY_QUERY
    kk_as_forget_input(dev, buffer);
+#endif
+#if KK_REMOTE
+   if (buffer->residency)
+      mtl_release(buffer->residency);
 #endif
    if (buffer->metal.handle)
       mtl_release(buffer->metal.handle);

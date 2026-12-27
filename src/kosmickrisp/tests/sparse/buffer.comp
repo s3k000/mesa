@@ -1,17 +1,33 @@
 #version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_spirv_intrinsics : require
 // One word of each tile of a sparse buffer, through every way there is to a buffer.
+// The texel buffers start shift words into it.
+// GLSL has no residency codes for texel buffers, SPIR-V has.
+struct Sparse { uint code; uvec4 texel; };
+spirv_instruction(capabilities = [41], id = 313) Sparse sparse_fetch(utextureBuffer t, int x);
+spirv_instruction(capabilities = [41], id = 320) Sparse sparse_read(readonly uimageBuffer s, int x);
+spirv_instruction(capabilities = [41], id = 316) bool resident(uint code);
 layout(local_size_x = 8) in;
-layout(push_constant) uniform P { uint count, word, write; };
+layout(push_constant) uniform P { uint count, word, write, shift; };
 layout(set = 0, binding = 0, std430) buffer Out { uvec4 o[]; };
 layout(set = 0, binding = 1, std430) buffer Buf { uint b[]; };
-layout(set = 0, binding = 2) uniform usamplerBuffer t;
+layout(set = 0, binding = 2) uniform utextureBuffer t;
 layout(set = 0, binding = 3, r32ui) uniform uimageBuffer s;
+layout(set = 0, binding = 3) readonly uniform uimageBuffer q;
 void main() {
    uint i = gl_GlobalInvocationID.x;
    if (i >= count) return;
    uint at = i * 16384 + word;
+   if (at < shift) return;
+   int x = int(at - shift);
    if (write == 1) b[at] = 1000 + i;
-   else if (write == 2) imageStore(s, int(at), uvec4(2000 + i));
-   else if (write == 3) o[i].x = imageAtomicAdd(s, int(at), 1);
-   else o[i] = uvec4(b[at], texelFetch(t, int(at)).x, imageLoad(s, int(at)).x, texelFetch(t, int(at)).w);
+   else if (write == 2) imageStore(s, x, uvec4(2000 + i));
+   else if (write == 3) o[i].x = imageAtomicAdd(s, x, 1);
+   else {
+      const Sparse f = sparse_fetch(t, x), r = sparse_read(q, x);
+      o[i] = uvec4(b[at], texelFetch(t, x).x, imageLoad(s, x).x,
+                   (resident(f.code) ? 1 : 0) | (resident(r.code) ? 2 : 0) |
+                   (f.texel == texelFetch(t, x) && r.texel == imageLoad(s, x) ? 4 : 0));
+   }
 }

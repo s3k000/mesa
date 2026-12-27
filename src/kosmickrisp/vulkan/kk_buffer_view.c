@@ -204,6 +204,8 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
          },
       .linear_stride_B = view->vk.range + skip_B,
    };
+   view->texture_offset_B = mtl_offset_B;
+   view->texel_log2_B = util_logbase2(util_format_get_blocksize(p_format));
    view->mtl_texel_buffer_handle = mtl_new_texture_with_descriptor_linear(
       buffer->metal.handle, &layout, mtl_offset_B);
    if (!view->mtl_texel_buffer_handle) {

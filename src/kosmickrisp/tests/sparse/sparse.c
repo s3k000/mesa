@@ -17,6 +17,7 @@
 #include <string.h>
 
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 static void *symbol(const char *n)
 {
@@ -35,6 +36,7 @@ static void *symbol(const char *n)
 #endif
 
 #include "buffer_comp.h"
+#include "feedback_frag.h"
 #include "fill_frag.h"
 #include "fill_vert.h"
 #include "image_float_comp.h"
@@ -144,7 +146,7 @@ static struct buf out, staging;
 static VkDescriptorSetLayout set_layout;
 static VkPipelineLayout layout;
 static VkDescriptorPool sets;
-static VkPipeline p_buffer, p_uint, p_float, p_fill;
+static VkPipeline p_buffer, p_uint, p_float, p_fill, p_feedback;
 static VkSampler nearest, linear;
 
 struct push { uint32_t tiles[2], tile[2], size[2], level, layer, off, write; };
@@ -271,16 +273,22 @@ static void test_buffer(void)
          (unsigned long long)r.size);
    VkDeviceMemory heap = memory(HT * TILE, r.memoryTypeBits & pr.memoryTypeBits, false);
    OK(BindBufferMemory_(dev, placed, heap, 0));
-   VkDescriptorSet s = set();
-   VkBufferView v;
-   OK(CreateBufferView_(dev, &(VkBufferViewCreateInfo){VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = b,
-                                                       .format = VK_FORMAT_R32_UINT, .range = VK_WHOLE_SIZE}, NULL, &v));
-   const VkDescriptorBufferInfo bi = {b, 0, VK_WHOLE_SIZE};
-   UpdateDescriptorSets_(dev, 3, (VkWriteDescriptorSet[]){
-      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, s, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi},
-      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, s, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &v},
-      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, s, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &v}},
-      0, NULL);
+   const uint32_t shifts[3] = {0, 3, 16384 + 64}; /* words before a view */
+   VkBufferView views[3];
+   VkDescriptorSet sets_of[3];
+   for (uint32_t i = 0; i < 3; i++) {
+      VkBufferView *v = &views[i];
+      VkDescriptorSet s = sets_of[i] = set();
+      OK(CreateBufferView_(dev, &(VkBufferViewCreateInfo){
+         VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = b, .format = VK_FORMAT_R32_UINT,
+         .offset = shifts[i] * 4, .range = VK_WHOLE_SIZE}, NULL, v));
+      const VkDescriptorBufferInfo bi = {b, 0, VK_WHOLE_SIZE};
+      UpdateDescriptorSets_(dev, 3, (VkWriteDescriptorSet[]){
+         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, s, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi},
+         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, s, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, v},
+         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, s, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, v}},
+         0, NULL);
+   }
 
    int behind[BT];
    uint32_t content[HT];
@@ -304,23 +312,27 @@ static void test_buffer(void)
       begin();
       const uint32_t word = rnd() % 16384;
       const uint32_t kind = round % 4; /* 0 only reads, 1..3 a write first */
+      const uint32_t shift = shifts[round % 3];
+      VkDescriptorSet s = sets_of[round % 3];
       if (kind) {
-         dispatch(p_buffer, s, (uint32_t[]){BT, word, kind}, 12, BT);
+         dispatch(p_buffer, s, (uint32_t[]){BT, word, kind, shift}, 16, BT);
          CmdFillBuffer_(cmd, out.b, 0, VK_WHOLE_SIZE, 0xeeeeeeee);
          barrier();
       }
-      dispatch(p_buffer, s, (uint32_t[]){BT, word, 0}, 12, BT);
+      dispatch(p_buffer, s, (uint32_t[]){BT, word, 0, shift}, 16, BT);
       for (uint32_t i = 0; i < HT; i++)
          CmdCopyBuffer_(cmd, placed, out.b, 1, &(VkBufferCopy){i * TILE + word * 4, 65536 + i * 4, 4});
       finish();
       uint32_t hits[HT] = {0}, seen[HT];
       memcpy(seen, out.p + 16384, sizeof(seen));
       for (uint32_t i = 0; i < BT; i++) {
-         if (behind[i] >= 0)
+         if (behind[i] >= 0 && i * 16384 + word >= shift)
             hits[behind[i]]++;
          const uint32_t *o = out.p + i * 4, want = behind[i] < 0 ? 0 : seen[behind[i]];
-         CHECK(o[0] == want && o[1] == want && o[2] == want && o[3] == 1,
-               "round %u kind %u tile %u (behind %d): storage %u texel %u image %u w %u, wanted %u", round, kind, i,
+         if (i * 16384 + word < shift)
+            continue;
+         CHECK(o[0] == want && o[1] == want && o[2] == want && o[3] == (behind[i] < 0 ? 4u : 7u),
+               "round %u kind %u tile %u (behind %d): storage %u texel %u image %u codes %u, wanted %u", round, kind, i,
                behind[i], o[0], o[1], o[2], o[3], want);
       }
       /* what the placed buffer sees: the sparse one's writes, one of them if two tiles have it */
@@ -344,7 +356,8 @@ static void test_buffer(void)
       submit();
       OK(QueueWaitIdle_(queue));
    }
-   DestroyBufferView_(dev, v, NULL);
+   for (uint32_t i = 0; i < 3; i++)
+      DestroyBufferView_(dev, views[i], NULL);
    DestroyBuffer_(dev, b, NULL);
    DestroyBuffer_(dev, placed, NULL);
    FreeMemory_(dev, heap, NULL);
@@ -578,6 +591,10 @@ static void test_draw(void)
    struct img c = image(VK_FORMAT_R32_UINT, 512, 512, 1, 1, use | VK_IMAGE_USAGE_STORAGE_BIT);
    VkDeviceMemory heap = memory(16 * TILE, a.r.memoryTypeBits, false);
    VkImageView va = view(a.i, a.f, a.aspect, 0, 1), vc = view(c.i, c.f, c.aspect, 0, 1);
+   struct img d = image(VK_FORMAT_R32_UINT, 512, 512, 1, 1, use);
+   VkDeviceMemory own = memory(16 * TILE, d.r.memoryTypeBits, false);
+   VkImageView vd = view(d.i, d.f, d.aspect, 0, 1);
+   bind_image(d.i, &(VkSparseImageMemoryBind){{d.aspect, 0, 0}, {0, 0, 0}, {512, 512, 1}, own, 0, 0}, 1);
    VkDescriptorSet sa = set(), sc = set();
    write_image(sa, 4, va, nearest);
    write_image(sa, 5, va, VK_NULL_HANDLE);
@@ -625,6 +642,21 @@ static void test_draw(void)
    CmdCopyBuffer_(cmd, out.b, out.b, 1, &(VkBufferCopy){0, 66048, 256});
    CmdCopyImageToBuffer_(cmd, a.i, VK_IMAGE_LAYOUT_GENERAL, staging.b, 1,
                          &(VkBufferImageCopy){0, 0, 0, {a.aspect, 0, 0, 1}, {0, 0, 0}, {512, 512, 1}});
+   VkRenderingAttachmentInfo to = at;
+   to.imageView = vd;
+   image_to(d.i, d.aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+   CmdBeginRendering_(cmd, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {512, 512}},
+                                              .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &to});
+   CmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_feedback);
+   CmdBindDescriptorSets_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sa, 0, NULL);
+   CmdPushConstants_(cmd, layout, VK_SHADER_STAGE_ALL, 0, sizeof(p), &p);
+   CmdSetViewport_(cmd, 0, 1, &(VkViewport){0, 0, 512, 512, 0, 1});
+   CmdSetScissor_(cmd, 0, 1, &(VkRect2D){{0, 0}, {512, 512}});
+   CmdDraw_(cmd, 3, 1, 0, 0);
+   CmdEndRendering_(cmd);
+   barrier();
+   CmdCopyImageToBuffer_(cmd, d.i, VK_IMAGE_LAYOUT_GENERAL, staging.b, 1,
+                         &(VkBufferImageCopy){1 << 20, 0, 0, {d.aspect, 0, 0, 1}, {0, 0, 0}, {512, 512, 1}});
    finish();
    for (uint32_t i = 0; i < 16; i++) {
       const bool hole = i == 5 || i == 6 || i == 15, drawn = i < 8;
@@ -639,10 +671,15 @@ static void test_draw(void)
       const uint32_t after = hole ? 0 : 3001 + i;
       CHECK(z[0] == after && z[1] == after, "written tile %u: %u %u, wanted %u", i, z[0], z[1], after);
       const uint32_t px = staging.p[(i / 4 * 128 + 64) * 512 + i % 4 * 128 + 64], py = staging.p[(i / 4 * 128 + 9) * 512 + i % 4 * 128 + 9];
+      const uint32_t q = staging.p[(1 << 18) + (i / 4 * 128 + 9) * 512 + i % 4 * 128 + 9];
+      CHECK(q == (want << 8 | (hole ? 4 : 7)), "fragment read of tile %u: %u codes %u, wanted %u", i, q >> 8, q & 7, want);
       CHECK(px == after && py == want, "copied tile %u: %u and %u, wanted %u and %u", i, px, py, after, want);
    }
    DestroyImageView_(dev, va, NULL);
    DestroyImageView_(dev, vc, NULL);
+   DestroyImageView_(dev, vd, NULL);
+   DestroyImage_(dev, d.i, NULL);
+   FreeMemory_(dev, own, NULL);
    DestroyImage_(dev, a.i, NULL);
    DestroyImage_(dev, c.i, NULL);
    FreeMemory_(dev, heap, NULL);
@@ -690,7 +727,10 @@ static void start(void)
       puts("no device");
       exit(1);
    }
-   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+   /* the shaders differ with it, and every D3D12 program has it on */
+   VkPhysicalDeviceRobustness2FeaturesEXT rb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+   const bool robust = !getenv("SPARSE_NOT_ROBUST");
+   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, robust ? &rb : NULL};
    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
    VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
    GetPhysicalDeviceFeatures2(phys, &f);
@@ -707,6 +747,7 @@ static void start(void)
    GetPhysicalDeviceMemoryProperties(phys, &mem_props);
    const float one = 1;
    OK(CreateDevice(phys, &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f, .queueCreateInfoCount = 1,
+      .enabledExtensionCount = robust, .ppEnabledExtensionNames = &(const char *){"VK_EXT_robustness2"},
       .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                                       .pQueuePriorities = &one}}, NULL, &dev));
 #define X(n) n##_ = (PFN_vk##n)GetDeviceProcAddr(dev, "vk" #n);
@@ -754,11 +795,14 @@ static void start(void)
                                              .pColorAttachmentFormats = &cf};
    const VkDynamicState ds[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
    const VkPipelineColorBlendAttachmentState blend = {.colorWriteMask = 15};
-   const VkPipelineShaderStageCreateInfo stages[2] = {
+   VkPipelineShaderStageCreateInfo stages[2] = {
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
        .module = module(fill_vert, sizeof(fill_vert)), .pName = "main"},
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
        .module = module(fill_frag, sizeof(fill_frag)), .pName = "main"}};
+   for (VkPipeline *p = &p_fill; p; p = p == &p_fill ? &p_feedback : NULL) {
+      if (p == &p_feedback)
+         stages[1].module = module(feedback_frag, sizeof(feedback_frag));
    OK(CreateGraphicsPipelines_(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
       VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, .stageCount = 2, .pStages = stages, .layout = layout,
       .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
@@ -773,7 +817,8 @@ static void start(void)
       .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
          VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &blend},
       .pDynamicState = &(VkPipelineDynamicStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                                                           .dynamicStateCount = 2, .pDynamicStates = ds}}, NULL, &p_fill));
+                                                           .dynamicStateCount = 2, .pDynamicStates = ds}}, NULL, p));
+   }
 }
 
 int main(int argc, char **argv)

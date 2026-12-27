@@ -93,12 +93,21 @@ struct kk_texel_buffer_descriptor {
     */
    uint32_t layout;
    uint32_t r64_elements;
+#if KK_REMOTE
+   /* Of a sparse buffer: the texture whose tiles are mapped as the buffer's
+    * are (kk_tiled.h), else 0, and where in the buffer this texture starts:
+    * the tile, the byte in it, and from bit 16 the texel's size, log2. */
+   uint64_t residency_gpu_resource_id;
+   uint32_t residency_tile;
+   uint32_t residency_at;
 #if KK_SPARSE_R64
    struct kk_sparse_descriptor sparse;
+   uint64_t pad_to_64[2];
+#endif
 #endif
 };
 
-static_assert(sizeof(struct kk_texel_buffer_descriptor) == (KK_SPARSE_R64 ? 32 : 16),
+static_assert(sizeof(struct kk_texel_buffer_descriptor) == (KK_SPARSE_R64 ? 64 : KK_REMOTE ? 32 : 16),
               "kk_texel_buffer_descriptor has no holes");
 
 /* This has to match nir_address_format_64bit_bounded_global */

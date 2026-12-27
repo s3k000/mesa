@@ -2538,6 +2538,31 @@ one_component(const nir_instr *instr, UNUSED const void *data)
    return 0;
 }
 
+/* What a phi leaves of such a vector is a vec5 of its parts. An instruction
+ * that takes several of them at once gets a vector of those alone. */
+static bool
+narrow_sources(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   bool progress = false;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      nir_def *def = alu->src[i].src.ssa;
+      if (def->num_components <= 4 || is_sparse_read(nir_def_instr(def)))
+         continue;
+      const unsigned n = nir_ssa_alu_instr_src_components(alu, i);
+      if (n == 1 && alu->op == nir_op_mov)
+         continue;
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      b->cursor = nir_before_instr(&alu->instr);
+      for (unsigned j = 0; j < n; j++)
+         c[j] = nir_channel(b, def, alu->src[i].swizzle[j]);
+      nir_src_rewrite(&alu->src[i].src, nir_vec(b, c, n));
+      for (unsigned j = 0; j < n; j++)
+         alu->src[i].swizzle[j] = j;
+      progress = true;
+   }
+   return progress;
+}
+
 static void
 split_sparse_reads(nir_shader *nir)
 {
@@ -2550,6 +2575,7 @@ split_sparse_reads(nir_shader *nir)
       return;
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, one_component, NULL);
    NIR_PASS(_, nir, nir_lower_alu_width, one_component, NULL);
+   NIR_PASS(_, nir, nir_shader_alu_pass, narrow_sources, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
 }
