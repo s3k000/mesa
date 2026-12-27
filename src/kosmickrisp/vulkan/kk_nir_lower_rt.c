@@ -2521,8 +2521,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    /* Record computed stack sizes & descriptor set usage on pipeline. */
    pipeline->used_tex_sets_mask = used_tex_sets;
    const uint64_t max_call_stack =
-      ((uint64_t)(KK_RT_MAX_SCRATCH_BYTES / KK_RT_LOCAL_SIZE) & ~15ull) -
-      KK_RT_WORKER_HEADER_SIZE;
+      KK_RT_MAX_STACK_STRIDE - KK_RT_WORKER_HEADER_SIZE;
    const uint64_t rec = pipeline->max_recursion_depth;
    const uint64_t max_hit_or_miss =
       MAX3((uint64_t)max_chit_stack, (uint64_t)max_miss_stack,
@@ -2539,7 +2538,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    const uint64_t def_stack64 =
-      MIN2(align64(MAX2(default_call_stack, 256ull), 16ull), max_call_stack);
+      MIN2(align64(MAX2(default_call_stack, 256ull), 16ull), 1ull << 31);
    pipeline->default_stack_size = (uint32_t)def_stack64;
    pipeline->min_stack_size = (uint32_t)min_stack64;
 

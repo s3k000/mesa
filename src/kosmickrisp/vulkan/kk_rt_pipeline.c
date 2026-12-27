@@ -604,26 +604,29 @@ kk_rt_copy_sbt_region(const VkStridedDeviceAddressRegionKHR *src)
    };
 }
 
-static void
-kk_rt_compute_worker_budget(const struct kk_cmd_buffer *cmd,
+static bool
+kk_rt_compute_worker_budget(struct kk_cmd_buffer *cmd,
                             const struct kk_rt_pipeline *pipeline,
                             uint32_t *stack_stride_out,
                             uint32_t *max_workers_out)
 {
-   const uint64_t max_stride =
-      (uint64_t)(KK_RT_MAX_SCRATCH_BYTES / KK_RT_LOCAL_SIZE) & ~15ull;
-   const uint64_t max_call_stack = max_stride - KK_RT_WORKER_HEADER_SIZE;
-
    uint64_t call_stack = pipeline->default_stack_size;
    if (cmd->state.rt.stack_size_set)
       call_stack = MAX2((uint64_t)cmd->state.rt.stack_size,
                         (uint64_t)pipeline->min_stack_size);
 
-   call_stack = CLAMP(call_stack, 256ull, max_call_stack);
+   call_stack = MAX2(call_stack, 256ull);
 
-   uint64_t stride64 = align64(KK_RT_WORKER_HEADER_SIZE + call_stack, 16ull);
-   stride64 = MIN2(stride64, max_stride);
-   uint32_t stack_stride = (uint32_t)stride64;
+   const uint64_t stride64 =
+      align64(KK_RT_WORKER_HEADER_SIZE + call_stack, 16ull);
+   if (!pipeline->inline_calls && stride64 > KK_RT_MAX_STACK_STRIDE) {
+      mesa_loge("kk: a ray tracing stack of %" PRIu64 " bytes, more than %u",
+                call_stack, KK_RT_MAX_STACK_STRIDE);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+   const uint32_t stack_stride =
+      (uint32_t)MIN2(stride64, KK_RT_MAX_STACK_STRIDE);
 
    uint32_t cap_workers = KK_RT_MAX_SCRATCH_BYTES / stack_stride;
    cap_workers &= ~(KK_RT_LOCAL_SIZE - 1u);
@@ -632,6 +635,7 @@ kk_rt_compute_worker_budget(const struct kk_cmd_buffer *cmd,
 
    *stack_stride_out = stack_stride;
    *max_workers_out = MIN2(cap_workers, KK_RT_MAX_WORKERS);
+   return true;
 }
 
 static uint64_t
@@ -699,7 +703,8 @@ kk_CmdTraceRaysKHR(
 
    uint32_t stack_stride = 0;
    uint32_t max_workers = 0;
-   kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers);
+   if (!kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers))
+      return;
 
    /* Overflow-safe total invocation count clamped to max_workers. */
    const uint64_t wh = (uint64_t)width * (uint64_t)height;
@@ -800,7 +805,8 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
 
    uint32_t stack_stride = 0;
    uint32_t max_workers = 0;
-   kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers);
+   if (!kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers))
+      return;
 
    uint64_t stack_base = 0;
    if (pipeline->inline_calls) {

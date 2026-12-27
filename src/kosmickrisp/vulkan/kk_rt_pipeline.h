@@ -33,7 +33,11 @@ struct vk_pipeline_layout;
 
 #define KK_RT_LOCAL_SIZE                64u
 #define KK_RT_MAX_WORKERS               65536u
+/* The stacks of all workers together. Fewer workers run when each needs a lot,
+ * and only what a single threadgroup takes may go beyond it, up to a stride
+ * that makes 256 MiB. A launch whose stack is larger still is refused. */
 #define KK_RT_MAX_SCRATCH_BYTES         (32u << 20)
+#define KK_RT_MAX_STACK_STRIDE          (4u << 20)
 
 /* Per-worker header at offset 0 of each worker's stack slice:
  *   [0..31]  candidate hit attributes (written by Intersection, read by AnyHit)
