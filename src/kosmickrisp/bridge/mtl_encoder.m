@@ -460,12 +460,15 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
 
 void
 mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
-                            mtl_counter_heap *heap, uint32_t index)
+                            mtl_counter_heap *heap, uint32_t index,
+                            bool precise)
 {
    id<MTL4ComputeCommandEncoder> enc =
       (id<MTL4ComputeCommandEncoder>)encoder;
    id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
-   [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+   [enc writeTimestampWithGranularity:precise
+                                         ? MTL4TimestampGranularityPrecise
+                                         : MTL4TimestampGranularityRelaxed
                              intoHeap:h
                               atIndex:index];
 }
