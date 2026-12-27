@@ -42,15 +42,16 @@ timeouts bound failures if the helper hangs.
 
 `waits.m` checks that a wait raises the build of a large kernel, once, and
 nothing else does: with several who wait, one who gives up, a build done
-again after a crash of the compiler, and waits at any moment. It only
-compiles. The command line tools are enough, no Xcode is needed. Run it
+again after a crash of the compiler, and waits at any moment. Then it
+checks that the store's work waits as long as a program does, and that a
+full queue for the store still takes large kernels. It only compiles. The command line tools are enough, no Xcode is needed. Run it
 with `-fsanitize=thread`, too:
 
 ```sh
 H=src/kosmickrisp/bridge/remote/host
 clang -std=gnu11 -O1 -Wall -fobjc-arc -Wno-unguarded-availability-new -Iinclude -Isrc \
   -Isrc/kosmickrisp -Isrc/kosmickrisp/bridge -I"$H" "$H/kosm_host_pipeline.m" "$H/tests/waits.m" \
-  -framework Foundation -framework Metal -o waits && ./waits
+  -framework Foundation -framework Metal -o waits && ./waits "$(mktemp -d)"
 ```
 
 It does not check that the compiler becomes faster: `ps -M` shows the

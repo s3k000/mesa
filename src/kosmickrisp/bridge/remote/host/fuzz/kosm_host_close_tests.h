@@ -865,7 +865,7 @@ test_closex(int argc, char **argv)
  * that takes its time. kosm_host_pipeline_get_unless ends that wait once the
  * context is refused, the build goes on alone; kosm_host_pipeline_get still
  * waits for it. */
-extern uint32_t kosm_host_pipeline_test_hold_ms;
+extern _Atomic uint32_t kosm_host_pipeline_test_hold_ms;
 static _Atomic bool pq_quit;
 static uint64_t pq_took;
 static void *pq_result = (void *)1;

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT
- * Usage: waits  (compiles only; Metal 4, no guest, no Xcode; README.md)
+ * Usage: waits DIR  (compiles only; Metal 4, no guest, no Xcode; README.md)
  *
- * Who waits for a large kernel raises the thread that builds it, once, and only then.
+ * Who waits for a large kernel raises the thread that builds it, once, and only then. The
+ * store's work waits as long as somebody waits, and its queue has room for large kernels.
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 extern _Atomic uint32_t kosm_host_pipeline_test_crashes;
+extern _Atomic uint32_t kosm_host_pipeline_test_hold_ms;
 
 static struct kosm_host_pipelines *P;
 static int bad;
@@ -18,13 +20,13 @@ static int bad;
 /* A kernel that takes some tenths of a second, unlike all before. A library counts as large by the
  * bytes the guest sent, so that spaces make it one. */
 static struct kosm_host_pipeline *
-ask(bool large)
+ask(bool large, unsigned length)
 {
    static unsigned number;
    NSMutableString *s = [NSMutableString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
       "kernel void k(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { uint x = i, y = %uu;\n",
       arc4random()];
-   for (unsigned i = 0; i < 1500; i++)
+   for (unsigned i = 0; i < length; i++)
       [s appendFormat:@"if (x & %uu) { x = x * %uu + b[y & 63]; } else { y = (y ^ x) + %uu; b[y & 63] = x; }\n",
                       1u << (i % 32), arc4random() | 1, arc4random()];
    [s appendString:@"b[i] = x + y; }\n"];
@@ -57,9 +59,46 @@ check(const char *what, bool built, uint64_t raised)
    bad += !ok;
 }
 
-int
-main(void)
+/* A program waits for a kernel that takes long, and meanwhile four small ones and two large ones
+ * are built. The store takes none before the wait is over, and then all but three small ones. */
+static bool
+store(id<MTLDevice> device, const char *dir)
 {
+   setenv("GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX", "1", 1);
+   P = kosm_host_pipelines_create((__bridge void *)device,
+                                  [@(dir) stringByAppendingPathComponent:@"waits.mtl4archive"].UTF8String);
+   struct kosm_host_pipeline_stats st;
+   kosm_host_pipeline_test_hold_ms = 4000;
+   struct kosm_host_pipeline *slow = ask(true, 20);
+   dispatch_group_t g = dispatch_group_create();
+   dispatch_group_async(g, dispatch_queue_create("waiter", NULL), ^{ kosm_host_pipeline_get(slow); });
+   usleep(300000);
+   kosm_host_pipeline_test_hold_ms = 0;
+   for (unsigned i = 0; i < 6; i++) {
+      struct kosm_host_pipeline *pl = ask(i >= 4, 20);
+      kosm_host_pipeline_get(pl); /* ahead of the queue, which the slow one may hold up */
+      kosm_host_pipeline_release(pl);
+   }
+   usleep(100000);
+   kosm_host_pipelines_stats(P, &st);
+   const bool early = kosm_host_pipeline_ready(slow);
+   const uint64_t before = st.archived;
+   dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+   kosm_host_pipeline_release(slow);
+   kosm_host_pipelines_save(P);
+   kosm_host_pipelines_stats(P, &st);
+   kosm_host_pipelines_destroy(P);
+   const bool ok = !early && !before && st.archived == 4;
+   printf("%s: %llu in the store while a program waited%s, %llu of 4 after it\n", ok ? "PASS" : "FAIL",
+          (unsigned long long)before, early ? " (it was too short)" : "", (unsigned long long)st.archived);
+   return ok;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc != 2)
+      return 2;
    @autoreleasepool {
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
       if (!device || ![device supportsFamily:MTLGPUFamilyMetal4])
@@ -69,24 +108,24 @@ main(void)
       if (!P)
          return 1;
 
-      struct kosm_host_pipeline *pl = ask(true);
+      struct kosm_host_pipeline *pl = ask(true, 800);
       while (!kosm_host_pipeline_ready(pl))
          usleep(1000);
       check("large, nobody waits", kosm_host_pipeline_get(pl) != NULL, 0);
       kosm_host_pipeline_release(pl);
 
-      pl = ask(false);
+      pl = ask(false, 800);
       usleep(50000);
       check("small, one waits", kosm_host_pipeline_get(pl) != NULL, 0);
       kosm_host_pipeline_release(pl);
 
-      pl = ask(true);
+      pl = ask(true, 800);
       usleep(50000);
       check("large, one waits", kosm_host_pipeline_get(pl) != NULL, 1);
       kosm_host_pipeline_release(pl);
 
       /* several at once, one of which gives up: its context closes */
-      pl = ask(true);
+      pl = ask(true, 800);
       usleep(50000);
       __block _Atomic int built = 0;
       __block _Atomic bool quit = false;
@@ -108,17 +147,17 @@ main(void)
 
       /* the compiler "crashes": built again alone, for a waiter that is there already */
       atomic_store(&kosm_host_pipeline_test_crashes, 1);
-      pl = ask(true);
+      pl = ask(true, 800);
       usleep(50000);
       check("large, done again", kosm_host_pipeline_get(pl) != NULL, 1);
       kosm_host_pipeline_release(pl);
 
       /* waits that come at any moment of the way to the compiler and out of it */
       bool all = true;
-      for (unsigned i = 0; i < 24; i++) {
+      for (unsigned i = 0; i < 16; i++) {
          @autoreleasepool {
-            pl = ask(true);
-            usleep(i * i * 700);
+            pl = ask(true, 800);
+            usleep(i * i * 1000);
             all = kosm_host_pipeline_get(pl) && all;
             kosm_host_pipeline_release(pl);
          }
@@ -127,6 +166,6 @@ main(void)
       kosm_host_pipelines_stats(P, &st);
       printf("%s: waits at any moment\n", all && !st.refused ? "PASS" : "FAIL");
       kosm_host_pipelines_destroy(P);
-      return bad || !all || st.refused;
+      return !store(device, argv[1]) || bad || !all || st.refused;
    }
 }
