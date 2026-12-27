@@ -347,6 +347,7 @@ struct kk_rt_uber_ctx {
     * plan_inline_calls. The offsets are those of the frames on the stack. */
    bool inline_calls;
    bool callees_loop;      /* a shader that another one leads to has a loop */
+   bool candidates_loop;   /* an any-hit or intersection shader has one */
    uint32_t inline_levels; /* of traces, the ray generation shader's are 1 */
    uint32_t inline_callee_frame;
    uint32_t inline_leaf_sp;
@@ -876,6 +877,13 @@ stage_sp(nir_builder *b, const struct lower_fn_ctx *lctx)
              : nir_load_var(b, lctx->uber_ctx->vars.stack_ptr);
 }
 
+/* Whether a shader broke off in one of its loops (kk_nir_bound_loops) */
+static nir_def *
+broke_off(nir_builder *b, const struct kk_rt_uber_vars *v)
+{
+   return nir_ult(b, nir_load_var(b, v->max_steps), nir_load_var(b, v->steps));
+}
+
 /* Behind inlined shaders that reached the bound: the one that led to them ends,
  * too, before it uses what they did not finish. */
 static void
@@ -883,8 +891,7 @@ return_at_bound(nir_builder *b, const struct kk_rt_uber_ctx *ctx)
 {
    if (!ctx->vars.steps || !ctx->callees_loop)
       return;
-   nir_push_if(b, nir_ult(b, nir_load_var(b, ctx->vars.max_steps),
-                          nir_load_var(b, ctx->vars.steps)));
+   nir_push_if(b, broke_off(b, &ctx->vars));
    nir_jump(b, nir_jump_return);
    nir_pop_if(b, NULL);
 }
@@ -1069,6 +1076,13 @@ emit_lower_report_intersection(nir_builder *b, nir_intrinsic_instr *intr,
                   emit_switch_dispatch(b, ahit_id, &uctx->anyhit_cases);
                   nir_store_var(b, v->stack_ptr, saved_sp, 0x1);
                }
+               nir_pop_if(b, NULL);
+            }
+            if (uctx->candidates_loop) {
+               /* The traversal ends behind this shader. */
+               nir_push_if(b, broke_off(b, v));
+               nir_store_var(b, v->isec_terminated, nir_imm_true(b), 0x1);
+               nir_jump(b, nir_jump_return);
                nir_pop_if(b, NULL);
             }
          }
@@ -1494,6 +1508,21 @@ transform_hash(nir_builder *b, nir_def *rq, bool committed)
    return hash;
 }
 
+/* Behind an any-hit or intersection shader in a traversal: when it broke off, the
+ * candidate is no hit, the ray has no others, and no shader follows. */
+static void
+end_traversal_at_bound(nir_builder *b, const struct kk_rt_uber_ctx *ctx,
+                       nir_def *rq)
+{
+   if (!ctx->candidates_loop)
+      return;
+   nir_push_if(b, broke_off(b, &ctx->vars));
+   nir_rq_terminate(b, rq);
+   emit_rt_return(b, &ctx->vars);
+   nir_jump(b, nir_jump_return);
+   nir_pop_if(b, NULL);
+}
+
 /* Build the single hardware ray_query traversal helper function (shader_id = 1). */
 static nir_function *
 build_traversal_function(struct kk_rt_uber_ctx *ctx, uint32_t level)
@@ -1711,6 +1740,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx, uint32_t level)
                      nir_store_var(b, v->ahit_accept, nir_imm_true(b), 0x1);
                      nir_store_var(b, v->ahit_terminate, term_on_first, 0x1);
                      emit_switch_dispatch(b, sbt.anyhit_id, &ctx->anyhit_cases);
+                     end_traversal_at_bound(b, ctx, &rq_c->def);
 
                      nir_push_if(b, nir_load_var(b, v->ahit_accept));
                      {
@@ -1796,6 +1826,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx, uint32_t level)
                   populate_hit_state_from_rq(b, ctx, false, geom_idx);
 
                   emit_switch_dispatch(b, sbt.isec_id, &ctx->isec_cases);
+                  end_traversal_at_bound(b, ctx, &rq_c->def);
                }
                nir_pop_if(b, NULL);
             }
@@ -2521,6 +2552,9 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       const bool loops = has_loop(pipeline->stages[i].nir);
       any_loop |= loops;
       ctx.callees_loop |= loops && pipeline->stages[i].stage != MESA_SHADER_RAYGEN;
+      ctx.candidates_loop |=
+         loops && (pipeline->stages[i].stage == MESA_SHADER_ANY_HIT ||
+                   pipeline->stages[i].stage == MESA_SHADER_INTERSECTION);
    }
 
    nir_builder ub = nir_builder_init_simple_shader(
