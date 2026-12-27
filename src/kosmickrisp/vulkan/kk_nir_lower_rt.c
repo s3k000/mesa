@@ -3307,6 +3307,24 @@ choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
       left = nir_iand(b, left, nir_inot(b, hit));
    }
 
+   /* The first command is for the kernel of all shaders, or for one that the
+    * driver expected. */
+   nir_def *expected = ARG(expected, 32);
+   nir_def *other = nir_iand(b, nir_ine_imm(b, expected, 0),
+                             nir_iand(b, left_any, nir_ine(b, id, expected)));
+   nir_def *left_out = nir_iand(b, other, left);
+   command = nir_bcsel(b, left_out, none, command);
+
+   /* For kk_rt_heed_mistakes */
+   nir_def *wrong = ARG(wrong_addr, 64);
+   nir_push_if(b, nir_iand(b, other, nir_ine_imm(b, wrong, 0)));
+   nir_push_if(b, left_out);
+   nir_store_global(b, id, nir_iadd_imm(b, wrong, 4), .align_mul = 4,
+                    .write_mask = 0x1);
+   nir_pop_if(b, NULL);
+   nir_store_global(b, id, wrong, .align_mul = 4, .write_mask = 0x1);
+   nir_pop_if(b, NULL);
+
    /* For kk_rt_split_heed */
    nir_def *seen = ARG(seen_addr, 64);
    nir_push_if(b, nir_iand(b, nir_ine_imm(b, seen, 0), left_any));

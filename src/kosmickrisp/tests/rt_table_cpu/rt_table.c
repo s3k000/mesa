@@ -16,6 +16,7 @@ static bool stats = true;
 static char last[1024], about[1024]; static int nothing;
 
 bool kk_rt_stats(void) { return stats; }
+static int split_mode; int kk_rt_split_mode(void) { return split_mode; }
 static bool gpu_says = true;
 bool kk_rt_stats_gpu(void) { return stats && gpu_says; }
 VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj, uint64_t size, uint64_t align, struct kk_bo **out) { *out = &found_bo; return VK_SUCCESS; }
@@ -89,7 +90,7 @@ int main(void)
    /* A table made once, in an earlier command buffer, whose source has other bytes since; a hit group in it is not remembered */
    put(up + 3072, 120); put(up + 3104, 900); put(up + 3136, 121); kk_rt_tables_note_copy(cmd, 0x10000 + 3072, 0x20000 + 2048, 96); kk_rt_tables_submit(cmd); next();
    memset(up + 3072, 0, 96); w = kk_rt_tables_note_launch(cmd, &pipe_, 0x20000 + 2048 + 64); kk_rt_tables_submit(cmd); gpu(w, 121); kk_rt_tables_report(dev); CHECK(strstr(last, "up to it: right")); next();
-   CHECK(!_mesa_hash_table_u64_search(dev->rt.tables->records, 0x20000 + 2048 + 32));
+   CHECK(!find_record(dev->rt.tables, 0x20000 + 2048 + 32));
    /* Written over by a later copy, in part: not believed any more */
    kk_rt_tables_note_copy(cmd, 0x10000 + 3072, 0x20000 + 2048 + 16, 32); w = kk_rt_tables_note_launch(cmd, &pipe_, 0x20000 + 2048); kk_rt_tables_submit(cmd); gpu(w, 120); kk_rt_tables_report(dev); CHECK(strstr(last, "up to it: not there yet")); next();
    /* Moved within the GPU's memory onto itself */

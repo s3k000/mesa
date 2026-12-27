@@ -10,10 +10,12 @@
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
 #include "kk_rt_pipeline.h"
+#include "kk_rt_split.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
 #include "util/hash_table.h"
+#include "util/list.h"
 #include "util/log.h"
 #include "util/os_time.h"
 #include "util/rb_tree.h"
@@ -39,13 +41,23 @@ struct kk_rt_seen {
 };
 
 struct kk_rt_copy {
-   uint64_t src, dst, size;
+   uint64_t src, dst, size; /* src 0: something else was written there */
 };
 
+/* A place in memory where a record is, or where a launch once read one */
 struct kk_rt_record {
+   struct rb_node node;   /* in kk_rt_tables.records, where `used` */
+   struct list_head age;  /* in kk_rt_tables.ages, the oldest first */
    uint64_t address;
-   uint32_t id;
+   uint32_t id;  /* the ray generation shader's, or 0 when it is not known */
+   uint8_t sure; /* how often the GPU found it, or RECORD_COPIED */
+   bool used, launched;
 };
+#define RECORD_COPIED 0xffu
+/* What only the GPU has said is believed when it said so this often in a row:
+ * nobody saw how the record came there. */
+#define RECORD_SURE 3u
+#define KK_RT_RECORDS 16384u
 
 struct kk_rt_launch {
    uint64_t record;
@@ -53,11 +65,18 @@ struct kk_rt_launch {
    uint32_t pipeline, stages;
    uint32_t copies; /* of the command buffer, before the launch */
    struct kk_rt_seen recorded, submitted, copied;
+   uint32_t guess;    /* the shader's ID when submitted, or 0 */
+   uint32_t followed; /* kk_rt_tables.followed behind the command buffer */
 };
 
 #define KK_RT_LAUNCH_SLOTS 4096u
-/* Copies are looked through for records up to this size. */
-#define KK_RT_TABLE_MAX_BYTES (8u << 20)
+/* Most copies bring no table. One that does has a handle of ours near its start,
+ * and is looked through as long as there are ray generation shaders in it. */
+#define KK_RT_TABLE_HEAD_BYTES 512u
+#define KK_RT_TABLE_GAP_BYTES  (64u << 10)
+#define KK_RT_TABLE_MAX_BYTES  (8u << 20)
+/* Buffers that lie over each other, looked at for an address */
+#define KK_RT_TABLE_BUFFERS 256u
 
 struct kk_rt_tables {
    simple_mtx_t lock;
@@ -69,8 +88,11 @@ struct kk_rt_tables {
    uint32_t first; /* the oldest serial that may be pending */
    struct set *shaders;             /* launched, by their IDs */
    struct set *raygens;             /* of all pipelines, by their IDs */
-   struct hash_table_u64 *records;  /* IDs by the address a copy wrote them to */
-   struct util_dynarray gone;       /* uint64_t, for follow_copy */
+   struct rb_tree records;
+   struct list_head ages;
+   struct kk_rt_record *pool; /* made with the first ray generation shader */
+   bool active;               /* there is one: before, nothing is followed */
+   uint32_t followed;         /* copies, and what else was written */
    uint32_t launches, by_record, by_submit, by_copy, by_none;
    struct hash_table_u64 *pipelines; /* struct kk_rt_noted, by their cookies */
    uint32_t new_parts; /* since the last pipeline, and when the first came */
@@ -84,35 +106,46 @@ struct kk_rt_noted {
    uint32_t launches; /* recorded */
 };
 
+static void
+free_tables(struct kk_device *dev, struct kk_rt_tables *t)
+{
+   if (t->found)
+      kk_destroy_bo(dev, t->found);
+   _mesa_set_destroy(t->shaders, NULL);
+   _mesa_set_destroy(t->raygens, NULL);
+   if (t->pipelines)
+      _mesa_hash_table_u64_destroy(t->pipelines);
+   free(t->pool);
+   free(t);
+}
+
 void
 kk_rt_tables_init(struct kk_device *dev)
 {
    dev->rt.tables = NULL;
-   if (!kk_rt_stats() || !dev->vk.enabled_features.rayTracingPipeline)
+   if ((!kk_rt_stats() && kk_rt_split_mode() != KK_RT_SPLIT_RULE) ||
+       !dev->vk.enabled_features.rayTracingPipeline)
       return;
    struct kk_rt_tables *t = calloc(1, sizeof(*t));
    if (!t)
       return;
-   t->gone = UTIL_DYNARRAY_INIT;
    t->shaders = _mesa_pointer_set_create(NULL);
    t->raygens = _mesa_pointer_set_create(NULL);
-   t->records = _mesa_hash_table_u64_create(NULL);
    t->pipelines = _mesa_hash_table_u64_create(NULL);
-   if (!t->shaders || !t->raygens || !t->records || !t->pipelines || kk_alloc_bo(dev, &dev->vk.base,
-                                  KK_RT_LAUNCH_SLOTS * sizeof(uint32_t), 256,
-                                  &t->found) != VK_SUCCESS) {
-      _mesa_set_destroy(t->shaders, NULL);
-      _mesa_set_destroy(t->raygens, NULL);
-      if (t->records)
-         _mesa_hash_table_u64_destroy(t->records);
-      if (t->pipelines)
-         _mesa_hash_table_u64_destroy(t->pipelines);
-      free(t);
+   if (!t->shaders || !t->raygens || !t->pipelines ||
+       (kk_rt_stats() &&
+        kk_alloc_bo(dev, &dev->vk.base, KK_RT_LAUNCH_SLOTS * sizeof(uint32_t),
+                    256, &t->found) != VK_SUCCESS)) {
+      t->found = NULL;
+      free_tables(dev, t);
       return;
    }
-   memset(t->found->cpu, 0, KK_RT_LAUNCH_SLOTS * sizeof(uint32_t));
+   if (t->found)
+      memset(t->found->cpu, 0, KK_RT_LAUNCH_SLOTS * sizeof(uint32_t));
    simple_mtx_init(&t->lock, mtx_plain);
    rb_tree_init(&t->buffers);
+   rb_tree_init(&t->records);
+   list_inithead(&t->ages);
    t->next = t->first = 1;
    dev->rt.tables = t;
 }
@@ -151,15 +184,107 @@ kk_rt_tables_finish(struct kk_device *dev)
    print_pipelines(t, true);
    hash_table_u64_foreach(t->pipelines, e)
       free(e.data);
-   _mesa_hash_table_u64_destroy(t->pipelines);
    dev->rt.tables = NULL;
-   kk_destroy_bo(dev, t->found);
-   _mesa_set_destroy(t->shaders, NULL);
-   _mesa_set_destroy(t->raygens, NULL);
-   _mesa_hash_table_u64_destroy(t->records);
-   util_dynarray_fini(&t->gone);
    simple_mtx_destroy(&t->lock);
-   free(t);
+   free_tables(dev, t);
+}
+
+/* Records, in the order of their addresses, turned round as cmp_address */
+static int
+cmp_record(const struct rb_node *node, const void *key)
+{
+   const uint64_t at = rb_node_data(struct kk_rt_record, node, node)->address;
+   const uint64_t address = *(const uint64_t *)key;
+   return at < address ? 1 : at > address ? -1 : 0;
+}
+
+static int
+cmp_records(const struct rb_node *a, const struct rb_node *b)
+{
+   return cmp_record(a, &rb_node_data(struct kk_rt_record, b, node)->address);
+}
+
+static struct kk_rt_record *
+find_record(struct kk_rt_tables *t, uint64_t address)
+{
+   struct rb_node *n = rb_tree_search(&t->records, &address, cmp_record);
+   return n ? rb_node_data(struct kk_rt_record, n, node) : NULL;
+}
+
+/* The first one at the address or behind it */
+static struct kk_rt_record *
+record_from(struct kk_rt_tables *t, uint64_t address)
+{
+   struct rb_node *found = NULL;
+   for (struct rb_node *x = t->records.root; x;) {
+      if (rb_node_data(struct kk_rt_record, x, node)->address >= address) {
+         found = x;
+         x = x->left;
+      } else {
+         x = x->right;
+      }
+   }
+   return found ? rb_node_data(struct kk_rt_record, found, node) : NULL;
+}
+
+static struct kk_rt_record *
+next_record(struct kk_rt_record *r)
+{
+   struct rb_node *n = rb_node_next(&r->node);
+   return n ? rb_node_data(struct kk_rt_record, n, node) : NULL;
+}
+
+static void
+drop_record(struct kk_rt_tables *t, struct kk_rt_record *r)
+{
+   rb_tree_remove(&t->records, &r->node);
+   r->used = false;
+   list_move_to(&r->age, &t->ages);
+}
+
+/* The one at the address, or in place of the oldest. NULL when nothing is
+ * followed. */
+static struct kk_rt_record *
+make_record(struct kk_rt_tables *t, uint64_t address)
+{
+   if (!t->pool)
+      return NULL;
+   struct kk_rt_record *r = find_record(t, address);
+   if (!r) {
+      r = list_first_entry(&t->ages, struct kk_rt_record, age);
+      if (r->used)
+         rb_tree_remove(&t->records, &r->node);
+      r->address = address;
+      r->id = 0;
+      r->sure = 0;
+      r->launched = false;
+      r->used = true;
+      rb_tree_insert(&t->records, &r->node, cmp_records);
+   }
+   list_del(&r->age);
+   list_addtail(&r->age, &t->ages);
+   return r;
+}
+
+/* Something is written over the memory, or it is given back. Where launches read
+ * records is worth knowing for what comes there next. */
+static void
+forget_records(struct kk_rt_tables *t, uint64_t address, uint64_t size,
+               bool for_good)
+{
+   const uint64_t before = sizeof(struct kk_rt_group_handle) - 1u;
+   struct kk_rt_record *next;
+   for (struct kk_rt_record *r =
+           record_from(t, address > before ? address - before : 0);
+        r && (r->address < address || r->address - address < size); r = next) {
+      next = next_record(r);
+      if (r->launched && !for_good) {
+         r->id = 0;
+         r->sure = 0;
+      } else {
+         drop_record(t, r);
+      }
+   }
 }
 
 /* rb_tree puts what compares as less after the node: turned round, so that the
@@ -202,6 +327,8 @@ kk_rt_tables_forget_buffer(struct kk_device *dev, struct kk_buffer *buffer)
    simple_mtx_lock(&t->lock);
    rb_tree_remove(&t->buffers, &buffer->rt_table);
    buffer->is_rt_table = false;
+   if (t->active)
+      forget_records(t, buffer->vk.device_address, buffer->vk.size, true);
    simple_mtx_unlock(&t->lock);
 }
 
@@ -221,7 +348,8 @@ bytes_at(struct kk_rt_tables *t, uint64_t address, uint64_t *left,
       }
    }
    /* Buffers may lie over each other: down to where none reaches it. */
-   for (; node; node = rb_node_prev(node)) {
+   uint32_t looks = KK_RT_TABLE_BUFFERS;
+   for (; node && looks; node = rb_node_prev(node), looks--) {
       const struct kk_buffer *buffer =
          rb_node_data(struct kk_buffer, node, rt_table);
       const uint64_t skipped = address - buffer->vk.device_address;
@@ -262,8 +390,8 @@ void
 kk_rt_tables_note_copy(struct kk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
                        uint64_t size)
 {
-   if (!kk_cmd_buffer_device(cmd)->rt.tables ||
-       size < sizeof(struct kk_rt_group_handle))
+   const struct kk_rt_tables *t = kk_cmd_buffer_device(cmd)->rt.tables;
+   if (likely(!t) || !p_atomic_read(&t->active) || !size)
       return;
    const struct kk_rt_copy copy = {src, dst, size};
    util_dynarray_append(&cmd->rt_copies, copy);
@@ -280,7 +408,7 @@ kk_rt_tables_note_pipeline(struct kk_device *dev,
                            const struct kk_rt_pipeline *pipeline, int64_t began)
 {
    struct kk_rt_tables *t = dev->rt.tables;
-   if (!t)
+   if (!t || !kk_rt_stats())
       return;
    const int64_t now = os_time_get_nano();
    simple_mtx_lock(&t->lock);
@@ -317,6 +445,10 @@ kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
       .stages = pipeline->stage_count,
       .copies = util_dynarray_num_elements(&cmd->rt_copies, struct kk_rt_copy),
    };
+   if (!kk_rt_stats()) {
+      util_dynarray_append(&cmd->rt_launches, launch);
+      return 0;
+   }
    simple_mtx_lock(&t->lock);
    struct kk_rt_noted *noted =
       _mesa_hash_table_u64_search(t->pipelines, pipeline->pipeline_cookie);
@@ -338,58 +470,138 @@ kk_rt_tables_note_launch(struct kk_cmd_buffer *cmd,
                             : 0;
 }
 
+/* Memory may hold anything, and the set takes no 0. Under the lock. */
+static bool
+is_raygen(const struct kk_rt_tables *t, uint32_t id)
+{
+   return id && _mesa_set_search(t->raygens, (void *)(uintptr_t)id);
+}
+
+static uint32_t
+raygen_at(const struct kk_rt_tables *t, const uint8_t *cpu, bool *ours)
+{
+   struct kk_rt_group_handle handle;
+   memcpy(&handle, cpu, offsetof(struct kk_rt_group_handle, anyhit_id));
+   if (handle.magic != KK_RT_HANDLE_MAGIC)
+      return 0;
+   *ours = true;
+   const uint32_t id = handle.general_or_chit_id;
+   return is_raygen(t, id) ? id : 0;
+}
+
+static void
+put_copied(struct kk_rt_tables *t, uint64_t address, uint32_t id)
+{
+   struct kk_rt_record *r = make_record(t, address);
+   if (r) {
+      r->id = id;
+      r->sure = id ? RECORD_COPIED : 0;
+   }
+}
+
+/* Takes the records out of `left` bytes that go to dst. */
+static void
+read_table(struct kk_rt_tables *t, const uint8_t *cpu, uint64_t dst,
+           uint64_t left)
+{
+   const uint32_t handle = sizeof(struct kk_rt_group_handle);
+   bool ours = false;
+   /* Where launches read before, however far into the copy that is */
+   for (struct kk_rt_record *r = record_from(t, dst);
+        r && r->address - dst < left; r = next_record(r)) {
+      const uint64_t at = r->address - dst;
+      if (r->launched && left - at >= handle) {
+         r->id = raygen_at(t, cpu + at, &ours);
+         r->sure = r->id ? RECORD_COPIED : 0;
+      }
+   }
+   ours = false;
+   left = MIN2(left, KK_RT_TABLE_MAX_BYTES);
+   /* Records lie at multiples of the handle's size in the GPU's memory */
+   uint64_t at = align64(dst, KK_RT_HANDLE_ALIGN) - dst;
+   uint64_t end = at + KK_RT_TABLE_HEAD_BYTES;
+   for (; at + handle <= left && at < end; at += KK_RT_HANDLE_ALIGN) {
+      const bool before = ours;
+      const uint32_t id = raygen_at(t, cpu + at, &ours);
+      if (id)
+         put_copied(t, dst + at, id);
+      if (id || ours != before)
+         end = at + KK_RT_TABLE_GAP_BYTES;
+   }
+}
+
 /* What a copy brings to where it writes: the records of ray generation shaders
  * there are remembered by their address, for tables in memory that the CPU
  * cannot read and that a program writes once and launches for many frames. */
 static void
 follow_copy(struct kk_rt_tables *t, const struct kk_rt_copy *copy)
 {
+   t->followed++;
+   if (!copy->src) {
+      forget_records(t, copy->dst, copy->size, false);
+      return;
+   }
    /* Out of the way first, as the two may overlap */
+   struct moved {
+      uint64_t address;
+      uint32_t id;
+      uint8_t sure;
+   };
    struct util_dynarray moved = UTIL_DYNARRAY_INIT;
-   hash_table_u64_foreach(t->records, e) {
-      if (e.key >= copy->src && e.key - copy->src < copy->size) {
-         const struct kk_rt_record r = {copy->dst + (e.key - copy->src),
-                                        (uint32_t)(uintptr_t)e.data};
-         util_dynarray_append(&moved, r);
+   for (const struct kk_rt_record *r = record_from(t, copy->src);
+        r && r->address - copy->src < copy->size;
+        r = next_record((struct kk_rt_record *)r)) {
+      const uint64_t at = r->address - copy->src;
+      if (r->id && copy->size - at >= sizeof(struct kk_rt_group_handle)) {
+         const struct moved m = {copy->dst + at, r->id, r->sure};
+         util_dynarray_append(&moved, m);
       }
    }
-   util_dynarray_clear(&t->gone);
-   hash_table_u64_foreach(t->records, e) {
-      if (e.key + sizeof(struct kk_rt_group_handle) > copy->dst &&
-          e.key < copy->dst + copy->size)
-         util_dynarray_append(&t->gone, e.key);
-   }
-   util_dynarray_foreach(&t->gone, uint64_t, key)
-      _mesa_hash_table_u64_remove(t->records, *key);
+   forget_records(t, copy->dst, copy->size, false);
 
    uint64_t left = 0;
    const uint8_t *cpu = bytes_at(t, copy->src, &left, NULL);
-   if (cpu && copy->size > KK_RT_TABLE_MAX_BYTES) {
-      /* No table, but something else in the place of one */
-   } else if (cpu && t->raygens->entries) {
-      left = MIN2(left, copy->size);
-      /* Records lie at multiples of the handle's size in the GPU's memory */
-      for (uint64_t at = align64(copy->dst, KK_RT_HANDLE_ALIGN) - copy->dst;
-           at + sizeof(struct kk_rt_group_handle) <= left;
-           at += KK_RT_HANDLE_ALIGN) {
-         struct kk_rt_group_handle handle;
-         memcpy(&handle, cpu + at, sizeof(handle));
-         if (handle.magic == KK_RT_HANDLE_MAGIC &&
-             _mesa_set_search(t->raygens, (void *)(uintptr_t)
-                                             handle.general_or_chit_id))
-            _mesa_hash_table_u64_insert(
-               t->records, copy->dst + at,
-               (void *)(uintptr_t)handle.general_or_chit_id);
-      }
-   } else {
-      util_dynarray_foreach(&moved, struct kk_rt_record, r) {
-         if (r->address + sizeof(struct kk_rt_group_handle) <=
-             copy->dst + copy->size)
-            _mesa_hash_table_u64_insert(t->records, r->address,
-                                        (void *)(uintptr_t)r->id);
+   if (cpu)
+      read_table(t, cpu, copy->dst, MIN2(left, copy->size));
+   util_dynarray_foreach(&moved, struct moved, m) {
+      if (cpu) {
+         /* A copy into that memory may not have run yet, or the program has
+          * written there since: known only when both say the same. */
+         struct kk_rt_record *r = find_record(t, m->address);
+         if (r && r->id != m->id)
+            put_copied(t, m->address, 0);
+      } else {
+         struct kk_rt_record *r = make_record(t, m->address);
+         if (r) {
+            r->id = m->id;
+            r->sure = m->sure;
+         }
       }
    }
    util_dynarray_fini(&moved);
+}
+
+/* The ray generation shader that stands at the address when all has run that was
+ * submitted until now, or 0 when that is not certain enough. Under the lock. */
+static uint32_t
+guess_at(struct kk_rt_tables *t, uint64_t address, const struct kk_rt_seen *seen)
+{
+   if (!address)
+      return 0;
+   struct kk_rt_record *r = find_record(t, address);
+   uint32_t id = r && (r->sure == RECORD_COPIED || r->sure >= RECORD_SURE)
+                    ? r->id : 0;
+   if (seen->look == LOOK_HANDLE) {
+      /* The program may have written it before or after the copy. */
+      if (r && r->id && r->id != seen->id)
+         return 0;
+      id = seen->id;
+   } else {
+      r = make_record(t, address);
+      if (r)
+         r->launched = true;
+   }
+   return is_raygen(t, id) ? id : 0;
 }
 
 static const char *
@@ -450,7 +662,7 @@ void
 kk_rt_tables_submit(struct kk_cmd_buffer *cmd)
 {
    struct kk_rt_tables *t = kk_cmd_buffer_device(cmd)->rt.tables;
-   if (!t)
+   if (likely(!t) || (!cmd->rt_copies.size && !cmd->rt_launches.size))
       return;
    const struct kk_rt_copy *copies = util_dynarray_begin(&cmd->rt_copies);
    const uint32_t count =
@@ -460,12 +672,14 @@ kk_rt_tables_submit(struct kk_cmd_buffer *cmd)
    util_dynarray_foreach(&cmd->rt_launches, struct kk_rt_launch, launch) {
       while (done < launch->copies)
          follow_copy(t, &copies[done++]);
-      if (cmd->submitted)
-         continue;
       launch->submitted = look_at(t, launch->record);
-      void *id = _mesa_hash_table_u64_search(t->records, launch->record);
-      launch->copied = (struct kk_rt_seen){id ? LOOK_HANDLE : LOOK_NO_HANDLE,
-                                           (uint32_t)(uintptr_t)id};
+      const struct kk_rt_record *r = find_record(t, launch->record);
+      const uint32_t id = r && r->sure == RECORD_COPIED ? r->id : 0;
+      launch->copied =
+         (struct kk_rt_seen){id ? LOOK_HANDLE : LOOK_NO_HANDLE, id};
+      launch->guess = guess_at(t, launch->record, &launch->submitted);
+      if (cmd->submitted || !kk_rt_stats())
+         continue;
       if (kk_rt_stats_gpu()) {
          p_atomic_set((uint32_t *)t->found->cpu + launch->slot, 0u);
          t->pending[launch->slot] = *launch;
@@ -477,6 +691,52 @@ kk_rt_tables_submit(struct kk_cmd_buffer *cmd)
    }
    while (done < count)
       follow_copy(t, &copies[done++]);
+   util_dynarray_foreach(&cmd->rt_launches, struct kk_rt_launch, launch)
+      launch->followed = t->followed;
+   simple_mtx_unlock(&t->lock);
+}
+
+uint32_t
+kk_rt_tables_last_launch(const struct kk_cmd_buffer *cmd)
+{
+   return util_dynarray_num_elements(&cmd->rt_launches, struct kk_rt_launch) - 1u;
+}
+
+uint32_t
+kk_rt_tables_guess(const struct kk_cmd_buffer *cmd, uint32_t launch)
+{
+   if (launch >= util_dynarray_num_elements(&cmd->rt_launches,
+                                            struct kk_rt_launch))
+      return 0;
+   return util_dynarray_element(&cmd->rt_launches, struct kk_rt_launch, launch)
+      ->guess;
+}
+
+void
+kk_rt_tables_learn(struct kk_cmd_buffer *cmd, uint32_t launch, uint32_t id)
+{
+   struct kk_rt_tables *t = kk_cmd_buffer_device(cmd)->rt.tables;
+   if (!t || launch >= util_dynarray_num_elements(&cmd->rt_launches,
+                                                  struct kk_rt_launch))
+      return;
+   const struct kk_rt_launch *l =
+      util_dynarray_element(&cmd->rt_launches, struct kk_rt_launch, launch);
+   const struct kk_rt_copy *copies = util_dynarray_begin(&cmd->rt_copies);
+   const uint32_t count =
+      util_dynarray_num_elements(&cmd->rt_copies, struct kk_rt_copy);
+   /* What was written since is not what the GPU found. */
+   for (uint32_t i = l->copies; i < count; i++) {
+      if (l->record + sizeof(struct kk_rt_group_handle) > copies[i].dst &&
+          l->record < copies[i].dst + copies[i].size)
+         return;
+   }
+   simple_mtx_lock(&t->lock);
+   struct kk_rt_record *r = find_record(t, l->record);
+   if (r && l->followed == t->followed &&
+       (r->sure != RECORD_COPIED || r->id != id) && is_raygen(t, id)) {
+      r->sure = r->id == id ? MIN2(r->sure + 1u, RECORD_SURE) : 1u;
+      r->id = id;
+   }
    simple_mtx_unlock(&t->lock);
 }
 
@@ -488,6 +748,12 @@ kk_rt_tables_note_raygen(struct kk_device *dev, uint32_t id)
       return;
    simple_mtx_lock(&t->lock);
    _mesa_set_add(t->raygens, (void *)(uintptr_t)id);
+   if (!t->pool &&
+       (t->pool = calloc(KK_RT_RECORDS, sizeof(*t->pool)))) {
+      for (uint32_t i = 0; i < KK_RT_RECORDS; i++)
+         list_addtail(&t->pool[i].age, &t->ages);
+      p_atomic_set(&t->active, true);
+   }
    simple_mtx_unlock(&t->lock);
 }
 

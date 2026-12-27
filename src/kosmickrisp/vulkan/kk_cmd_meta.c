@@ -12,6 +12,7 @@
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
 #include "kk_physical_device.h"
+#include "kk_rt_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
@@ -227,6 +228,9 @@ kk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
                  "meta:vkCmdFillMemoryKHR");
    vk_meta_fill_memory(&cmd->vk, &dev->meta, dstRange, dstFlags, data);
    kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+#if KK_RAY_QUERY && KK_AIR
+   kk_rt_tables_note_copy(cmd, 0, dstRange->address, dstRange->size);
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -244,6 +248,9 @@ kk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
    vk_meta_update_memory(&cmd->vk, &dev->meta, pDstRange, dstFlags, dataSize,
                          pData);
    kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+#if KK_RAY_QUERY && KK_AIR
+   kk_rt_tables_note_copy(cmd, 0, pDstRange->address, dataSize);
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL

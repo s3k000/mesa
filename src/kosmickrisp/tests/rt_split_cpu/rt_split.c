@@ -16,6 +16,7 @@ static nir_shader *test_deserialize(void *ctx, const nir_shader_compiler_options
 #define nir_deserialize test_deserialize
 #define KK_RT_ANSWER_NS (300ll * 1000000ll)
 #include "../../vulkan/kk_rt_split.c"
+#include "../../vulkan/kk_rt_rule.c"
 
 static int bad, checks;
 #define CHECK(c) do { p_atomic_inc(&checks); if (!(c)) { p_atomic_inc(&bad); printf("line %d: %s\n", __LINE__, #c); } } while (0)
@@ -97,6 +98,10 @@ uint64_t kosm_queue_last_commit(mtl_command_queue *q) { return 1; }
 bool kosm_queue_has_completed(mtl_command_queue *q, uint64_t no) { return p_atomic_read(&completed) >= no; }
 bool mtl_device_is_lost(mtl_device *d) { return p_atomic_read(&lost); }
 void kosm_compute_put_pipeline(uint32_t *place, mtl_compute_pipeline_state *p) { *place = *(uint32_t *)p; }
+bool kk_rt_stats(void) { return false; }
+/* What the CPU knows of records is for tests/rt_rule_cpu. */
+uint32_t kk_rt_tables_last_launch(const struct kk_cmd_buffer *cmd) { return 0; }
+uint32_t kk_rt_tables_guess(const struct kk_cmd_buffer *cmd, uint32_t launch) { return 0; }
 /* Commands: only that parts come back */
 static uint32_t parts;
 mtl_command_buffer *kk_cmd_buffer_cut(struct kk_cmd_buffer *cmd) { parts++; return &parts; }
@@ -222,8 +227,8 @@ static uint32_t
 close_cut(struct kk_rt_split *split, uint32_t *word, uint32_t value)
 {
    static struct kk_cmd_buffer cmd;
-   uint32_t answer = 0, place = 0;
-   struct kk_rt_cut *cut = kk_rt_cut_add(&cmd, split, &answer, (void *)&idle_kernel);
+   uint32_t answer = 0, place = 0, expected = 0;
+   struct kk_rt_cut *cut = kk_rt_cut_add(&cmd, split, &answer, &expected, (void *)&idle_kernel);
    CHECK(cut && parts == 1);
    cut->place = &place;
    struct later later = {word ? word : &answer, value, 20000};

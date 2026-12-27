@@ -198,9 +198,16 @@ struct kk_rt_indirect_prep_args {
    uint32_t tries[KK_RT_TRIES];
    uint32_t try_groups[KK_RT_TRIES];
    uint64_t found_addr; /* or 0: gets the ID, or ~0 when nothing runs */
+   /* The shader that the first command's kernel is for, or 0 for all. When the
+    * record names another one, the first word at wrong_addr gets its ID, and the
+    * second, too, if it is not among the tries: that launch is left out. The
+    * driver writes this when it submits the commands. */
+   uint64_t wrong_addr; /* or 0 */
+   uint32_t expected;
+   uint32_t pad2;
 };
 static_assert(sizeof(struct kk_rt_indirect_prep_args) ==
-                 88 + 8 * KK_RT_TRIES,
+                 104 + 8 * KK_RT_TRIES,
               "kk_rt_indirect_prep_args layout");
 
 /* IDs of a shader and of the parts it is split into where it calls others.

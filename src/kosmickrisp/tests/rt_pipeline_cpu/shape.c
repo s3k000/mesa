@@ -9,6 +9,13 @@
 #include <time.h>
 #include <unistd.h>
 static VkShaderModule mod(const char*n){FILE*f=fopen(n,"rb");if(!f){puts(n);exit(1);}static uint32_t b[1<<20];size_t s=fread(b,1,sizeof b,f);fclose(f);VkShaderModule m;OK(CreateShaderModule_(dev,&(VkShaderModuleCreateInfo){VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=s,.pCode=b},NULL,&m));return m;}
+static PFN_vkGetDeviceProcAddr dpa;static VkPhysicalDeviceMemoryProperties types;
+static VkBuffer table_buffer(uint8_t**cpu,uint64_t*address){ /* 4 KB with an address, that the program can write, or without cpu cannot */
+#define D(n) ((PFN_vk##n)dpa(dev,"vk"#n))
+ VkBuffer b;OK(D(CreateBuffer)(dev,&(VkBufferCreateInfo){VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=4096,.usage=VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT},NULL,&b));
+ VkMemoryRequirements mr;D(GetBufferMemoryRequirements)(dev,b,&mr);uint32_t mt=0;VkDeviceMemory m;for(;mt<32;mt++)if((mr.memoryTypeBits>>mt&1)&&!(types.memoryTypes[mt].propertyFlags&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)==!cpu)break;
+ OK(D(AllocateMemory)(dev,&(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,&(VkMemoryAllocateFlagsInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,NULL,VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT},mr.size,mt},NULL,&m));
+ OK(D(BindBufferMemory)(dev,b,m,0));void*x;if(cpu){OK(D(MapMemory)(dev,m,0,VK_WHOLE_SIZE,0,&x));memset(x,0,4096);*cpu=x;}*address=D(GetBufferDeviceAddress)(dev,&(VkBufferDeviceAddressInfo){VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,NULL,b});return b;}
 int main(int c,char**v){
  VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
  VkPhysicalDeviceAccelerationStructureFeaturesKHR as={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,&rt};
@@ -46,7 +53,11 @@ int main(int c,char**v){
   VkCommandPool cp;VkCommandBuffer cb;OK(F(CreateCommandPool)(dev,&(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&cp));
   OK(F(AllocateCommandBuffers)(dev,&(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,NULL,cp,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1},&cb));
   OK(F(BeginCommandBuffer)(cb,&(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=getenv("SIMULTANEOUS")?VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT:0}));F(CmdBindPipeline)(cb,VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,p);if(getenv("STACK"))F(CmdSetRayTracingPipelineStackSizeKHR)(cb,atoi(getenv("STACK")));
-  VkStridedDeviceAddressRegionKHR r={0x100000,64,64},z={0};struct timespec x0,x1;const int many=getenv("LAUNCHES")?atoi(getenv("LAUNCHES")):1;clock_gettime(CLOCK_MONOTONIC,&x0);for(int i=0;i<many;i++)F(CmdTraceRaysKHR)(cb,&r,&z,&z,&z,8,4,1);
+  VkStridedDeviceAddressRegionKHR r={0x100000,64,64},z={0};
+  if(getenv("TABLE")){ /* a real one, with the record of the group TABLE_RG: TABLE=1 written there, TABLE=2 brought by a copy of these commands */
+   dpa=g;((PFN_vkGetPhysicalDeviceMemoryProperties)gipa(in,"vkGetPhysicalDeviceMemoryProperties"))(phys,&types);uint8_t*cpu;uint64_t at,at2;VkBuffer b=table_buffer(&cpu,&at);memcpy(cpu+128,h+8*atoi(getenv("TABLE_RG")),32);r.deviceAddress=at+128;
+   if(atoi(getenv("TABLE"))==2){VkBuffer b2=table_buffer(NULL,&at2);F(CmdCopyBuffer)(cb,b,b2,1,&(VkBufferCopy){0,256,1024});r.deviceAddress=at2+256+128;}}
+  struct timespec x0,x1;const int many=getenv("LAUNCHES")?atoi(getenv("LAUNCHES")):1;clock_gettime(CLOCK_MONOTONIC,&x0);for(int i=0;i<many;i++)F(CmdTraceRaysKHR)(cb,&r,&z,&z,&z,8,4,1);
   clock_gettime(CLOCK_MONOTONIC,&x1);if(many>1)printf("launches %d recorded in %ld us\n",many,(x1.tv_sec-x0.tv_sec)*1000000+(x1.tv_nsec-x0.tv_nsec)/1000);F(CmdTraceRaysIndirectKHR)(cb,&r,&z,&z,&z,0x200000);
   VkResult e=F(EndCommandBuffer)(cb);printf("recorded %d\n",e);fflush(stdout);
   if(submit){VkQueue q;F(GetDeviceQueue)(dev,0,0,&q);const char*rg=getenv("RG"); /* the shader that the step finds */
@@ -55,7 +66,7 @@ int main(int c,char**v){
    const int open=getenv("OPEN")?atoi(getenv("OPEN")):0;VkSemaphore sem=0;const uint64_t one=1;VkTimelineSemaphoreSubmitInfo ts={VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,NULL,1,&one,0,NULL},sg={VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,NULL,0,NULL,1,&one};const VkPipelineStageFlags all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
    if(open)OK(F(CreateSemaphore)(dev,&(VkSemaphoreCreateInfo){VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,&(VkSemaphoreTypeCreateInfo){VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,NULL,VK_SEMAPHORE_TYPE_TIMELINE,0}},NULL,&sem));
    if(open==2)OK(F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,&sg,.signalSemaphoreCount=1,.pSignalSemaphores=&sem},0));
-   struct timespec a,b;for(int i=0;i<times;i++){clock_gettime(CLOCK_MONOTONIC,&a);e=F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,open?&ts:NULL,.waitSemaphoreCount=!!open,.pWaitSemaphores=&sem,.pWaitDstStageMask=&all,.commandBufferCount=1,.pCommandBuffers=&cb},0);clock_gettime(CLOCK_MONOTONIC,&b);
+   struct timespec a,b;for(int i=0;i<times;i++){if(i&&getenv("GAP"))usleep(1000*atoi(getenv("GAP")));clock_gettime(CLOCK_MONOTONIC,&a);e=F(QueueSubmit)(q,1,&(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,open?&ts:NULL,.waitSemaphoreCount=!!open,.pWaitSemaphores=&sem,.pWaitDstStageMask=&all,.commandBufferCount=1,.pCommandBuffers=&cb},0);clock_gettime(CLOCK_MONOTONIC,&b);
     if(open==1)OK(F(SignalSemaphore)(dev,&(VkSemaphoreSignalInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,NULL,sem,1}));
     printf("submitted %d in %ld ms, idle %d\n",e,(b.tv_sec-a.tv_sec)*1000+(b.tv_nsec-a.tv_nsec)/1000000,F(QueueWaitIdle)(q));clock_gettime(CLOCK_MONOTONIC,&b);printf("done in %ld us\n",(b.tv_sec-a.tv_sec)*1000000+(b.tv_nsec-a.tv_nsec)/1000);fflush(stdout);}}
   F(DestroyCommandPool)(dev,cp,NULL);}

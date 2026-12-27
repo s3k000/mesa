@@ -21,6 +21,7 @@
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
 #include "kk_query_table.h"
+#include "kk_rt_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "c11/threads.h"
@@ -917,6 +918,9 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
       .reports_per_query = kk_reports_per_query(pool),
    };
    libkk_copy_queries_struct(cmd, kk_grid_1d(queryCount), false, args);
+#if KK_RAY_QUERY && KK_AIR
+   kk_rt_tables_note_copy(cmd, 0, pDstRange->address, pDstRange->size);
+#endif
 
    enum mtl_stages enabled_stages = kk_enabled_stages(kk_cmd_buffer_device(cmd));
    mtl_barrier_after_encoder_stages(
