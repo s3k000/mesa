@@ -395,6 +395,7 @@ kk_CmdExecuteGeneratedCommandsEXT(
    /* The heap's indices are 32 bits wide, and the kernel turned restarts into
     * that width's */
    uint64_t heap = 0;
+   uint32_t batch = KK_DGC_BATCH;
    uint32_t *restart_index =
       &cmd->vk.dynamic_graphics_state.ia.primitive_restart_index;
    const uint32_t old_restart_index = *restart_index;
@@ -406,16 +407,28 @@ kk_CmdExecuteGeneratedCommandsEXT(
       cmd->state.gfx.index.gpu = kk_heap_indices(cmd);
       cmd->state.gfx.index.bytes_per_index = sizeof(uint32_t);
       *restart_index = UINT32_MAX;
+
+      /* The indices of a batch stay until its last draw. A draw whose own
+       * kernels take memory from the heap, too, then has a batch to itself, and
+       * the heap is free again for the next. */
+      if (kk_indexed_draws_use_heap(cmd))
+         batch = 1;
+      cmd->keeps_heap = true;
    }
 
    for (uint32_t first = 0; first < pInfo->maxSequenceCount;
-        first += KK_DGC_BATCH) {
-      const uint32_t count = MIN2(pInfo->maxSequenceCount - first, KK_DGC_BATCH);
+        first += batch) {
+      const uint32_t count = MIN2(pInfo->maxSequenceCount - first, batch);
       struct kk_ptr roots = kk_pool_alloc_gpu(cmd, count * root_size, 16u);
       struct kk_ptr draws =
          kk_pool_alloc_gpu(cmd, count * kk_dgc_draw_size(action), 16u);
       if (unlikely(!roots.gpu || !draws.gpu))
          break;
+
+      if (own_indices && batch == 1 && first) {
+         cmd->uses_heap = false;
+         heap = kk_heap(cmd);
+      }
 
       info.first_sequence = first;
       info.roots = roots.gpu;
@@ -429,6 +442,7 @@ kk_CmdExecuteGeneratedCommandsEXT(
    }
 
 out:
+   cmd->keeps_heap = false;
    cmd->state.gfx.index = old_index;
    *restart_index = old_restart_index;
    cmd->state.cond_render = cond;

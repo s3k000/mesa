@@ -443,6 +443,8 @@ struct kk_cmd_buffer {
 
    /* Does the command buffer use the geometry heap? */
    bool uses_heap;
+   /* What is in the heap now is for several draws, so none of them frees it. */
+   bool keeps_heap;
    /* True while inside kk_meta_begin .. kk_meta_end. */
    bool in_meta;
    /* Primary dispatch saves a second copy only for guest-side replay. */
@@ -617,7 +619,7 @@ kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
    /* We just flushed out the heap use. If we want to use it again, we'll need
     * to queue a free for it again.
     */
-   cmd->uses_heap = false;
+   cmd->uses_heap = cmd->keeps_heap;
 }
 
 void kk_cmd_release_dynamic_ds_state(struct kk_cmd_buffer *cmd);
@@ -669,6 +671,7 @@ void kk_flush_gfx_state(struct kk_cmd_buffer *cmd);
 
 /* The heap kernels allocate from, and the index buffer it is to a draw */
 uint64_t kk_heap(struct kk_cmd_buffer *cmd);
+bool kk_indexed_draws_use_heap(struct kk_cmd_buffer *cmd);
 struct kk_addr_range kk_heap_indices(struct kk_cmd_buffer *cmd);
 
 enum kk_grid_mode {

@@ -428,6 +428,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
    cmd->cs_used = false;
    cmd->rt_used = false;
    cmd->uses_heap = false;
+   cmd->keeps_heap = false;
    cmd->in_meta = false;
 
    /* Always scrub KK_KOSM_AUTO_DRAWS small-draw cache (points into uploader BO). */

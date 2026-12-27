@@ -2665,6 +2665,30 @@ unroll_reason(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    return KK_UNROLL_NONE;
 }
 
+/* Whether kernels run before an indirect draw with the bound state and indices,
+ * and take memory from the heap for it. */
+bool
+kk_indexed_draws_use_heap(struct kk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct kk_draw_command data = {
+      .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
+      .index_buffer = cmd->state.gfx.index.gpu,
+      .index_buffer_el_size_B = cmd->state.gfx.index.bytes_per_index,
+      .indirect = true,
+      .indexed = true,
+      .restart = dyn->ia.primitive_restart_enable,
+      .restart_index = dyn->ia.primitive_restart_index,
+      .flatshade_first =
+         dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+      .draw_count = 1,
+   };
+   return cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_gs_info(cmd) ||
+          mesa_prim_has_adjacency(data.prim) ||
+          unroll_reason(cmd, &data) != KK_UNROLL_NONE;
+}
+
 /* A prefix of the same index table works for every shorter draw of
  * these topologies. Validate the entire batch before changing any state. */
 static unsigned
