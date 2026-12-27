@@ -150,12 +150,23 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
                                mtl_function_descriptor *function,
                                uint64_t max_total_threads_per_threadgroup)
 {
+   return kosm_new_compute_pipeline_state(
+      compiler, function, max_total_threads_per_threadgroup, false);
+}
+
+mtl_compute_pipeline_state *
+kosm_new_compute_pipeline_state(mtl_compiler *compiler,
+                                mtl_function_descriptor *function,
+                                uint64_t max_total_threads_per_threadgroup,
+                                bool later)
+{
    struct kosm_named *c = compiler, *fn = function;
    if (!c || !fn || !fn->h.id)
       return NULL;
    struct kosm_named *p = named_new(c->dev, KOSM_T_PIPELINE, sizeof(*p));
    if (!p)
       return NULL;
+   later &= (c->dev->caps->features2 & KOSM_FEATURE2_PIPELINE_LATER) != 0;
    if (c->dev->caps->features2 & KOSM_FEATURE2_PIPELINE_READY) {
       do
          p->serial = kosm_next_serial(c->dev);
@@ -164,7 +175,7 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
          .base = {
             .hdr = KOSM_HDR(KOSM_OP_CREATE_COMPUTE_PIPELINE,
                             KOSM_WORDS(struct kosm_create_compute_pipeline_tell),
-                            KOSM_CP_TELL),
+                            KOSM_CP_TELL | (later ? KOSM_CP_LATER : 0)),
             .id = p->h.id,
             .function = fn->h.id,
             .max_threads = (uint32_t)MIN2(max_total_threads_per_threadgroup,

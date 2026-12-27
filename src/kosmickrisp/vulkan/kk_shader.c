@@ -30,6 +30,9 @@
 #include "kk_sampler.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE
+#include "kosmickrisp/bridge/remote/kosm_queue.h"
+#endif
 #include "kosmickrisp/bridge/ns_process_info.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 #include "kosmickrisp/compiler/nir_to_msl.h"
@@ -2406,8 +2409,14 @@ kk_compile_compute_pipeline(struct kk_device *device,
          : mtl_new_compute_pipeline_state(device->mtl_compiler_handle, function,
                                           local_size_threads);
 #else
-   mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(
-      device->mtl_compiler_handle, function, local_size_threads);
+   mtl_compute_pipeline_state *pipeline =
+#if KK_REMOTE
+      kosm_new_compute_pipeline_state(device->mtl_compiler_handle, function,
+                                      local_size_threads, data->later);
+#else
+      mtl_new_compute_pipeline_state(device->mtl_compiler_handle, function,
+                                     local_size_threads);
+#endif
 #endif
    mtl_release(function);
    mtl_release(library);
@@ -3876,7 +3885,7 @@ dump_library(const struct msl_compile_data *data, const char *kind)
 
 VkResult
 kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
-                           bool ray_query,
+                           bool ray_query, bool later,
                            mtl_compute_pipeline_state **pipe_out)
 {
    assert(nir->info.stage == MESA_SHADER_COMPUTE);
@@ -3900,6 +3909,7 @@ kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
    }
 
    dump_library(&data, ray_query ? "rt" : "step");
+   data.later = later;
 
    VkResult result = kk_compile_compute_pipeline(dev, &data, local_size_threads,
                                                  pipe_out);

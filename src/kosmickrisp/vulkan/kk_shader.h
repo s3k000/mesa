@@ -199,6 +199,8 @@ struct msl_compile_data {
    char *code;
    uint32_t code_size;
    char *entrypoint_name;
+   /* A compute pipeline that nobody waits for soon */
+   bool later;
 };
 
 struct kk_shader {
@@ -332,7 +334,7 @@ void kk_rt_lower_stage_descriptors(
    uint32_t *used_tex_sets_mask_out);
 
 VkResult kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
-                                    bool ray_query,
+                                    bool ray_query, bool later,
                                     mtl_compute_pipeline_state **pipe_out);
 #endif
 

@@ -181,6 +181,10 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_create_compute_pipeline) == 16, "ccp");
  * pipeline's id gets serial, and status when Metal refused it. An encode thread
  * that takes the pipeline does not wait from then on. */
 #define KOSM_CP_TELL 1u
+/* With KOSM_FEATURE2_PIPELINE_LATER, beside KOSM_CP_TELL: nobody waits for this
+ * one soon. Those without it are built as fast as if somebody waited already:
+ * the guest may wait for the word itself, where the helper does not see it. */
+#define KOSM_CP_LATER 2u
 struct kosm_create_compute_pipeline_tell {
    struct kosm_create_compute_pipeline base;
    uint32_t serial; /* never 0 */

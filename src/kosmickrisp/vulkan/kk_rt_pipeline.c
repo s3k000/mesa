@@ -252,7 +252,7 @@ kk_rt_get_indirect_prep_pso(struct kk_device *dev)
    if (!dev->rt.indirect_prep_tried) {
       nir_shader *nir = kk_rt_build_indirect_prep_nir(dev->rt.kernels != NULL);
       if (nir) {
-         if (kk_compile_nir_compute_pso(dev, nir, false,
+         if (kk_compile_nir_compute_pso(dev, nir, false, false,
                                         &dev->rt.indirect_prep) != VK_SUCCESS)
             dev->rt.indirect_prep = NULL;
       }
@@ -662,7 +662,8 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
 
       if (!pipeline->inline_calls)
          kk_rt_make_report(dev);
-      result = kk_compile_nir_compute_pso(dev, uber, true, &pipeline->uber_pso);
+      result = kk_compile_nir_compute_pso(dev, uber, true, false,
+                                          &pipeline->uber_pso);
       if (result != VK_SUCCESS)
          goto fail;
 

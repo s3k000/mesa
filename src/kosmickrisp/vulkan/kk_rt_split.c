@@ -46,8 +46,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(rt_whole_early, "KK_KOSM_RT_WHOLE_EARLY", false)
 /* Below so many bytes of serialized NIR one kernel is made in a moment. */
 #define KK_RT_SPLIT_MIN_BYTES (256u << 10)
 #define KK_RT_SPLIT_THREADS   4u
-/* No launch waits longer than this for its turn on the GPU. Work before it may
- * itself wait for a compiler. */
+/* No launch waits longer than this for its turn on the GPU, nor for its own
+ * kernel before that is handed over unfinished. Work before it may itself wait
+ * for a compiler. */
 #ifndef KK_RT_ANSWER_NS
 #define KK_RT_ANSWER_NS (60ll * 1000000000ll)
 #endif
@@ -367,7 +368,7 @@ build_kernel(const struct kk_rt_split *split, uint32_t raygen)
    nir_shader *uber = NULL;
    if (kk_rt_build_uber_shader(dev, &part, split->layout, split->flags,
                                &uber) == VK_SUCCESS)
-      (void)kk_compile_nir_compute_pso(dev, uber, true, &pso);
+      (void)kk_compile_nir_compute_pso(dev, uber, true, !raygen, &pso);
 
 out:
    for (uint32_t i = 0; part.stages && i < part.stage_count; i++)
@@ -732,12 +733,15 @@ kk_rt_cut_close(struct kk_device *dev, mtl_command_queue *queue,
                 split->stages[i].known->id == id;
       if (ours)
          pso = get_kernel(split, id);
-      /* Metal may refuse it, and nothing would run. */
+      /* Metal may refuse it, and nothing would run. When that takes too long to
+       * tell, the helper gets it as it is, and the commands wait for it there. */
+      const int64_t start = os_time_get_nano();
       mtl_compute_pipeline_state *whole = NULL;
       while (pso && word_of(split, pso) == WORD_NONE && !is_lost(dev) &&
-             !(whole = ready_whole(split)))
+             !(whole = ready_whole(split)) &&
+             os_time_get_nano() - start < KK_RT_ANSWER_NS)
          os_time_sleep(100);
-      if (word_of(split, pso) != WORD_READY)
+      if (whole || word_of(split, pso) == WORD_REFUSED)
          pso = whole;
    }
    if (is_lost(dev))

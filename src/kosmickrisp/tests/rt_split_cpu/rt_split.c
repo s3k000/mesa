@@ -41,7 +41,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *p, const s
    return VK_SUCCESS;
 }
 VkResult
-kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir, bool rq, mtl_compute_pipeline_state **out)
+kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir, bool rq, bool later, mtl_compute_pipeline_state **out)
 {
    const uint32_t n = p_atomic_inc_return(&built);
    objects[n] = n;
@@ -405,6 +405,11 @@ main(int argc, char **argv)
    open_queue = 0;
    from = os_time_get_nano();
    CHECK(close_cut(a, &nowhere, 1) == 1 && os_time_get_nano() - from < 2 * KK_RT_ANSWER_NS);
+   /* Metal does not come to an end with the shader's own kernel: the helper
+    * gets it unfinished */
+   const uint32_t made_before = built;
+   from = os_time_get_nano();
+   CHECK(close_cut(a, NULL, 112) == made_before + 1 && os_time_get_nano() - from < 2 * KK_RT_ANSWER_NS);
    /* The device is lost, also while Metal builds */
    CHECK(close_cut(a, &lost, 1) == 0);
    CHECK(close_cut(a, NULL, 110) == 0);

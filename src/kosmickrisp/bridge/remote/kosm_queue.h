@@ -24,6 +24,13 @@ bool kosm_device_tells_ready(mtl_device *device);
 enum kosm_pipeline_state
 kosm_compute_pipeline_state(mtl_compute_pipeline_state *state_handle);
 
+/* As mtl_new_compute_pipeline_state. later: nobody waits for it soon. */
+mtl_compute_pipeline_state *
+kosm_new_compute_pipeline_state(mtl_compiler *compiler,
+                                mtl_function_descriptor *function,
+                                uint64_t max_total_threads_per_threadgroup,
+                                bool later);
+
 /* Whether the queue waits for a signal that nobody has submitted yet, or that
  * itself waits for one. The thread that submits to the queue may be the one to
  * send it later. For that thread. */
