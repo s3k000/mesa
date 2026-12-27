@@ -849,10 +849,6 @@ kk_rt_compute_worker_budget(struct kk_cmd_buffer *cmd,
       call_stack = MAX2((uint64_t)cmd->state.rt.stack_size,
                         (uint64_t)pipeline->min_stack_size);
 
-   /* No kernel for one shader needs more than this. */
-   if (pipeline->split)
-      call_stack = MAX2(call_stack, (uint64_t)pipeline->default_stack_size);
-
    call_stack = MAX2(call_stack, 256ull);
 
    const uint64_t stride64 =
@@ -1143,22 +1139,14 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
       .seen_addr = set.seen_addr,
    };
    for (uint32_t i = 0; i < KK_RT_TRIES; i++) {
-      /* All kernels have the same memory, which each divides by its own need. */
-      const uint32_t own = set.forms[i].own_stack_size
-                              ? kk_rt_own_stride(set.forms[i].own_stack_size)
-                              : stack_stride;
       if (!set.kernels[i])
          continue;
-      if (!set.forms[i].inlined && own > stack_stride) {
-         assert(!"a kernel needs more than its pipeline");
-         set.kernels[i] = NULL; /* the kernel of all shaders runs it */
-         continue;
-      }
       prep_args.tries[i] = set.tries[i];
       prep_args.try_groups[i] =
-         set.forms[i].inlined ? 0u
-                        : kk_rt_max_workers(own, max_workers * stack_stride) /
-                             KK_RT_LOCAL_SIZE;
+         set.forms[i].inlined
+            ? 0u
+            : kk_rt_try_groups(set.forms[i].own_stack_size, stack_stride,
+                               max_workers);
    }
    /* The kernel of all shaders is not there yet: the commands are cut behind
     * the step, which says whose kernel the launch needs. */

@@ -274,6 +274,20 @@ kk_rt_own_stride(uint32_t own_stack_size)
    return align(KK_RT_WORKER_HEADER_SIZE + own_stack_size, 16u);
 }
 
+/* How many threadgroups of a kernel have room in the stack memory of a launch,
+ * which is max_workers times stack_stride. The program may have said that its
+ * launch needs less than the kernel's shaders could, so that is never more than
+ * stack_stride for each worker, in the kernel as here. */
+static inline uint32_t
+kk_rt_try_groups(uint32_t own_stack_size, uint32_t stack_stride,
+                 uint32_t max_workers)
+{
+   const uint32_t own =
+      own_stack_size ? MIN2(kk_rt_own_stride(own_stack_size), stack_stride)
+                     : stack_stride;
+   return kk_rt_max_workers(own, max_workers * stack_stride) / KK_RT_LOCAL_SIZE;
+}
+
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE)
 

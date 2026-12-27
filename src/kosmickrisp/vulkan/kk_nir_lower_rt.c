@@ -2920,8 +2920,8 @@ build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          &ub, nir_channel(&ub, nir_load_num_workgroups(&ub), 0),
          KK_RT_LOCAL_SIZE);
       if (pipeline->own_stack_size)
-         stack_stride =
-            nir_imm_int(&ub, kk_rt_own_stride(pipeline->own_stack_size));
+         stack_stride = nir_umin_imm(
+            &ub, stack_stride, kk_rt_own_stride(pipeline->own_stack_size));
    }
 
    nir_push_if(&ub, nir_ult(&ub, worker_id, max_workers));
