@@ -122,8 +122,6 @@ kk_rt_report_bound(struct kk_device *dev)
                 kk_rt_max_steps());
 }
 
-/* All 32 bits but for the IDs with a meaning of their own at both ends */
-#define KK_RT_SHADER_ID_END 0xfffffff0u
 /* A range that is free is found at the first look, but for one in thousands. */
 #define KK_RT_SHADER_ID_LOOKS 4096u
 

@@ -20,19 +20,19 @@ static uint32_t s = 1; static uint32_t rnd(uint32_t n) { s ^= s << 13; s ^= s >>
 int main(void) {
    uint8_t *no = mmap(0, 1 << 16, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0); // must not be read
    uint32_t kinds[4] = {0};
-   uint32_t bad = 0, small = 0, whole = 0, empty = 0;
+   uint32_t nobodys = 0, bad = 0, small = 0, whole = 0, empty = 0;
    for (int n = 0; n < 300000; n++) {
       static _Alignas(64) uint32_t record[8], dims[3], cond, params[48]; static _Alignas(16) uint32_t space[27]; uint32_t out[3 * (TRIES + 3)]; static uint32_t seen[SEEN + 2], old[SEEN + 2]; // a word before and behind that must stay
       static const uint32_t sizes[] = {0, 1, 2, 31, 32, 33, 1920, 1080, 65536, 0x7fffffff, 0xffffffff}; for (int i = 0; i < 3; i++) dims[i] = sizes[rnd(rnd(4) ? 8 : 11)];
-      const uint32_t ids[] = {0, 1, 2, 0x100, 0x200, 0x80000001, 0xffffffee, 77, 78, 79}; record[0] = rnd(9) ? MAGIC : rnd(2) ? 0 : 0x4b4b5255; record[1] = ids[rnd(10)]; for (int i = 2; i < 8; i++) record[i] = rnd(100);
+      const uint32_t ids[] = {0, 1, 2, 0x100, 0x200, 0x80000001, 0xffffffef, 77, 78, 79, 0xfffffff0, 0xffffffff /* these two are nobody's */}; record[0] = rnd(9) ? MAGIC : rnd(2) ? 0 : 0x4b4b5255; record[1] = ids[rnd(12)]; for (int i = 2; i < 8; i++) record[i] = rnd(100);
       struct args a = {.dims = (uintptr_t)dims, .out = (uintptr_t)(out + 3), .cond = (uintptr_t)&cond, .max_groups = 1 + rnd(2048), .local = 32, .cond_on = !rnd(4), .cond_inv = rnd(2)}; cond = rnd(2) * (1 + rnd(9));
-      for (int i = 0, k = rnd(TRIES + 1); i < k; i++) a.tries[i] = rnd(7) ? ids[1 + rnd(9)] : 0; // twice the same one, and gaps, too
+      for (int i = 0, k = rnd(TRIES + 1); i < k; i++) a.tries[i] = rnd(7) ? ids[1 + rnd(11)] : 0; // twice the same one, and gaps, too
       const int by_table = !rnd(3), none = !rnd(12), learn = rnd(5) != 0; const uint32_t len = rnd(5) ? 32 + 32 * rnd(2) : rnd(32); a.cond_on = a.cond_on; const uint32_t go = !a.cond_on || (cond != 0) != a.cond_inv, runs = go && dims[0] && dims[1] && dims[2];
       const int hidden = !runs || len < 32; const uint64_t at = none ? 0 : hidden && rnd(2) ? (uintptr_t)no : (uintptr_t)record; kinds[hidden && at == (uintptr_t)no ? !go ? 1 : !runs ? 2 : 3 : 0]++;
       if (by_table) { uint32_t *t = space + rnd(2); uint64_t l = len; memset(space, 0, sizeof space); memcpy(t, &at, 8); memcpy(t + 2, &l, 8); a.tables = (uintptr_t)t; a.params = (uintptr_t)params; a.record = rnd(2) ? 0 : (uintptr_t)no; } // at any multiple of 4
       else a.record = len < 32 ? 0 : at; // as kk_rt_trace_indirect does it
       static uint32_t answer[3]; const int ask = rnd(2); answer[0] = answer[1] = answer[2] = 0; a.found = ask ? (uintptr_t)&answer[1] : 0;
-      a.seen = learn ? (uintptr_t)(seen + 1) : 0; const uint32_t id = !none && !hidden && record[0] == MAGIC ? record[1] : 0; memcpy(old, seen, sizeof seen); if (learn && id) old[1 + id % SEEN] = id; memset(out, 0xee, sizeof out);
+      a.seen = learn ? (uintptr_t)(seen + 1) : 0; const uint32_t id = !none && !hidden && record[0] == MAGIC && record[1] < 0xfffffff0 ? record[1] : 0; memcpy(old, seen, sizeof seen); if (learn && id) old[1 + id % SEEN] = id; memset(out, 0xee, sizeof out);
       main_entrypoint(&a);
       const uint64_t limit = (uint64_t)a.max_groups * 32; unsigned __int128 all = (unsigned __int128)dims[0] * dims[1] * dims[2]; const uint32_t threads = all < limit ? all : limit, groups = go && id ? (threads + 31) / 32 : 0;
       int want = 0; for (int i = TRIES; i-- > 0;) if (id && a.tries[i] == id) want = 1 + i;
@@ -41,5 +41,8 @@ int main(void) {
       ok &= !memcmp(old, seen, sizeof seen);
       ok &= !answer[0] && !answer[2] && answer[1] == (!ask ? 0 : id ? id : 0xffffffff);
       if (!ok && bad++ < 4) printf("case %d: id %x want %d groups %u, got %u %u %u\n", n, id, want, groups, out[3], out[6], out[9]);
+      if (record[0] == MAGIC && record[1] >= 0xfffffff0 && !hidden && !none) nobodys++;
       if (!groups) empty++; else if (want) small++; else whole++; }
-   printf("%u to a small kernel, %u to the one of all, %u empty, %u with a record that must not be read\n%s\n", small, whole, empty, kinds[1] + kinds[2] + kinds[3], bad ? "BAD" : "OK"); return bad != 0; }
+   printf("%u to a small kernel, %u to the one of all, %u empty, %u with a record that must not be read, %u with an ID of nobody\n%s\n", small, whole, empty, kinds[1] + kinds[2] + kinds[3], nobodys, bad ? "BAD" : "OK");
+   if (small < 9999 || whole < 9999 || empty < 9999 || nobodys < 9999 || !kinds[1] || !kinds[2] || !kinds[3]) { puts("BAD: a kind of launch is missing"); return 1; } // the test itself
+   return bad != 0; }

@@ -68,6 +68,8 @@ struct vk_pipeline_layout;
 #define KK_RT_SHADER_ID_NONE            0u
 #define KK_RT_SHADER_ID_TRAVERSAL       1u
 #define KK_RT_SHADER_ID_FIRST           2u
+/* From here on they have a meaning again: a return, and "none". */
+#define KK_RT_SHADER_ID_END             0xfffffff0u
 
 /* Fixed-width 32-byte shader group handle, identical across Linux/Windows
  * (LP64/LLP64/i686) and GPU. Contains no raw pointers. */

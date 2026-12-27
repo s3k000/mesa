@@ -3146,8 +3146,12 @@ choose_kernel(nir_builder *b, nir_def *root, nir_def *tables_addr,
 
    nir_push_if(b, nir_ine_imm(b, record, 0));
    nir_def *head = nir_load_global(b, 2, 32, record, .align_mul = 16);
+   /* The memory may hold anything, also an ID that no shader has: ~0 says to
+    * the driver that nothing runs. */
    nir_def *found = nir_bcsel(
-      b, nir_ieq_imm(b, nir_channel(b, head, 0), KK_RT_HANDLE_MAGIC),
+      b,
+      nir_iand(b, nir_ieq_imm(b, nir_channel(b, head, 0), KK_RT_HANDLE_MAGIC),
+               nir_ult_imm(b, nir_channel(b, head, 1), KK_RT_SHADER_ID_END)),
       nir_channel(b, head, 1), nobody);
    nir_pop_if(b, NULL);
    nir_def *found_or_none = nir_if_phi(b, found, nobody);
