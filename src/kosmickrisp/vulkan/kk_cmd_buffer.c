@@ -66,8 +66,10 @@ DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", true)
 #if KK_REMOTE
 /* What geometry shaders, tessellation and index buffers need as compute work:
  * 1 before the render pass, 0 between its draws, which cuts the pass in two for
- * each such draw. N: N seconds the one way and N the other, to compare them. */
-DEBUG_GET_ONCE_NUM_OPTION(kosm_pass_prep, "KK_KOSM_PASS_PREP", 1)
+ * each such draw. N: N seconds the one way and N the other, to compare them.
+ * Off by default: before the pass that work can write beyond the shared heap,
+ * and it may miss the table of samplers. */
+DEBUG_GET_ONCE_NUM_OPTION(kosm_pass_prep, "KK_KOSM_PASS_PREP", 0)
 
 static bool
 pass_prep_now(void)
