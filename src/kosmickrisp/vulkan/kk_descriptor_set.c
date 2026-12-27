@@ -496,10 +496,11 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
 #endif
          }
 
-         if (view->planes[plane].mtl_handle_sampled_codes && !is_input_attachment) {
-            desc[plane].residency_gpu_resource_id =
-               mtl_texture_get_gpu_resource_id(view->planes[plane].mtl_handle_sampled_codes);
-         }
+#if KK_REMOTE
+         if (container_of(view->vk.image, struct kk_image, vk)->tiles && !is_input_attachment)
+            desc[plane].residency_gpu_resource_id = view->has_codes
+               ? view->planes[plane].sampled_codes_id : desc[plane].image_gpu_resource_id;
+#endif
 
          float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
          desc[plane].image_min_lod_fp16 = _mesa_float_to_half(min_lod);
@@ -650,10 +651,9 @@ get_storage_image_view_desc(
       desc.image_gpu_resource_id = view->planes[plane].storage_gpu_resource_id;
 #endif
 #if KK_REMOTE
-      if (view->planes[plane].mtl_handle_storage_codes) {
+      if (container_of(view->vk.image, struct kk_image, vk)->tiles)
          desc.residency_gpu_resource_id =
-            mtl_texture_get_gpu_resource_id(view->planes[plane].mtl_handle_storage_codes);
-      }
+            view->has_codes ? view->planes[plane].storage_codes_id : desc.image_gpu_resource_id;
 #endif
    }
 
@@ -723,6 +723,20 @@ write_dynamic_buffer_desc(struct kk_descriptor_set *set,
    };
 }
 
+#if KK_REMOTE
+/* Where the residency codes of a sparse buffer's view are (kk_tiled.h) */
+static void
+texel_buffer_residency(struct kk_texel_buffer_descriptor *desc, const struct kk_buffer_view *view)
+{
+   const struct kk_buffer *buffer = container_of(view->vk.buffer, struct kk_buffer, vk);
+   if (!buffer->residency_gpu_resource_id)
+      return;
+   desc->residency_gpu_resource_id = buffer->residency_gpu_resource_id;
+   desc->residency_tile = (uint32_t)(view->texture_offset_B / KK_TILE_B);
+   desc->residency_at = (uint32_t)(view->texture_offset_B % KK_TILE_B) | (uint32_t)view->texel_log2_B << 16;
+}
+#endif
+
 static void
 write_buffer_view_desc(struct kk_descriptor_set *set,
                        UNUSED struct kk_push_descriptor_set *push_set,
@@ -747,19 +761,16 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
             desc.sparse.resource_base = buf->vk.device_address;
          }
 #endif
+#if KK_REMOTE
+         texel_buffer_residency(&desc, view);
+#endif
       } else {
          assert(view->mtl_texel_buffer_handle);
          desc.layout =
             (view->three_component ? KK_TEXEL_BUFFER_THREE_COMPONENT : 0u) |
             ((uint32_t)view->first_texel << KK_TEXEL_BUFFER_FIRST_SHIFT);
 #if KK_REMOTE
-         const struct kk_buffer *buffer = container_of(view->vk.buffer, struct kk_buffer, vk);
-         if (buffer->residency_gpu_resource_id) {
-            desc.residency_gpu_resource_id = buffer->residency_gpu_resource_id;
-            desc.residency_tile = (uint32_t)(view->texture_offset_B / KK_TILE_B);
-            desc.residency_at = (uint32_t)(view->texture_offset_B % KK_TILE_B) |
-                                (uint32_t)view->texel_log2_B << 16;
-         }
+         texel_buffer_residency(&desc, view);
 #endif
 #if KK_PVG
          uint64_t gpu_id = pvg_get_or_place_tex_id(&view->texel_buffer_gpu_id,

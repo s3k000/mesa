@@ -32,8 +32,9 @@ struct kk_sampled_image_descriptor {
    uint32_t bilinear_size[2];
    uint32_t bilinear_sampler;
    uint32_t pad_to_64_bits;
-   /* The same view of the image's twin that has its residency codes, or 0
-    * (kk_tiled.h). */
+   /* Of a sparse image: the same view of a texture that shaders do not write and
+    * that has the image's tiles, for the residency codes. The image's own if they
+    * do not write that, else its twin's (kk_tiled.h). 0: all of it is resident. */
    uint64_t residency_gpu_resource_id;
 };
 

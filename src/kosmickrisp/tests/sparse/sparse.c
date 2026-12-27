@@ -597,6 +597,8 @@ static void test_blocks(void)
    }
 }
 
+#include "odd.h"
+
 /* ---- start -------------------------------------------------------------- */
 
 static void start(void)
@@ -604,7 +606,10 @@ static void start(void)
    /* the shaders differ with it, and every D3D12 program has it on */
    VkPhysicalDeviceRobustness2FeaturesEXT rb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
    const bool robust = !getenv("SPARSE_NOT_ROBUST");
-   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, robust ? &rb : NULL};
+   VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT i64 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT, robust ? &rb : NULL};
+   VkPhysicalDeviceCustomBorderColorFeaturesEXT border = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, &i64};
+   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &border};
    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
    open_physical(&f12);
    SparseFormat_ = (PFN_vkGetPhysicalDeviceSparseImageFormatProperties)gipa(in, "vkGetPhysicalDeviceSparseImageFormatProperties");
@@ -618,7 +623,17 @@ static void start(void)
       puts("SKIP");
       exit(77);
    }
-   open_device(robust, &(const char *){"VK_EXT_robustness2"});
+   has_r64 = i64.shaderImageInt64Atomics && f->shaderInt64;
+   has_border = border.customBorderColors;
+   const char *extensions[3];
+   uint32_t n = 0;
+   if (robust)
+      extensions[n++] = "VK_EXT_robustness2";
+   if (has_border)
+      extensions[n++] = "VK_EXT_custom_border_color";
+   if (has_r64)
+      extensions[n++] = "VK_EXT_shader_image_atomic_int64";
+   open_device(n, extensions);
    out = host_buffer(1u << 20);
    staging = host_buffer(256 * TILE); /* tile v is of bytes v */
    for (uint32_t v = 0; v < 256; v++)
@@ -684,6 +699,7 @@ static void start(void)
 int main(int argc, char **argv)
 {
    static const struct test tests[] = {
+      {"apart", test_apart}, {"largest", test_largest}, {"tail", test_tail}, {"odd", test_odd}, {"elements", test_elements},
       {"shapes", test_shapes}, {"buffer", test_buffer}, {"uint", test_uint}, {"filter", test_filter}, {"draw", test_draw},
       {"blocks", test_blocks}};
    setvbuf(stdout, NULL, _IONBF, 0);

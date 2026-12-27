@@ -22,6 +22,7 @@ struct kk_image_view {
    struct vk_image_view vk;
 
    uint8_t plane_count;
+   bool has_codes; /* the image has a twin: every view of it needs one too */
    struct {
       uint8_t image_plane;
 
@@ -48,6 +49,7 @@ struct kk_image_view {
        * residency codes, if it has one (kk_tiled.h) */
       mtl_texture *mtl_handle_sampled_codes;
       mtl_texture *mtl_handle_storage_codes;
+      uint64_t sampled_codes_id, storage_codes_id;
 
       uint64_t sampled_gpu_resource_id;
       uint64_t storage_gpu_resource_id;

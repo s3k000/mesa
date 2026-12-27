@@ -1,0 +1,19 @@
+#version 460
+#extension GL_EXT_shader_image_int64 : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+// Elements of 64 bits with their residency.
+struct Sparse { uint code; u64vec4 texel; };
+spirv_instruction(capabilities = [41], id = 320) Sparse sparse_read(readonly u64imageBuffer s, int x);
+spirv_instruction(capabilities = [41], id = 316) bool resident(uint code);
+layout(local_size_x = 8) in;
+layout(push_constant) uniform P { uint n, step, first; };
+layout(set = 0, binding = 0, std430) buffer Out { uvec4 o[]; };
+layout(set = 0, binding = 3) readonly uniform u64imageBuffer s;
+void main() {
+   const uint i = gl_GlobalInvocationID.x;
+   if (i >= n) return;
+   const Sparse r = sparse_read(s, int(first + i * step));
+   o[i] = uvec4(uint(r.texel.x), uint(r.texel.x >> 32), resident(r.code) ? 1 : 0, 0);
+}

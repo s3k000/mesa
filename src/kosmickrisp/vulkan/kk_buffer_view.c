@@ -136,6 +136,8 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    if (kk_format_is_r64_integer(view->vk.format) &&
        pdev->vk.supported_extensions.EXT_shader_image_atomic_int64) {
       view->mtl_texel_buffer_handle = NULL;
+      view->texture_offset_B = view->vk.offset;
+      view->texel_log2_B = 3;
       *pBufferView = kk_buffer_view_to_handle(view);
       return VK_SUCCESS;
    }

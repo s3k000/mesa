@@ -44,7 +44,8 @@ static void *symbol(const char *n)
    X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(ResetCommandPool) X(CmdBindPipeline) \
    X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) X(CmdPipelineBarrier) X(CmdCopyBufferToImage) \
    X(CmdCopyImageToBuffer) X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdBeginRendering) X(CmdEndRendering) X(CmdDraw) \
-   X(CmdSetViewport) X(CmdSetScissor) X(CmdSetDepthTestEnable) X(GetDeviceQueue) X(QueueSubmit) X(QueueWaitIdle) X(QueueBindSparse) \
+   X(CmdSetViewport) X(CmdSetScissor) X(CmdSetDepthTestEnable) X(CmdSetPolygonModeEXT) \
+   X(CmdSetDepthClipNegativeOneToOneEXT) X(GetDeviceQueue) X(QueueSubmit) X(QueueWaitIdle) X(QueueBindSparse) \
    X(CreateSemaphore) X(DeviceWaitIdle) X(DestroyDevice) X(CmdClearColorImage)
 #define X(n) static PFN_vk##n n##_;
 FNS(X)

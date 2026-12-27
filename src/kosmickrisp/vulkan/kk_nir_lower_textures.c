@@ -88,6 +88,9 @@ lower_cube_load_handle_to_2d_array(nir_def *handle)
    assert(handle_parent->type == nir_instr_type_intrinsic);
    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(handle_parent);
    assert(intrin->intrinsic == nir_intrinsic_load_texture_handle_kk);
+   /* Several uses may have one handle. */
+   if (nir_intrinsic_image_dim(intrin) == GLSL_SAMPLER_DIM_2D && nir_intrinsic_image_array(intrin))
+      return;
    assert(nir_intrinsic_image_dim(intrin) == GLSL_SAMPLER_DIM_CUBE);
    nir_intrinsic_set_image_dim(intrin, GLSL_SAMPLER_DIM_2D);
    nir_intrinsic_set_image_array(intrin, true);

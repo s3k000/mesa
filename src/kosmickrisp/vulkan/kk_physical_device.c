@@ -1285,6 +1285,11 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
                        &instance->drirc.misc.position_always_invariant,
                        sizeof(instance->drirc.misc.position_always_invariant));
 
+   /* Older shaders ask a tiled image itself for residency codes, which can fault
+    * the GPU: never one of those, whatever the build says of itself. */
+   static const char residency[] = "residency-of-what-is-only-read-v2";
+   _mesa_blake3_update(&blake3_ctx, residency, sizeof(residency));
+
 #if KK_AIR
    /* KK_AIR_CONSTANTS=0 writes other code for the same shader, and has to
     * get it from a cache that was filled without the switch too. */

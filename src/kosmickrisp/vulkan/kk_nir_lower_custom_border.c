@@ -48,6 +48,10 @@ lower(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
    nir_instr *orig = nir_instr_clone(b->shader, &tex->instr);
    nir_builder_instr_insert(b, orig);
    nir_def *clamp_to_1 = &nir_instr_as_tex(orig)->def;
+   /* Behind the texel of a sparse read is its residency code, the same for both. */
+   nir_def *code = tex->is_sparse ? nir_channel(b, clamp_to_1, clamp_to_1->num_components - 1) : NULL;
+   if (code)
+      clamp_to_1 = nir_trim_vector(b, clamp_to_1, clamp_to_1->num_components - 1);
 
    nir_push_if(b, has_custom);
    nir_def *replaced = NULL;
@@ -57,7 +61,7 @@ lower(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
       nir_builder_instr_insert(b, clone_instr);
 
       nir_tex_instr *tex_0 = nir_instr_as_tex(clone_instr);
-      nir_def *clamp_to_0 = &tex_0->def;
+      nir_def *clamp_to_0 = nir_trim_vector(b, &tex_0->def, clamp_to_1->num_components);
 
       tex_0->backend_flags |= KK_TEXTURE_FLAG_CLAMP_TO_0;
 
@@ -94,6 +98,13 @@ lower(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
 
    /* Put it together with a phi */
    nir_def *phi = nir_if_phi(b, replaced, clamp_to_1);
+   if (code) {
+      nir_def *all[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < phi->num_components; i++)
+         all[i] = nir_channel(b, phi, i);
+      all[phi->num_components] = code;
+      phi = nir_vec(b, all, phi->num_components + 1);
+   }
    nir_def_replace(&tex->def, phi);
    return true;
 }
